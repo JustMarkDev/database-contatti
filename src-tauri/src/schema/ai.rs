@@ -407,11 +407,24 @@ pub(crate) fn migrate_ai_run_batch_retries(db: &Connection) -> Result<(), String
 /// contacts it already classified: they are re-evaluated here instead. A contact
 /// that no longer matches any rule goes back to the queue as unclassified.
 pub(crate) fn migrate_deterministic_catalog_v13(db: &Connection) -> Result<(), String> {
+    refresh_builtin_deterministic_catalog(db, "1.3.0")
+}
+
+/// Replace the built-in catalog and re-evaluate the contacts the deterministic
+/// pass had classified, so a changed rule (AVIS, for example) takes effect on
+/// existing data instead of only on future runs.
+pub(crate) fn refresh_builtin_deterministic_catalog(
+    db: &Connection,
+    semantic_version: &str,
+) -> Result<(), String> {
     db.execute(
         "UPDATE deterministic_rule_catalogs
-         SET semantic_version='1.3.0', rules_json=?1
+         SET semantic_version=?1, rules_json=?2
          WHERE id='exact-it-v1'",
-        params![crate::deterministic_rules::BUILTIN_CATALOG_JSON],
+        params![
+            semantic_version,
+            crate::deterministic_rules::BUILTIN_CATALOG_JSON
+        ],
     )
     .map_err(|error| error.to_string())?;
     let catalog: crate::deterministic_rules::RuleCatalog =
@@ -998,6 +1011,56 @@ pub(crate) fn migrate_contextdev_credits(db: &Connection) -> Result<(), String> 
     if has_table(db, "app_settings")? {
         db.execute("DELETE FROM app_settings WHERE key='tinyfish_api_key'", [])
             .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Migration 73: the subcategory coverage card filters by
+/// `(category, subcategory, regione)` and counts distinct comparison keys.
+/// Measured on 28,000 sandbox leads/contacts: ~76–103 ms before the index,
+/// ~8–13 ms after it. Keep the index additive and idempotent.
+pub(crate) fn migrate_coverage_indexes(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_search_leads_coverage
+             ON search_leads(category, subcategory, regione, email_comparison_key);",
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Migration 74: persist the frontier of a directory crawl, so rerunning a
+/// catalog source continues from the queue instead of re-reading the first
+/// `max_pages` pages. Keyed by catalog source and host; the queue/visited lists
+/// are JSON arrays of URLs.
+pub(crate) fn migrate_directory_crawl_state(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS directory_crawl_state (
+            source_id TEXT NOT NULL,
+            host TEXT NOT NULL,
+            prefix TEXT NOT NULL DEFAULT '',
+            queue_json TEXT NOT NULL DEFAULT '[]',
+            visited_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL,
+            completed_at TEXT,
+            PRIMARY KEY(source_id, host)
+        );",
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Migration 75: a completed frontier gets its own timestamp. `updated_at`
+/// refreshes on every run, so it cannot measure how long a *completed* list has
+/// been frozen; `completed_at` is set only when the queue empties and is kept
+/// across reruns until the TTL expires.
+pub(crate) fn migrate_directory_cursor_completed_at(db: &Connection) -> Result<(), String> {
+    if !table_columns(db, "directory_crawl_state")?
+        .iter()
+        .any(|column| column == "completed_at")
+    {
+        db.execute(
+            "ALTER TABLE directory_crawl_state ADD COLUMN completed_at TEXT",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
     }
     Ok(())
 }

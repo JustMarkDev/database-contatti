@@ -157,21 +157,11 @@ Il frontend compilato viene scritto in `dist/`; i pacchetti Tauri vengono
 prodotti sotto `src-tauri/target/release/bundle/`. Entrambe sono directory
 generate e non devono essere commesse.
 
-La configurazione Tauri include i bundle per Windows e macOS. Una build su un
-Mac Intel produce il pacchetto Intel; una build su Apple Silicon produce il
-pacchetto Apple Silicon. I tag Git nel formato `v*` pubblicano gli artefatti
-di release nella sezione **Releases** di GitHub, compresi gli installer
-Windows e i pacchetti macOS disponibili per ciascuna architettura supportata.
-
-I pacchetti macOS distribuiti da GitHub sono attualmente senza firma Apple
-Developer e senza notarizzazione. Il workflow applica soltanto una firma ad hoc,
-senza credenziali Apple, per evitare che il pacchetto Apple Silicon venga
-segnalato come danneggiato. Alla prima apertura macOS può comunque mostrare un
-avviso di Gatekeeper o segnalare che lo sviluppatore non è verificato: aprire
-**Impostazioni di Sistema → Privacy e sicurezza**, scorrere fino al messaggio
-sull'app bloccata, scegliere **Apri comunque** e confermare. La firma ad hoc non
-equivale alla firma Apple Developer e alla notarizzazione, che richiederebbero
-credenziali e una configurazione separata.
+La configurazione Tauri include i bundle per Windows e macOS per le build
+locali. I tag Git nel formato `v*` pubblicano solo gli installer Windows (MSI e
+NSIS) nella sezione **Releases** di GitHub: macOS non viene distribuito da
+GitHub. Sul Mac si usa una build di sviluppo (`bun run tauri dev`), non un
+pacchetto di release.
 
 Anche gli installer Windows non sono firmati: SmartScreen può mostrare
 «Windows ha protetto il PC». Scegliere **Ulteriori informazioni → Esegui
@@ -198,8 +188,8 @@ controllo del titolo): `fix`/`perf` alzano la patch, `feat` la minor, un `!`
 dopo il tipo o un `BREAKING CHANGE:` nel corpo la major; gli altri tipi non
 producono una release. Crea il tag `vX.Y.Z` e una bozza di GitHub Release con le
 note, poi `release.yml` esegue verifica, audit e compilazione degli installer
-Windows MSI e NSIS e dei pacchetti macOS, carica gli artefatti e pubblica la
-bozza. Non avviene alcuna pubblicazione su registri di pacchetti.
+Windows MSI e NSIS, carica gli artefatti e pubblica la bozza. Non avviene alcuna
+pubblicazione su registri di pacchetti e macOS non viene pubblicato.
 
 Il branch `main` è protetto, quindi la versione non viene riscritta nel
 repository: `release.yml` la imposta nei file dell'app (`package.json`,

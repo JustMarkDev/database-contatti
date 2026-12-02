@@ -81,19 +81,6 @@
   --space-4: 20px;
   --space-5: 28px;
   --titlebar-height: 44px;
-  /* Keep in sync with tauri.conf.json trafficLightPosition */
-  --traffic-lights-x: 16px;
-  --traffic-lights-y: 18px;
-  /* AppKit standard window buttons: 14px frames, 23px origin-to-origin pitch */
-  --traffic-lights-button: 14px;
-  --traffic-lights-pitch: 23px;
-  /* tao insets the cluster so the button frames start at (x, y - 9px) */
-  --traffic-lights-center-y: calc(var(--traffic-lights-y) - 2px);
-  --traffic-lights-end-x: calc(
-    var(--traffic-lights-x) + var(--traffic-lights-pitch) * 2 + var(--traffic-lights-button)
-  );
-  --titlebar-toggle-size: 22px;
-  --titlebar-toggle-gap: 6px;
   --sidebar-island-inset: 10px;
   --sidebar-island-inset-top: var(--sidebar-island-inset);
   --sidebar-island-gap: 4px;
@@ -298,31 +285,39 @@
     -webkit-app-region: drag;
     app-region: drag;
   }
-  .window-traffic-toggle {
-    position: absolute;
-    top: calc(var(--traffic-lights-center-y) - var(--titlebar-toggle-size) / 2);
-    left: calc(var(--traffic-lights-end-x) + var(--titlebar-toggle-gap));
+  /* The sidebar toggle lives in the sidebar header, next to the brand, so it
+     stays anchored to the panel it controls and never floats under the Windows
+     caption buttons or over the page header. */
+  .sidebar-header-row {
     display: flex;
+    gap: 8px;
     align-items: center;
-    pointer-events: auto;
-    -webkit-app-region: no-drag;
-    app-region: no-drag;
+    min-width: 0;
   }
-  /* Non-mac / non-overlay (Windows/Linux): the sidebar island and its brand sit
-     at the top-left inset, so pin the toggle to the opposite corner instead of
-     stacking both at the same inset. left:auto cancels the mac-overlay left offset. */
-  :root[data-window-chrome="default"] .window-traffic-toggle,
-  .window-chrome-layer:not(.window-chrome-overlay) .window-traffic-toggle {
-    top: var(--sidebar-island-inset);
-    right: var(--sidebar-island-inset);
-    left: auto;
+  .sidebar-header-toggle {
+    flex: 0 0 auto;
+    margin-left: auto;
   }
-  /* !important defeats the Tailwind size utility that SidebarTrigger applies */
-  .window-traffic-toggle-button {
-    width: var(--titlebar-toggle-size) !important;
-    height: var(--titlebar-toggle-size) !important;
-    min-height: var(--titlebar-toggle-size) !important;
-    border-radius: 6px;
+  /* Icon rail (3.5rem): the mark and the toggle stack, both centered. */
+  [data-slot="sidebar"][data-collapsible="icon"] .sidebar-header-row {
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 2px;
+  }
+  [data-slot="sidebar"][data-collapsible="icon"] .brand {
+    gap: 0;
+    justify-content: center;
+    padding: 0;
+  }
+  [data-slot="sidebar"][data-collapsible="icon"] .sidebar-header-toggle {
+    margin-left: 0;
+  }
+  /* Mobile uses the fixed app-bar trigger; the sheet header's copy would be a
+     second toggle for the same state. */
+  @media (max-width: 767px) {
+    .sidebar-header-toggle {
+      display: none;
+    }
   }
   .titlebar-sidebar-trigger,
   .sidebar-chrome-trigger {
@@ -1489,25 +1484,4 @@
 }
 .island-section-header + .island-section {
   border-top: 0;
-}
-/* Windows / default chrome: sidebar toggle is fixed top-right over the island
-   corner, so reserve clearance in the page header to avoid covering header
-   actions (e.g. Importa contatti). 20px is the island section's horizontal
-   gutter, --titlebar-toggle-size is the button, and the trailing 12px is a
-   deliberate breathing margin between the button and header actions (not
-   --titlebar-toggle-gap, which positions the mac toggle after the traffic
-   lights and is too tight here). Scoped to default chrome only; mac-overlay
-   keeps the toggle after the traffic lights on the left. */
-:root[data-window-chrome="default"] .island-section-header {
-  padding-right: calc(20px + var(--titlebar-toggle-size) + 12px);
-}
-/* Mobile: the sidebar switches to its offcanvas sheet and WindowChrome renders
-   null, so no fixed toggle overlaps the header. Reset the clearance back to the
-   section's 20px gutter. This @media must stay UNLAYERED: the clearance rule
-   above is unlayered, and unlayered declarations always beat @layer components,
-   so the same reset placed inside the layered mobile block would be ignored. */
-@media (max-width: 767px) {
-  :root[data-window-chrome="default"] .island-section-header {
-    padding-right: 20px;
-  }
 }

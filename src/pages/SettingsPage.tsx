@@ -28,6 +28,8 @@ import { Input } from "../components/ui/input";
 import {
   Select,
   SelectContent,
+  SelectGroup,
+  SelectGroupLabel,
   SelectItem,
   SelectTrigger,
   SelectValue,
@@ -62,6 +64,38 @@ const CONTEXTDEV_PLANS = [
   { value: 10, label: "Developer (10)" },
   { value: 100, label: "Pro (100)" },
 ];
+
+/** Model ids look like `provider/model`; the provider is the leading segment. */
+function opencodeProvider(id: string) {
+  const slash = id.indexOf("/");
+  return slash === -1 ? "opencode" : id.slice(0, slash);
+}
+
+function isFreeModel(id: string) {
+  return /(?:^|[-_:])free$/i.test(id);
+}
+
+/** Provider display order: the subscription first, then the free catalog, then the rest. */
+const OPENCODE_PROVIDER_ORDER = ["opencode-go", "opencode"];
+const OPENCODE_PROVIDER_LABELS: Record<string, string> = {
+  "opencode-go": "OpenCode Go (abbonamento)",
+  opencode: "OpenCode",
+};
+
+function groupOpenCodeModels(models: OpenCodeStatus["models"]) {
+  const groups = new Map<string, OpenCodeStatus["models"]>();
+  for (const model of models) {
+    const provider = opencodeProvider(model.id);
+    groups.set(provider, [...(groups.get(provider) ?? []), model]);
+  }
+  return [...groups.entries()].sort(([left], [right]) => {
+    const rank = (provider: string) => {
+      const index = OPENCODE_PROVIDER_ORDER.indexOf(provider);
+      return index === -1 ? OPENCODE_PROVIDER_ORDER.length : index;
+    };
+    return rank(left) - rank(right) || left.localeCompare(right);
+  });
+}
 
 type Props = {
   active: boolean;
@@ -233,6 +267,25 @@ function AiProvidersCard({ active }: { active: boolean }) {
     }
   }
 
+  const currentModel =
+    opencode && prefs.model && opencode.models.some((model) => model.id === prefs.model)
+      ? prefs.model
+      : (opencode?.selected_model ?? "");
+  const modelGroups = opencode ? groupOpenCodeModels(opencode.models) : [];
+  const defaultEffort = opencode?.models.find((model) => model.id === currentModel)?.variants[0];
+
+  // A model removed from the CLI must not stay in localStorage: aiChoice()
+  // would send it on the next run and the backend would reject it.
+  useEffect(() => {
+    if (
+      opencode?.selected_model &&
+      prefs.model &&
+      !opencode.models.some((model) => model.id === prefs.model)
+    ) {
+      updatePrefs({ model: opencode.selected_model, effort: null });
+    }
+  }, [opencode, prefs.model]);
+
   return (
     <Card className="island-section settings-panel">
       <CardHeader>
@@ -277,17 +330,29 @@ function AiProvidersCard({ active }: { active: boolean }) {
               <label className="flex flex-col gap-1 text-sm">
                 Modello
                 <Select
-                  value={prefs.model ?? opencode.selected_model}
-                  onValueChange={(model) => updatePrefs({ ...prefs, model: model as string })}
+                  value={currentModel}
+                  onValueChange={(model) =>
+                    updatePrefs({ ...prefs, model: model as string, effort: null })
+                  }
                 >
                   <SelectTrigger aria-label="Modello OpenCode">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {opencode.models.map((model) => (
-                      <SelectItem key={model.id} value={model.id}>
-                        {model.id}
-                      </SelectItem>
+                    {modelGroups.map(([provider, models]) => (
+                      <SelectGroup key={provider}>
+                        <SelectGroupLabel>
+                          {OPENCODE_PROVIDER_LABELS[provider] ?? provider}
+                        </SelectGroupLabel>
+                        {models.map((model) => (
+                          <SelectItem key={model.id} value={model.id}>
+                            {model.id}
+                            {isFreeModel(model.id) && (
+                              <span className="ms-2 text-[11px] text-brand">gratis</span>
+                            )}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
                     ))}
                   </SelectContent>
                 </Select>
@@ -307,14 +372,23 @@ function AiProvidersCard({ active }: { active: boolean }) {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {["default", ...EFFORT_LEVELS].map((level) => (
+                    <SelectItem value="default">
+                      Predefinito{defaultEffort ? ` (${defaultEffort})` : ""}
+                    </SelectItem>
+                    {EFFORT_LEVELS.map((level) => (
                       <SelectItem key={level} value={level}>
-                        {level === "default" ? "Predefinito (xhigh)" : level}
+                        {level}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
               </label>
+              <p className="text-xs text-muted-foreground sm:col-span-2">
+                OpenCode Go e OpenCode sono raggruppati; i modelli con suffisso <code>-free</code>{" "}
+                sono marcati <span className="text-brand">gratis</span>. L&apos;effort viene passato
+                come <code>provider/modello#effort</code>. Se un modello non supporta il livello
+                scelto, OpenCode lo segnala al primo utilizzo.
+              </p>
             </div>
           )}
         </ProviderRow>

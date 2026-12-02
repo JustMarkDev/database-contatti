@@ -75,6 +75,134 @@ fn seed_valid_contacts(db: &mut Connection, count: usize) -> Result<(), String> 
 
 #[test]
 #[ignore = "app performance suite; run with `bun run test:performance`"]
+fn app_performance_subcategory_coverage() {
+    print_host_banner();
+    let mut db = Connection::open_in_memory().unwrap();
+    setup_schema(&db).unwrap();
+    let now = "2026-12-01T00:00:00Z";
+    let pairs = [
+        ("Associazioni", "AVIS"),
+        ("Associazioni", "Volontariato / solidarietà"),
+        ("Enti religiosi", "Parrocchia"),
+        ("Istruzione", "Infanzia"),
+        ("Cultura", "Biblioteca"),
+        ("Pubblica amministrazione", "Comune"),
+        ("Turismo e promozione territoriale", "Pro Loco"),
+    ];
+    let run_id = crate::discovery::create_run(
+        &db,
+        &crate::discovery::RunRecord {
+            kind: "test",
+            query_text: "coverage perf",
+            source_id: None,
+            seed_count: 0,
+            now,
+        },
+        "completed",
+    )
+    .unwrap();
+    suspend_contact_triggers(&db).unwrap();
+    {
+        let tx = db.transaction().unwrap();
+        let mut contact = tx
+            .prepare_cached(
+                "INSERT INTO contacts(
+                    id,email,email_local_part,email_domain,email_tld,status,validation_notes,
+                    source_file,category,subcategory,contact_kind,paese
+                 ) VALUES(?1,?2,'bench','example.test','.test','valid','[]','bench.txt',?3,?4,
+                          'istituzionale','Italia')",
+            )
+            .unwrap();
+        let mut lead = tx
+            .prepare_cached(
+                "INSERT INTO search_leads(
+                    id,run_id,email,email_comparison_key,retrieved_at,category,subcategory
+                 ) VALUES(?1,?2,?3,?3,?4,?5,?6)",
+            )
+            .unwrap();
+        for (pair_index, (category, subcategory)) in pairs.iter().enumerate() {
+            for index in 0..2_000 {
+                let email = format!("contact-{pair_index}-{index}@example.test");
+                contact
+                    .execute(rusqlite::params![
+                        format!("c-{pair_index}-{index}"),
+                        email,
+                        category,
+                        subcategory
+                    ])
+                    .unwrap();
+                let lead_email = format!("lead-{pair_index}-{index}@example.test");
+                lead.execute(rusqlite::params![
+                    format!("l-{pair_index}-{index}"),
+                    run_id,
+                    lead_email,
+                    now,
+                    category,
+                    subcategory
+                ])
+                .unwrap();
+            }
+        }
+        drop(contact);
+        drop(lead);
+        tx.commit().unwrap();
+    }
+    resume_contact_triggers(&db).unwrap();
+
+    let expected = crate::schema::TAXONOMY
+        .iter()
+        .map(|(category, subcategories)| {
+            subcategories
+                .iter()
+                .filter(|subcategory| crate::lead_ai::is_target_subcategory(category, subcategory))
+                .count()
+        })
+        .sum::<usize>();
+    let measure = |db: &Connection| {
+        let mut samples = Vec::new();
+        for _ in 0..10 {
+            let start = Instant::now();
+            let rows = crate::lead_crawl::subcategory_coverage(db, None).unwrap();
+            samples.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(rows.len(), expected);
+        }
+        samples.sort_by(f64::total_cmp);
+        samples
+    };
+    db.execute_batch("DROP INDEX IF EXISTS idx_search_leads_coverage;")
+        .unwrap();
+    let before = measure(&db);
+    println!(
+        "[performance] subcategory_coverage before n=10 min={:.2}ms median={:.2}ms max={:.2}ms",
+        before[0], before[5], before[9]
+    );
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_search_leads_coverage
+             ON search_leads(category, subcategory, regione, email_comparison_key);",
+    )
+    .unwrap();
+    let after = measure(&db);
+    println!(
+        "[performance] subcategory_coverage after n=10 min={:.2}ms median={:.2}ms max={:.2}ms",
+        after[0], after[5], after[9]
+    );
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_contacts_coverage
+             ON contacts(category, subcategory, regione);",
+    )
+    .unwrap();
+    // Round 2 result: this index moves the median by ~3%, within noise on the
+    // synthetic set, and would add a large index to the real contacts table.
+    // It stays in the benchmark for reproducibility, not in a migration.
+    let contacts_indexed = measure(&db);
+    println!(
+        "[performance] subcategory_coverage +contacts index n=10 min={:.2}ms median={:.2}ms max={:.2}ms",
+        contacts_indexed[0], contacts_indexed[5], contacts_indexed[9]
+    );
+}
+
+#[test]
+#[ignore = "app performance suite; run with `bun run test:performance`"]
 fn app_performance_import_parse_and_persist() {
     print_host_banner();
     let relative = "Comuni/Comuni 7.txt";

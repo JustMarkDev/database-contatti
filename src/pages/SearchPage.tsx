@@ -17,6 +17,7 @@ import {
   listSeedLists,
   listSubcategoryCoverage,
   promoteSearchLeads,
+  resetDirectoryCursors,
 } from "../api/search";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -435,6 +436,22 @@ export function SearchPage({
       )
     : undefined;
   const isSchool = target?.category === "Istruzione";
+  const structuredDirectories = useMemo(
+    () => (directories ?? []).filter((entry) => entry.data_url),
+    [directories],
+  );
+  const resetTargets = useMemo(
+    () =>
+      (directories ?? []).filter(
+        (entry) =>
+          target !== null &&
+          !entry.data_url &&
+          entry.category === target.category &&
+          entry.subcategory === target.subcategory &&
+          (!regione || !entry.regions || entry.regions.includes(regione)),
+      ),
+    [directories, target, regione],
+  );
 
   /** The IA reads a free-form request into a type of ente and a region; nothing is spent. */
   async function understand() {
@@ -557,7 +574,11 @@ export function SearchPage({
   async function findMoreSites() {
     if (!target || !regione) return;
     const entries = (directories ?? []).filter(
-      (entry) => entry.category === target.category && entry.subcategory === target.subcategory,
+      (entry) =>
+        !entry.data_url &&
+        entry.category === target.category &&
+        entry.subcategory === target.subcategory &&
+        (!entry.regions || entry.regions.includes(regione)),
     );
     const lists = entries.length
       ? `Legge gli elenchi pubblici (${entries.map((entry) => entry.name).join(", ")}; 1 credito a pagina) e `
@@ -593,6 +614,43 @@ export function SearchPage({
       }
       if (problems.length > 0) toast.error(problems.join(" · "));
       return `${newSites.toLocaleString("it-IT")} siti nuovi da leggere`;
+    });
+  }
+
+  /** A national CSV already holds one row per organization: import it directly. */
+  async function importDirectory(entry: LeadDirectory) {
+    const confirmed = await confirmDialog({
+      title: `Importare ${entry.name}?`,
+      description: `${entry.note} L'elenco è strutturato: non usa crediti context.dev.`,
+      actionLabel: "Importa",
+    });
+    if (!confirmed) return;
+    void perform(`Importo ${entry.name}`, async () => {
+      const summary = await exploreDirectory({ sourceId: entry.id });
+      return `${summary.lead_count.toLocaleString("it-IT")} indirizzi importati`;
+    });
+  }
+
+  /** Forget the saved frontier so the next run rereads the list from page one. */
+  async function resetCursors() {
+    if (!target) return;
+    const entries = resetTargets;
+    if (!entries.length) return;
+    const confirmed = await confirmDialog({
+      title: `Riparti da capo: ${target.subcategory}?`,
+      description: `Azzera il punto di ripresa di ${
+        entries.length === 1 ? "1 elenco" : `${entries.length} elenchi`
+      }: la prossima lettura ricomincia dalla prima pagina.`,
+      actionLabel: "Riparti",
+    });
+    if (!confirmed) return;
+    void perform(`Riparto ${target.subcategory}`, async () => {
+      const removed = await resetDirectoryCursors(entries.map((entry) => entry.id));
+      return removed === 0
+        ? "Nessun elenco da azzerare"
+        : removed === 1
+          ? "1 elenco azzerato"
+          : `${removed} elenchi azzerati`;
     });
   }
 
@@ -778,6 +836,33 @@ export function SearchPage({
         </div>
       </Step>
 
+      {structuredDirectories.length > 0 && (
+        <Step
+          title="Elenchi nazionali"
+          description="Fonti strutturate che coprono tutta l'Italia: l'import non usa crediti context.dev."
+        >
+          <ul className="search-sources" aria-label="Elenchi nazionali">
+            {structuredDirectories.map((entry) => (
+              <SourceCard
+                key={entry.id}
+                title={entry.name}
+                note={`${entry.publisher} · ${entry.note}`}
+              >
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void importDirectory(entry)}
+                  disabled={working}
+                  aria-label={`Importa ${entry.name}`}
+                >
+                  Importa elenco
+                </Button>
+              </SourceCard>
+            ))}
+          </ul>
+        </Step>
+      )}
+
       {target && current && (
         <Step
           title={`${target.subcategory} · ${regione || "tutta Italia"}`}
@@ -816,6 +901,13 @@ export function SearchPage({
               disabled={working || current.pending > 0 || !regione}
             >
               Cerca altri siti
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => void resetCursors()}
+              disabled={working || resetTargets.length === 0}
+            >
+              Riparti da capo
             </Button>
           </div>
           <p className="search-source-note">

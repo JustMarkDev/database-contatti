@@ -164,3 +164,103 @@ The "Cosa vuoi trovare?" box sends the text to `plan_lead_request`: the model re
 **Organizations known only by name** (`find_seed_sites`): Google Maps when enabled (the place's city must be the comune and the names must share a significant word), otherwise web search (title or description must name the comune or a significant word of the name). A site that does not pass waits as `verifica`, because a wrong site would attribute right addresses to the wrong organization.
 
 **Phase 0 spike**: `contextdev_live_spike` (ignored test) measures credits per site, recall against known addresses, Map with and without `search`, deep pages, html vs markdown and cache cost, and the discovery channels, under a hard cap of 500 credits. Its Go thresholds (<= 4 credits per site, right pages in 8 of 10 manual checks, Maps precision >= 80% at <= 1.5 credits per valid site) decide which defaults to change.
+
+## 21. Diocesi, parrocchie, AVIS (2026-12-01)
+
+Why `chiesa.it` and the Diocese of Brescia were missing: the local database on
+the development PC is an empty replica (the real one is on dad's PC), and the
+directory catalog (`lead_directories.rs`) only listed Caritas, FOM oratori and
+Azione Cattolica. Discovery never invents a source: it explores the catalog and
+web search. `chiesa.it` was never a catalog entry; the CEI data lives on
+`chiesacattolica.it/annuario-cei`, while the dioceses publish the actual parish
+mailboxes on their own sites.
+
+Added to the catalog:
+
+- **Diocesi di Brescia** — `https://www.diocesi.brescia.it/wd-annuario-enti/`
+  (TROVA → Parrocchie/UP). Each parish record has a `@diocesi.brescia.it`
+  mailbox, phone, address and the parish clergy.
+- **Diocesi di Roma** — `https://www.diocesidiroma.it/phpenti/` follows the
+  `/phpenti/` entity pages; their mailboxes are split into `data-u`/`data-d`
+  attributes, which the parser joins without running the page script.
+- **Diocesi di Torino** — `https://www.diocesi.torino.it/site/wd-annuario-enti/`
+  follows the nested parish records and reads their `parr.*@diocesi.to.it`
+  mailboxes.
+- **Fidenza, Ancona, Messina** — the same annuario plugin, with per-parish
+  mailboxes (`@diocesifidenza.it`, `@diocesi.ancona.it`, `@gmail.com` etc.).
+- **CEI, diocesi di Brescia** — `https://www.chiesacattolica.it/annuario-cei/diocesi/80/diocesi-di-brescia`
+  for the official diocesan record and the curia contact.
+- **CEI, 16 regioni ecclesiastiche** — each region page lists its dioceses
+  (`/annuario-cei/diocesi/<id>/...`). The catalog entry sets the directory
+  prefix to `/annuario-cei/`, so directory mode follows the diocese links
+  instead of stopping at the region path. This reaches every diocese in Italy
+  (curia contacts); the region page is the seed. The entries use the canonical
+  `Diocesi / curia` subcategory; migration 71 rewrites the old free-text
+  `Diocesi` in leads, seeds, contacts, candidates and claims.
+- **AVIS** — national contacts, the regional pages, and the national CSV
+  `https://www.avis.it/SEDI_AVIS/sedi_AVIS_completo.csv` (3,300 rows, 3,273
+  unique valid emails, 118 provinces; a live parse produced 3,273 leads, 3,262
+  with a resolved region). The CSV is imported directly, without context.dev
+  credits, and each row carries name, address, CAP, province, email and
+  website. AVIS has its own `AVIS` subcategory under `Associazioni` (like CAI,
+  Lions and Rotary), so `Cerca lead` and `Contatti` can filter AVIS-only leads;
+  migrations 70 and 72 relabel existing AVIS runs, contacts, seeds and the
+  durable benchmark case, and deterministic catalog 1.5.0 maps `avis.it` to
+  `AVIS` instead of generic volunteering.
+  The old Ministry of Justice PDF is no longer the national source: its URL
+  changes and its list is much smaller than the CSV.
+
+The national CEI parish search and Parrocchie.it are intentionally not in the
+catalog: their filters live in the query string. The regional entries above
+reach the diocesan curia records; a diocese's own annuario remains the source
+for parish mailboxes. Diocesi di Roma is in the catalog: its annuario hides
+mailboxes in `data-u`/`data-d` attributes, which the crawler now joins without
+executing JavaScript. Directory crawls persist their frontier in
+`directory_crawl_state` (migration 74), keyed by catalog source and host; a
+rerun continues from the saved queue and visited URLs instead of re-reading the
+first 60 pages. The landing page is still read once per run to discover new
+links; a **completed** cursor older than 30 days is deleted and the list is
+refreshed from scratch, while an in-progress cursor never expires. A transient
+Map failure leaves the cursor in progress and retries next run. **Riparti da
+capo** clears the saved frontier for the selected target; with a region
+selected it also includes national entries, because cursors are per source,
+not per region. The 60-page figure is a per-run budget, not a total.
+
+Directory mode in `crawl_host` follows URLs under the seed's path, or under the
+catalog entry's `prefix` when it overrides it (the CEI entries use
+`/annuario-cei/`, Roma uses `/phpenti/`), and reads up to `max_pages` (default
+60, one credit per page plus one for Map). Directory runs use their own 60-page
+budget, not the 1–6 pages-per-site setting of normal site crawls; the ceiling is 200. The saved frontier means a large annuario advances across runs; the same
+catalog and context.dev key on the other PC produce the same emails. The AVIS
+CSV import spends no context.dev credits at all.
+
+If only the new addresses have to travel, export the discovery run as `.txt`
+(**Cerca lead → Esporta**) and import it on the other PC through **Contatti →
+Importa contatti**; the `.txt` is one address per line and excludes PEC. For the
+whole database, use the app's backup export; never put a live SQLite file in a
+sync folder.
+
+## 22. context.dev updates reviewed (2026-12-01)
+
+The integration still uses Scrape + Map, not Crawl or Batches. The changelog was
+reviewed for changes that affect this app:
+
+- **Adopted:** Map `excludeUrlRegex` (2026-10-19) is scoped to directory mode
+  and skips feeds, logins, privacy/cookie pages, tags, authors, paginated
+  archives and site search. The 402 `USAGE_EXCEEDED` response (2026-10-18) is
+  already treated as “credits exhausted”, not a site failure.
+- **Default, no request change:** `includeFrames` now defaults to `auto` on
+  Scrape, so embedded content frames are already included unless explicitly
+  disabled. Scrape cache windows and the 20-second Search page-read deadline do
+  not change our HTML/Markdown reads.
+- **Not adopted:** `customProxy` (would need a proxy service and credentials),
+  OAuth apps (the desktop app intentionally keeps the user's own API key),
+  zero-data-retention enforcement (not required by this local app), Crawl
+  `follow`/`scrape`/`exclude` (directory mode is already path-scoped locally),
+  Markdown `sourcePreference` (the directory parser needs HTML/mailboxes, not
+  docs Markdown), `includeNumberedPages` (AVIS now imports a CSV; PDFs are only
+  role documents for schools), and Search `numResults` (the default 10 is kept;
+  raising it would add crawl seeds and credits without a measured recall gain).
+- **Watch:** access policies, browser profiles and authenticated scraping are
+  useful if a source starts requiring a login, but they would add account and
+  credential complexity. Revisit only when a real catalog source needs them.

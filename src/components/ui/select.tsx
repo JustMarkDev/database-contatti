@@ -5,6 +5,25 @@ import { cn } from "../../lib/utils";
 
 export const Select = SelectPrimitive.Root;
 
+export function SelectGroup({ className, ...props }: SelectPrimitive.Group.Props) {
+  return (
+    <SelectPrimitive.Group data-slot="select-group" className={cn("py-1", className)} {...props} />
+  );
+}
+
+export function SelectGroupLabel({ className, ...props }: SelectPrimitive.GroupLabel.Props) {
+  return (
+    <SelectPrimitive.GroupLabel
+      data-slot="select-group-label"
+      className={cn(
+        "px-2 py-1.5 text-[11px] font-medium tracking-wide text-faint uppercase",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
 export function SelectTrigger({ className, children, ...props }: SelectPrimitive.Trigger.Props) {
   return (
     <SelectPrimitive.Trigger

@@ -30,6 +30,7 @@ pub(crate) const SUBCATEGORY_ALIASES: &[(&str, &str, &str)] = &[
         "Volontariato / Assistenza",
         "Volontariato / solidarietà",
     ),
+    ("Enti religiosi", "Diocesi", "Diocesi / curia"),
     (
         "Turismo e promozione territoriale",
         "APT",

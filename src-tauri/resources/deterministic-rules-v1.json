@@ -1,6 +1,6 @@
 {
   "id": "exact-it-v1",
-  "semantic_version": "1.4.0",
+  "semantic_version": "1.5.0",
   "rules": [
     {
       "id": "it.school.mechanographic",
@@ -248,12 +248,20 @@
         "crocerossa.it",
         "cri.it",
         "anpas.it",
-        "avis.it",
         "aido.it",
         "misericordie.org"
       ],
       "category": "Associazioni",
       "subcategory": "Volontariato / solidarietà"
+    },
+    {
+      "id": "it.association.avis",
+      "version": 1,
+      "kind": "domain_exact",
+      "priority": 200,
+      "domains": ["avis.it", "pec.avis.it"],
+      "category": "Associazioni",
+      "subcategory": "AVIS"
     },
     {
       "id": "it.association.cai",

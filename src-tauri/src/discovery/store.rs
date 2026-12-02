@@ -209,6 +209,104 @@ pub(crate) fn append_leads(
     Ok(inserted)
 }
 
+/// Saved frontier of a directory crawl, keyed by source and host. A completed
+/// cursor older than 30 days is ignored so the list is refreshed from scratch;
+/// an in-progress cursor never expires.
+pub(crate) fn load_directory_cursors(
+    db: &Connection,
+    source_id: &str,
+) -> Result<BTreeMap<String, super::DirectoryCursor>, String> {
+    const TTL_DAYS: i64 = 30;
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(TTL_DAYS)).to_rfc3339();
+    // Remove expired completed rows so the next save starts a fresh completion
+    // stamp instead of preserving the old one with COALESCE.
+    db.execute(
+        "DELETE FROM directory_crawl_state
+         WHERE source_id=?1 AND completed_at IS NOT NULL AND completed_at<?2",
+        params![source_id, cutoff],
+    )
+    .map_err(|error| error.to_string())?;
+    let mut statement = db
+        .prepare(
+            "SELECT host,prefix,queue_json,visited_json,completed_at IS NOT NULL
+             FROM directory_crawl_state
+             WHERE source_id=?1 AND (completed_at IS NULL OR completed_at>=?2)",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(params![source_id, cutoff], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, bool>(4)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut cursors = BTreeMap::new();
+    for row in rows {
+        let (host, prefix, queue_json, visited_json, completed) =
+            row.map_err(|error| error.to_string())?;
+        cursors.insert(
+            host,
+            super::DirectoryCursor {
+                prefix,
+                completed,
+                queue: serde_json::from_str(&queue_json).unwrap_or_default(),
+                visited: serde_json::from_str(&visited_json).unwrap_or_default(),
+            },
+        );
+    }
+    Ok(cursors)
+}
+
+/// Persist the remaining queue and visited URLs after a directory host. The
+/// state is keyed by source and host, so a rerun of the same catalog entry
+/// continues from the frontier instead of re-reading the first `max_pages`.
+pub(crate) fn save_directory_cursor(
+    db: &Connection,
+    source_id: &str,
+    host: &str,
+    prefix: &str,
+    cursor: &super::DirectoryCursor,
+) -> Result<(), String> {
+    let queue = serde_json::to_string(&cursor.queue).map_err(|error| error.to_string())?;
+    const MAX_CURSOR_VISITED: usize = 20_000;
+    let mut visited_list = cursor.visited.clone();
+    if visited_list.len() > MAX_CURSOR_VISITED {
+        // Keep state bounded. Dropping the lexicographically last entries can
+        // only cause a re-read, never a skipped page.
+        visited_list.sort();
+        visited_list.truncate(MAX_CURSOR_VISITED);
+    }
+    let visited = serde_json::to_string(&visited_list).map_err(|error| error.to_string())?;
+    let completed = cursor.completed && cursor.queue.is_empty() && !cursor.visited.is_empty();
+    let now = chrono::Utc::now().to_rfc3339();
+    db.execute(
+        "INSERT INTO directory_crawl_state(
+            source_id,host,prefix,queue_json,visited_json,updated_at,completed_at
+         ) VALUES(?1,?2,?3,?4,?5,?6, CASE WHEN ?7 THEN ?6 ELSE NULL END)
+         ON CONFLICT(source_id,host) DO UPDATE SET
+            prefix=excluded.prefix,queue_json=excluded.queue_json,
+            visited_json=excluded.visited_json,updated_at=excluded.updated_at,
+            completed_at=CASE WHEN ?7
+                              THEN COALESCE(directory_crawl_state.completed_at, ?6)
+                              ELSE NULL END",
+        params![
+            source_id,
+            host,
+            prefix,
+            queue,
+            visited,
+            now,
+            completed as i64
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Close a run with its final status, counters and non-fatal errors.
 pub(crate) fn finish_run(
     db: &Connection,
@@ -851,6 +949,30 @@ pub(crate) fn promote_leads_inner(
             .map(|values| values[1..6].to_vec());
         let (result, _) =
             crate::contacts::save_contact(&transaction, &contact, "", None, None, &now)?;
+        // AVIS is more specific than the generic volunteering label. The contact
+        // merge keeps known values, so promoting the national AVIS CSV would
+        // otherwise leave an existing AVIS contact under "Volontariato /
+        // solidarietà". Replace only that generic label; a manual, more specific
+        // classification is never overwritten.
+        if lead.subcategory.as_deref() == Some("AVIS") {
+            transaction
+                .execute(
+                    "UPDATE contacts SET
+                         category='Associazioni',
+                         category_id=(SELECT id FROM categories WHERE name='Associazioni'),
+                         subcategory='AVIS',
+                         subcategory_id=(
+                             SELECT s.id FROM subcategories s
+                             JOIN categories c ON c.id=s.category_id
+                             WHERE c.name='Associazioni' AND s.name='AVIS'
+                         )
+                     WHERE id=?1
+                       AND (subcategory IS NULL OR trim(subcategory)=''
+                            OR lower(trim(subcategory))='volontariato / solidarietà')",
+                    params![result.contact_id],
+                )
+                .map_err(|error| error.to_string())?;
+        }
         transaction
             .execute(
                 // Empty fields of an existing contact take the lead's values;

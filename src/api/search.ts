@@ -81,6 +81,10 @@ export const deleteSearchRun = (runId: string) => invoke<void>("delete_search_ru
 /** Public lists of organizations read like sites (their entries become seeds). */
 export const listLeadDirectories = () => invoke<LeadDirectory[]>("list_lead_directories");
 
+/** Forget the saved frontier of these catalog sources: the next run starts over. */
+export const resetDirectoryCursors = (sourceIds: string[]) =>
+  invoke<number>("reset_directory_cursors", { sourceIds });
+
 export const listSeedLists = () => invoke<SeedListView[]>("list_seed_lists");
 
 /** Sites known, read and still to read per subcategory, optionally within one region. */
