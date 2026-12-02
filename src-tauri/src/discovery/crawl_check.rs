@@ -209,6 +209,7 @@ async fn contextdev_live_crawl_check() {
         map_always: false,
         max_pdfs: DEFAULT_MAX_PDFS as usize,
         directory: false,
+        directory_prefix: None,
         ai: Some(&main.ai),
         cancel: &cancel,
     };
@@ -234,7 +235,13 @@ async fn contextdev_live_crawl_check() {
                 let host = url_host(&url).unwrap();
                 let crawl = if settings.context.stop_reason().is_none() {
                     let category = seed.context.category.clone();
-                    crawl_host(settings, std::slice::from_ref(&url), category.as_deref()).await
+                    crawl_host(
+                        settings,
+                        std::slice::from_ref(&url),
+                        category.as_deref(),
+                        None,
+                    )
+                    .await
                 } else {
                     HostCrawl::default()
                 };
@@ -540,6 +547,7 @@ async fn contextdev_live_page_depth() {
         map_always: std::env::var("CHECK_FORCE_MAP").is_ok(),
         max_pdfs: 0,
         directory: false,
+        directory_prefix: None,
         ai: None,
         cancel: &cancel,
     };
@@ -565,7 +573,13 @@ async fn contextdev_live_page_depth() {
             let now = &now;
             async move {
                 let crawl = if settings.context.stop_reason().is_none() {
-                    crawl_host(settings, std::slice::from_ref(&url), category.as_deref()).await
+                    crawl_host(
+                        settings,
+                        std::slice::from_ref(&url),
+                        category.as_deref(),
+                        None,
+                    )
+                    .await
                 } else {
                     HostCrawl::default()
                 };

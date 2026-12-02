@@ -657,7 +657,7 @@ pub(crate) async fn find_sites(
         let query = format!("{name} {comune}").trim().to_owned();
         match context.scrape_maps(&query).await {
             Ok(places) => found.push((id.clone(), choose_maps_site(name, comune, &places))),
-            Err(error) if error.is_site_error() => found.push((id.clone(), SiteMatch::NotFound)),
+            Err(error) if error.is_site_failure() => found.push((id.clone(), SiteMatch::NotFound)),
             Err(error) => errors.push(format!("{query}: {error}")),
         }
     }
@@ -679,7 +679,7 @@ pub(crate) async fn find_sites_by_search(
         let query = format!("{name} {comune}").trim().to_owned();
         match context.search(&query).await {
             Ok(hits) => found.push((id.clone(), choose_site(name, comune, &hits))),
-            Err(error) if error.is_site_error() => found.push((id.clone(), SiteMatch::NotFound)),
+            Err(error) if error.is_site_failure() => found.push((id.clone(), SiteMatch::NotFound)),
             Err(error) => errors.push(format!("{query}: {error}")),
         }
     }

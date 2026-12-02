@@ -268,24 +268,23 @@ describe("App orchestration", () => {
     expect(screen.getByText("1 risultati")).toBeInTheDocument();
   });
 
-  it("hides the sidebar completely when collapsed", async () => {
+  it("collapses the sidebar to an icon rail instead of hiding the toggle", async () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Comprimi barra laterale"));
     expect(screen.getByTitle("Espandi barra laterale")).toBeInTheDocument();
     const shell = document.querySelector(
-      '[data-slot="sidebar"][data-state="collapsed"][data-collapsible="offcanvas"]',
+      '[data-slot="sidebar"][data-state="collapsed"][data-collapsible="icon"]',
     );
     expect(shell).toBeTruthy();
   });
 
-  it("keeps the sidebar toggle in the fixed chrome layer outside the sidebar", async () => {
+  it("keeps the sidebar toggle in the sidebar header, away from the window controls", async () => {
     render(<App />);
     await screen.findByText("info@example.it");
     const toggle = screen.getByTitle("Comprimi barra laterale");
-    const chrome = toggle.closest(".window-chrome-layer");
-    expect(chrome?.parentElement).toBe(document.body);
-    expect(toggle.closest('[data-slot="sidebar"]')).toBeNull();
+    expect(toggle.closest('[data-slot="sidebar-header"]')).not.toBeNull();
+    expect(toggle.closest(".window-chrome-layer")).toBeNull();
     expect(toggle.closest(".workspace")).toBeNull();
   });
 

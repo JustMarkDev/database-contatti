@@ -297,7 +297,7 @@ pub fn reviewed_corpus() -> Vec<ReviewedCase> {
             id: "direct-assoc-avis-sangue",
             evidence: "AVIS Comunale Associazione Volontari Italiani Sangue Esempio; Cremona",
             category: "Associazioni",
-            subcategory: Some("Volontariato / solidarietà"),
+            subcategory: Some("AVIS"),
             contact_kind: "istituzionale",
             country: "Italia",
             geography: Some("Cremona"),

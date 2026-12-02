@@ -112,10 +112,11 @@ fn migration_refreshes_builtin_deterministic_catalog_to_latest() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .expect("catalog row");
-    assert_eq!(version, "1.4.0");
+    assert_eq!(version, "1.5.0");
     assert!(raw.contains("it.government.regions"));
     assert!(raw.contains("pec.carabinieri.it"));
     assert!(raw.contains("it.tourism.proloco-domain-prefix"));
+    assert!(raw.contains("it.association.avis"));
     assert!(raw.contains("token_evidence"));
 }
 
@@ -2687,6 +2688,464 @@ fn taxonomy_has_unique_canonical_subcategories_and_resolvable_aliases() {
             Some(canonical)
         );
     }
+    assert!(TAXONOMY.iter().any(|(category, subcategories)| {
+        *category == "Associazioni" && subcategories.contains(&"AVIS")
+    }));
+}
+
+#[test]
+fn avis_subcategory_migration_reclassifies_avis_runs() {
+    let db = Connection::open_in_memory().expect("in-memory db");
+    setup_schema(&db).expect("schema");
+    db.execute(
+        "INSERT INTO search_runs(
+            id,query_text,status,seed_count,page_count,lead_count,pdf_found,created_at,source_id,kind
+         ) VALUES('run-avis','Elenco: AVIS','completed',1,1,1,0,'now','dir-avis-nazionale','directory')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO search_leads(
+            id,run_id,email,email_comparison_key,retrieved_at,category,subcategory
+         ) VALUES('lead-avis','run-avis','sede@avis.it','sede@avis.it','now',
+                  'Associazioni','Volontariato / solidarietà')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO contacts(
+            id,email,email_local_part,email_domain,email_tld,status,validation_notes,
+            source_file,category,subcategory,contact_kind,paese
+         ) VALUES('contact-avis','sede@avis.it','sede','avis.it','it','valid','[]',
+                  'cerca-lead/run-avis','Associazioni','Volontariato / solidarietà',
+                  'istituzionale','Italia')",
+        [],
+    )
+    .unwrap();
+    crate::schema::migrate_avis_subcategory(&db).expect("AVIS migration");
+    let lead: String = db
+        .query_row(
+            "SELECT subcategory FROM search_leads WHERE id='lead-avis'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let contact: String = db
+        .query_row(
+            "SELECT subcategory FROM contacts WHERE id='contact-avis'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(lead, "AVIS");
+    assert_eq!(contact, "AVIS");
+    let linked_subcategory: String = db
+        .query_row(
+            "SELECT s.name FROM contacts c JOIN subcategories s ON s.id=c.subcategory_id
+             WHERE c.id='contact-avis'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(linked_subcategory, "AVIS");
+    let exists: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM subcategories s JOIN categories c ON c.id=s.category_id
+             WHERE c.name='Associazioni' AND s.name='AVIS'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(exists, 1);
+}
+
+#[test]
+fn avis_catalog_and_cei_migration_canonicalises_legacy_labels() {
+    let db = Connection::open_in_memory().expect("in-memory db");
+    setup_schema(&db).expect("schema");
+    db.execute(
+        "INSERT INTO search_seeds(id,list_name,url,host,subcategory,status,created_at)
+         VALUES('seed-avis','Elenco: AVIS Veneto','https://www.avisveneto.it/sedi-avis/',
+                'www.avisveneto.it','Volontariato / solidarietà','pending','now')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO search_seeds(id,list_name,url,host,subcategory,status,created_at)
+         VALUES('seed-cei','Elenco: CEI Lombardia',
+                'https://www.chiesacattolica.it/annuario-cei/regione/?id=19',
+                'www.chiesacattolica.it','Diocesi','pending','now')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO contacts(
+            id,email,email_local_part,email_domain,email_tld,status,validation_notes,
+            source_file,category,subcategory,contact_kind,paese,classification_method
+         ) VALUES('contact-avis-det','sede@avis.it','sede','avis.it','it','valid','[]',
+                  'fixture','Associazioni','Volontariato / solidarietà',
+                  'istituzionale','Italia','deterministic')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO contacts(
+            id,email,email_local_part,email_domain,email_tld,status,validation_notes,
+            source_file,category,subcategory,contact_kind,paese
+         ) VALUES('contact-cei','curia@diocesi.example.test','curia','diocesi.example.test',
+                  'test','valid','[]','fixture','Enti religiosi','Diocesi',
+                  'istituzionale','Italia')",
+        [],
+    )
+    .unwrap();
+    crate::schema::migrate_avis_catalog_and_cei_labels(&db).expect("cleanup migration");
+    let subcategory = |sql: &str, id: &str| -> String {
+        db.query_row(sql, params![id], |row| row.get(0)).unwrap()
+    };
+    assert_eq!(
+        subcategory(
+            "SELECT subcategory FROM search_seeds WHERE id=?1",
+            "seed-avis"
+        ),
+        "AVIS"
+    );
+    assert_eq!(
+        subcategory(
+            "SELECT subcategory FROM search_seeds WHERE id=?1",
+            "seed-cei"
+        ),
+        "Diocesi / curia"
+    );
+    assert_eq!(
+        subcategory(
+            "SELECT subcategory FROM contacts WHERE id=?1",
+            "contact-avis-det"
+        ),
+        "AVIS"
+    );
+    assert_eq!(
+        subcategory(
+            "SELECT subcategory FROM contacts WHERE id=?1",
+            "contact-cei"
+        ),
+        "Diocesi / curia"
+    );
+    let linked: String = db
+        .query_row(
+            "SELECT s.name FROM contacts c JOIN subcategories s ON s.id=c.subcategory_id
+             WHERE c.id='contact-cei'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(linked, "Diocesi / curia");
+}
+
+#[test]
+fn avis_legacy_contacts_are_reclassified_by_domain_and_name() {
+    let db = Connection::open_in_memory().expect("in-memory db");
+    setup_schema(&db).expect("schema");
+    let insert = |id: &str, email: &str, organization: &str| {
+        db.execute(
+            "INSERT INTO contacts(
+                id,email,email_local_part,email_domain,email_tld,status,validation_notes,
+                source_file,category,subcategory,contact_kind,paese,organization_name
+             ) VALUES(?1,?2,'info','example.test','test','valid','[]','fixture',
+                      'Associazioni','Volontariato / solidarietà','istituzionale','Italia',?3)",
+            params![id, email, organization],
+        )
+        .unwrap();
+    };
+    insert("avis-domain", "info@avisveneto.it", "Sede Veneto");
+    insert("avis-pec", "protocollo@pec.avis.it", "Sede PEC");
+    insert("avis-subdomain", "info@sub.avis.it", "Sede Sub");
+    insert("avis-vda", "info@avis.vda.it", "Sede VdA");
+    insert("avis-name", "barilavis@gmail.com", "Avis Comunale Barile");
+    insert("not-avis", "info@avisbudget.example.test", "Avis Budget");
+    insert("not-avis-local", "avisbudget@example.test", "Avis Budget");
+    insert("not-avis-source", "info@example.test", "Sede");
+    db.execute(
+        "UPDATE contacts SET source_url='https://notavis.it/page' WHERE id='not-avis-source'",
+        [],
+    )
+    .unwrap();
+    insert("avis-root", "root@example.test", "Sede");
+    db.execute(
+        "UPDATE contacts SET source_url='https://avis.it' WHERE id='avis-root'",
+        [],
+    )
+    .unwrap();
+    insert("not-avis-query", "query@example.test", "Sede");
+    db.execute(
+        "UPDATE contacts SET source_url='https://example.test/?next=https://avis.it/page'
+         WHERE id='not-avis-query'",
+        [],
+    )
+    .unwrap();
+    insert("not-avis-suffix", "info@avis.it.example.test", "Sede");
+    db.execute(
+        "INSERT INTO email_candidates(
+            id,raw_email,canonical_email,category,subcategory,organization_name,source_url,
+            first_seen_at,last_seen_at
+         ) VALUES('cand-avis','avisprovinciale@example.test','avisprovinciale@example.test',
+                  'Associazioni','Volontariato / solidarietà','Avis Provinciale Example',
+                  'https://www.avis.it/page','now','now')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO email_candidates(
+            id,raw_email,canonical_email,category,subcategory,organization_name,source_url,
+            first_seen_at,last_seen_at
+         ) VALUES('cand-not-avis','avisbudget@example.test','avisbudget@example.test',
+                  'Associazioni','Volontariato / solidarietà','Avis Budget',
+                  'https://notavis.it/page','now','now')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR IGNORE INTO reviewed_benchmark_cases(
+            case_id,email,evidence,category,subcategory,contact_kind,country,boundary,reviewed_at
+         ) VALUES('direct-assoc-avis-sangue','avis@example.test','AVIS','Associazioni',
+                  'Volontariato / solidarietà','istituzionale','Italia','taxonomy','now')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE reviewed_benchmark_cases SET subcategory='Volontariato / solidarietà'
+         WHERE case_id='direct-assoc-avis-sangue'",
+        [],
+    )
+    .unwrap();
+    crate::schema::migrate_avis_legacy_contacts(&db).expect("legacy AVIS migration");
+    let subcategory = |id: &str| -> String {
+        db.query_row(
+            "SELECT subcategory FROM contacts WHERE id=?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(subcategory("avis-domain"), "AVIS");
+    assert_eq!(subcategory("avis-pec"), "AVIS");
+    assert_eq!(subcategory("avis-subdomain"), "AVIS");
+    assert_eq!(subcategory("avis-vda"), "AVIS");
+    assert_eq!(subcategory("avis-name"), "AVIS");
+    assert_eq!(subcategory("not-avis"), "Volontariato / solidarietà");
+    assert_eq!(subcategory("not-avis-local"), "Volontariato / solidarietà");
+    assert_eq!(subcategory("not-avis-source"), "Volontariato / solidarietà");
+    assert_eq!(subcategory("avis-root"), "AVIS");
+    assert_eq!(subcategory("not-avis-query"), "Volontariato / solidarietà");
+    assert_eq!(subcategory("not-avis-suffix"), "Volontariato / solidarietà");
+    let candidate = |id: &str| -> String {
+        db.query_row(
+            "SELECT subcategory FROM email_candidates WHERE id=?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(candidate("cand-avis"), "AVIS");
+    assert_eq!(candidate("cand-not-avis"), "Volontariato / solidarietà");
+    let benchmark: String = db
+        .query_row(
+            "SELECT subcategory FROM reviewed_benchmark_cases
+             WHERE case_id='direct-assoc-avis-sangue'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(benchmark, "AVIS");
+    let linked: String = db
+        .query_row(
+            "SELECT s.name FROM contacts c JOIN subcategories s ON s.id=c.subcategory_id
+             WHERE c.id='avis-name'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(linked, "AVIS");
+}
+
+#[test]
+fn coverage_index_is_created_and_idempotent() {
+    let db = Connection::open_in_memory().expect("in-memory db");
+    setup_schema(&db).expect("schema");
+    let exists = |db: &Connection| -> bool {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                           WHERE type='index' AND name='idx_search_leads_coverage')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert!(exists(&db));
+    setup_schema(&db).expect("second schema pass");
+    assert!(exists(&db));
+}
+
+#[test]
+fn directory_crawl_state_round_trips() {
+    let db = Connection::open_in_memory().expect("in-memory db");
+    setup_schema(&db).expect("schema");
+    let cursor = crate::discovery::DirectoryCursor {
+        prefix: "/list/".to_owned(),
+        completed: false,
+        queue: vec!["https://example.test/next".to_owned()],
+        visited: vec!["https://example.test/".to_owned()],
+    };
+    crate::discovery::save_directory_cursor(&db, "src", "example.test", "/list/", &cursor)
+        .expect("save cursor");
+    let loaded = crate::discovery::load_directory_cursors(&db, "src").expect("load cursor");
+    assert_eq!(loaded.get("example.test"), Some(&cursor));
+    let updated = crate::discovery::DirectoryCursor {
+        prefix: "/list/".to_owned(),
+        completed: true,
+        queue: Vec::new(),
+        visited: vec![
+            "https://example.test/".to_owned(),
+            "https://example.test/next".to_owned(),
+        ],
+    };
+    crate::discovery::save_directory_cursor(&db, "src", "example.test", "/list/", &updated)
+        .expect("update cursor");
+    let loaded = crate::discovery::load_directory_cursors(&db, "src").expect("reload cursor");
+    assert_eq!(loaded.get("example.test"), Some(&updated));
+    let completed_at: String = db
+        .query_row(
+            "SELECT completed_at FROM directory_crawl_state
+             WHERE source_id='src' AND host='example.test'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    crate::discovery::save_directory_cursor(&db, "src", "example.test", "/list/", &updated)
+        .expect("save completed cursor again");
+    let again: String = db
+        .query_row(
+            "SELECT completed_at FROM directory_crawl_state
+             WHERE source_id='src' AND host='example.test'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(again, completed_at, "a rerun must not refresh completed_at");
+    db.execute(
+        "UPDATE directory_crawl_state SET completed_at='2000-01-01T00:00:00+00:00'
+         WHERE source_id='src' AND host='example.test'",
+        [],
+    )
+    .unwrap();
+    let expired = crate::discovery::load_directory_cursors(&db, "src").expect("expired cursor");
+    assert!(
+        !expired.contains_key("example.test"),
+        "a completed cursor older than the TTL must be ignored"
+    );
+    crate::discovery::save_directory_cursor(&db, "src", "example.test", "/list/", &updated)
+        .expect("re-arm expired cursor");
+    let rearmed: String = db
+        .query_row(
+            "SELECT completed_at FROM directory_crawl_state
+             WHERE source_id='src' AND host='example.test'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_ne!(rearmed, "2000-01-01T00:00:00+00:00");
+    let rearmed_cursor =
+        crate::discovery::load_directory_cursors(&db, "src").expect("reloaded cursor");
+    assert!(rearmed_cursor.contains_key("example.test"));
+    let in_progress = crate::discovery::DirectoryCursor {
+        prefix: "/list/".to_owned(),
+        completed: false,
+        queue: vec!["https://example.test/again".to_owned()],
+        visited: vec!["https://example.test/".to_owned()],
+    };
+    crate::discovery::save_directory_cursor(&db, "src", "example.test", "/list/", &in_progress)
+        .expect("demote cursor");
+    let cleared: Option<String> = db
+        .query_row(
+            "SELECT completed_at FROM directory_crawl_state
+             WHERE source_id='src' AND host='example.test'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        cleared.is_none(),
+        "an in-progress save must clear completion"
+    );
+}
+
+#[test]
+fn directory_cursor_completed_at_migration_adds_the_column_to_v74() {
+    let db = Connection::open_in_memory().expect("in-memory db");
+    db.execute_batch(
+        "CREATE TABLE directory_crawl_state (
+            source_id TEXT NOT NULL,
+            host TEXT NOT NULL,
+            prefix TEXT NOT NULL DEFAULT '',
+            queue_json TEXT NOT NULL DEFAULT '[]',
+            visited_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(source_id, host)
+        );",
+    )
+    .unwrap();
+    crate::schema::migrate_directory_cursor_completed_at(&db).expect("migration 75");
+    assert!(
+        table_columns(&db, "directory_crawl_state")
+            .unwrap()
+            .iter()
+            .any(|column| column == "completed_at")
+    );
+    crate::schema::migrate_directory_cursor_completed_at(&db).expect("idempotent");
+}
+
+#[test]
+fn directory_cursor_reset_deletes_the_source_rows() {
+    let db = Connection::open_in_memory().expect("in-memory db");
+    setup_schema(&db).expect("schema");
+    let cursor = crate::discovery::DirectoryCursor {
+        prefix: "/list/".to_owned(),
+        completed: false,
+        queue: vec!["https://example.test/next".to_owned()],
+        visited: vec!["https://example.test/".to_owned()],
+    };
+    crate::discovery::save_directory_cursor(&db, "src", "example.test", "/list/", &cursor)
+        .expect("save cursor");
+    assert_eq!(
+        crate::lead_crawl::reset_directory_cursor(&db, "src").expect("reset"),
+        1
+    );
+    assert!(
+        crate::discovery::load_directory_cursors(&db, "src")
+            .expect("load")
+            .is_empty()
+    );
+    assert_eq!(
+        crate::lead_crawl::reset_directory_cursor(&db, "src").expect("reset again"),
+        0
+    );
+}
+
+#[test]
+fn directory_cursor_caps_visited_urls() {
+    let db = Connection::open_in_memory().expect("in-memory db");
+    setup_schema(&db).expect("schema");
+    let cursor = crate::discovery::DirectoryCursor {
+        prefix: "/list/".to_owned(),
+        completed: false,
+        queue: vec!["https://example.test/next".to_owned()],
+        visited: (0..20_005)
+            .map(|index| format!("https://example.test/{index}"))
+            .collect(),
+    };
+    crate::discovery::save_directory_cursor(&db, "src", "example.test", "/list/", &cursor)
+        .expect("save cursor");
+    let loaded = crate::discovery::load_directory_cursors(&db, "src").expect("load cursor");
+    assert_eq!(loaded["example.test"].visited.len(), 20_000);
 }
 
 #[test]

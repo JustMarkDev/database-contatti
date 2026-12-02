@@ -79,12 +79,13 @@ impl Geography {
         provincia: &str,
         regione: &str,
     ) -> (Option<String>, Option<String>, Option<String>) {
-        let province_name = canonical_province(provincia);
+        let province_name = canonical_province(provincia)
+            .or_else(|| crate::ai_enrichment::expand_province(provincia));
         let region_name = canonical_region(regione).or_else(|| {
             province_name.and_then(|name| {
                 PROVINCE_REGIONS
                     .iter()
-                    .find(|(province, _)| *province == name)
+                    .find(|(province, _)| norm(province) == norm(name))
                     .map(|(_, region)| *region)
             })
         });
@@ -131,8 +132,7 @@ pub(super) fn canonical_region(value: &str) -> Option<&'static str> {
     })
 }
 
-/// Full province names only (MIUR). IndicePA's two-letter codes stay
-/// unresolved and the municipality lookup supplies the province instead.
+/// Full province names only (MIUR). `resolve` expands two-letter codes first.
 pub(super) fn canonical_province(value: &str) -> Option<&'static str> {
     let wanted = norm(value);
     (wanted.len() > 2)

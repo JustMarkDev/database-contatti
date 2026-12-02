@@ -38,3 +38,9 @@ opencode.local.json
 
 # private contact corpus with real data, kept only locally
 /data/
+# database snapshots and contact diffs contain real addresses
+*.sqlite3
+*.sqlite3-*
+*.sqlite3.pre-restore
+*.diff.sql
+new-emails.diff

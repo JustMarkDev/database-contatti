@@ -64,6 +64,21 @@ static CFEMAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:data-cfemail\s*=\s*["']|/cdn-cgi/l/email-protection#)([0-9a-f]{4,})"#)
         .expect("valid cfemail regex")
 });
+/// Diocesi di Roma and similar annuari split the mailbox into `data-u` and
+/// `data-d` attributes and reassemble it in JavaScript. Require the plugin's
+/// `protected-email` class so unrelated widgets with the same data attributes
+/// are not turned into leads.
+static ANCHOR_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<a\b[^>]*>").expect("valid anchor tag regex"));
+static CLASS_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:^|\s)class\s*=\s*["']([^"']*)["']"#).expect("valid class attribute regex")
+});
+static DATA_U_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)data-u\s*=\s*["']([^"']+)["']"#).expect("valid data-u regex")
+});
+static DATA_D_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)data-d\s*=\s*["']([^"']+)["']"#).expect("valid data-d regex")
+});
 static ROLE_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\b(referente|responsabile|coordinatore|coordinatrice|dirigente|preside|docente|tutor)[^\n\r:;.,\-–—]{0,48}",
@@ -142,6 +157,7 @@ pub(crate) struct ParsedPage {
     pub(crate) links: Vec<String>,
 }
 
+#[derive(Debug)]
 pub(crate) struct LeadAccumulator {
     email: String,
     pub(crate) comparison_key: String,
@@ -202,7 +218,8 @@ impl LeadContext {
 }
 
 impl LeadAccumulator {
-    #[cfg(test)]
+    /// A lead from a structured public list (open data), with its taxonomy,
+    /// organization and place already known.
     pub(crate) fn from_source(
         email: String,
         is_pec: bool,
@@ -228,6 +245,11 @@ impl LeadAccumulator {
 
     pub(crate) fn email(&self) -> &str {
         &self.email
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pec(&self) -> bool {
+        self.is_pec
     }
 
     #[cfg(test)]
@@ -615,6 +637,33 @@ pub(crate) fn parse_page(base_url: &str, html: &str) -> ParsedPage {
         }
     }
 
+    // Diocesi di Roma annuario: `data-u` + `data-d` are joined by JavaScript.
+    for tag in ANCHOR_TAG_RE.find_iter(html) {
+        let text = tag.as_str();
+        let Some(class) = CLASS_ATTR_RE.captures(text) else {
+            continue;
+        };
+        if !class[1]
+            .split_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("protected-email"))
+        {
+            continue;
+        }
+        let (Some(local), Some(domain)) = (DATA_U_RE.captures(text), DATA_D_RE.captures(text))
+        else {
+            continue;
+        };
+        push_protected_email(
+            &mut emails,
+            &mut seen,
+            html,
+            &local[1],
+            &domain[1],
+            tag.start(),
+            tag.end(),
+        );
+    }
+
     let mut links: Vec<String> = Vec::new();
     let mut pdfs: BTreeSet<String> = BTreeSet::new();
     for captures in HREF_RE.captures_iter(html) {
@@ -646,6 +695,30 @@ fn decode_cfemail(hex: &str) -> Option<String> {
     String::from_utf8(decoded)
         .ok()
         .map(|text| clean_email(&text))
+}
+
+/// Join a JavaScript-protected mailbox (`data-u` + `data-d`) and keep the
+/// visible context around its anchor.
+fn push_protected_email(
+    emails: &mut Vec<EmailHit>,
+    seen: &mut HashSet<String>,
+    html: &str,
+    local: &str,
+    domain: &str,
+    start: usize,
+    end: usize,
+) {
+    let email = clean_email(&format!(
+        "{}@{}",
+        decode_html_entities(local),
+        decode_html_entities(domain)
+    ));
+    if is_valid_email_syntax(&email) && seen.insert(email_comparison_key(&email)) {
+        emails.push(EmailHit {
+            email,
+            context: context_from_html(html, start, end),
+        });
+    }
 }
 
 /// Decode URL-bearing attributes to a fixpoint (bounded): school CMSs emit
@@ -743,6 +816,19 @@ struct HostState {
     crawl: HostCrawl,
 }
 
+/// Resume state of a directory crawl: the pages still queued and those already
+/// read. Persisted per source/host so a rerun continues instead of re-reading
+/// the first `max_pages` of the list.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DirectoryCursor {
+    pub(crate) prefix: String,
+    /// The saved frontier had finished the list; an in-progress empty queue is
+    /// not exhausted and must still run Map.
+    pub(crate) completed: bool,
+    pub(crate) queue: Vec<String>,
+    pub(crate) visited: Vec<String>,
+}
+
 /// Result of crawling one host.
 #[derive(Debug, Default)]
 pub(crate) struct HostCrawl {
@@ -753,6 +839,8 @@ pub(crate) struct HostCrawl {
     pub(crate) outbound: Vec<(String, String)>,
     /// The host the site answered from after redirects, when it differs.
     pub(crate) site_host: Option<String>,
+    /// Directory mode only: frontier to persist for the next run.
+    pub(crate) cursor: Option<DirectoryCursor>,
     /// Stopped or refused by context.dev (credits, capacity, key), not the
     /// site, before the host was read through: the seed stays pending for the
     /// next run, the addresses found so far are kept.
@@ -899,6 +987,8 @@ pub(crate) struct CrawlSettings<'a> {
     /// Directory mode: follow links under the start path and keep links to
     /// other sites (`HostCrawl::outbound`).
     pub(crate) directory: bool,
+    /// Directory mode: follow this path instead of the landing path.
+    pub(crate) directory_prefix: Option<String>,
     pub(crate) ai: Option<&'a crate::lead_ai::LeadAi>,
     pub(crate) cancel: &'a std::sync::atomic::AtomicBool,
 }
@@ -926,8 +1016,38 @@ fn sent<T>(result: &Result<T, crate::contextdev::ContextError>) -> bool {
     )
 }
 
-/// Record a failed page; a context.dev error (not the site's) that stops the
-/// client ends the host. Returns whether to go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageFailure {
+    Continue,
+    RetryLater,
+    Stop,
+}
+
+/// Site/permanent errors keep the page visited and let the host continue;
+/// transient, rate-limit, credit, budget and unauthorized errors end the host
+/// for this run. A stopped client ends it too; in the non-directory page path
+/// the URL was already marked visited before the request, while directory
+/// mode removes it again when requeueing the failed page.
+fn page_failure_action(error: &crate::contextdev::ContextError, stopped: bool) -> PageFailure {
+    if stopped {
+        return PageFailure::Stop;
+    }
+    if error.is_site_failure() {
+        return PageFailure::Continue;
+    }
+    match error {
+        crate::contextdev::ContextError::Unauthorized(_)
+        | crate::contextdev::ContextError::Transient(_)
+        | crate::contextdev::ContextError::RateLimited(_)
+        | crate::contextdev::ContextError::UsageExceeded
+        | crate::contextdev::ContextError::BudgetReached => PageFailure::RetryLater,
+        // A per-URL 400 or malformed body is not worth retrying forever: keep
+        // the page visited and count it toward MAX_HOST_ERRORS.
+        _ => PageFailure::Continue,
+    }
+}
+
+/// Record a failed page. Returns whether to go on with the host.
 fn page_failed(
     settings: &CrawlSettings<'_>,
     state: &mut HostState,
@@ -935,7 +1055,13 @@ fn page_failed(
     error: &crate::contextdev::ContextError,
 ) -> bool {
     state.crawl.errors.push(format!("{url}: {error}"));
-    !settings.stopped()
+    match page_failure_action(error, settings.stopped()) {
+        PageFailure::Continue => true,
+        PageFailure::RetryLater | PageFailure::Stop => {
+            state.crawl.retry_later = true;
+            false
+        }
+    }
 }
 
 /// Map of the site, limited to the seed's path when it has one
@@ -965,7 +1091,7 @@ async fn map_site(
         .filter(|regex| regex.len() <= 256);
     let result = settings
         .context
-        .map(&state.host, regex.as_deref(), None)
+        .map(&state.host, regex.as_deref(), None, settings.directory)
         .await;
     state.crawl.credits += u64::from(sent(&result));
     match result {
@@ -975,6 +1101,7 @@ async fn map_site(
                 .crawl
                 .errors
                 .push(format!("{}: Map: {error}", state.host));
+            state.crawl.retry_later = !error.is_site_failure();
             Vec::new()
         }
     }
@@ -1054,10 +1181,70 @@ pub(crate) fn is_portal(host: &str) -> bool {
 /// best pages by the local score for the seed's category (the model's picks
 /// first when enabled), then role PDFs for schools. At most `max_pages`
 /// Scrape credits plus one for Map. Directory mode reads the list instead.
+/// Directory mode follows links under the seed's own path. `normalize_seed_url`
+/// strips the trailing slash, so rebuild it instead of taking the parent folder:
+/// `/wd-annuario-enti` must stay scoped to the annuario, not the whole host.
+fn directory_prefix(seed: &str) -> String {
+    let path = url_path(seed);
+    let path = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    if path.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("{path}/")
+    }
+}
+
+/// A saved frontier with nothing left to read: the list was completed, so the
+/// next run only reads the landing page for new links and skips Map.
+fn resume_is_exhausted(resume: Option<&DirectoryCursor>) -> bool {
+    resume.is_some_and(|cursor| {
+        cursor.completed && cursor.queue.is_empty() && !cursor.visited.is_empty()
+    })
+}
+
+/// A resumed frontier with pending pages does not need a Map call to find more
+/// work, and a completed one has already covered the list. Only an in-progress
+/// empty queue (a failed Map/stop) still maps.
+fn skip_map_for_resume(resume: Option<&DirectoryCursor>) -> bool {
+    resume_is_exhausted(resume) || resume.is_some_and(|cursor| !cursor.queue.is_empty())
+}
+
+/// A saved cursor only applies while the catalog prefix is unchanged.
+fn usable_resume(
+    resume: Option<DirectoryCursor>,
+    expected_prefix: &str,
+) -> Option<DirectoryCursor> {
+    resume.filter(|cursor| cursor.prefix == expected_prefix)
+}
+
+/// Resume queue/visited for a directory host; the seed is always visited so a
+/// saved frontier cannot re-read the landing page.
+fn resume_directory_state(
+    resume: Option<DirectoryCursor>,
+    seed: &str,
+) -> (VecDeque<String>, HashSet<String>) {
+    let (queue, mut visited) = resume.map_or_else(
+        || (VecDeque::new(), HashSet::new()),
+        |cursor| {
+            (
+                cursor.queue.into_iter().collect(),
+                cursor.visited.into_iter().collect(),
+            )
+        },
+    );
+    visited.insert(seed.to_owned());
+    (queue, visited)
+}
+
 pub(crate) async fn crawl_host(
     settings: &CrawlSettings<'_>,
     seeds: &[String],
     category: Option<&str>,
+    resume: Option<DirectoryCursor>,
 ) -> HostCrawl {
     let Some(host) = seeds.first().and_then(|seed| url_host(seed)) else {
         return HostCrawl {
@@ -1067,21 +1254,24 @@ pub(crate) async fn crawl_host(
     };
     let seed = seeds[0].clone();
     let prefix = settings.directory.then(|| {
-        let path = url_path(&seed);
-        let path = path.split(['?', '#']).next().unwrap_or("");
-        match path.rsplit_once('/') {
-            Some((directory, _)) if !directory.is_empty() => format!("{directory}/"),
-            _ => "/".to_owned(),
-        }
+        settings
+            .directory_prefix
+            .clone()
+            .unwrap_or_else(|| directory_prefix(&seed))
     });
+    let expected_prefix = prefix.clone().unwrap_or_default();
+    let resume = usable_resume(resume, &expected_prefix);
+    let was_completed = resume.as_ref().is_some_and(|cursor| cursor.completed);
+    let skip_map = skip_map_for_resume(resume.as_ref());
+    let (queue, visited) = resume_directory_state(resume, &seed);
     let is_school = category.is_some_and(|category| category.eq_ignore_ascii_case("Istruzione"));
     let mut state = HostState {
         host: host.clone(),
         cap: settings.max_pages.max(1),
         pdf_cap: if is_school { settings.max_pdfs } else { 0 },
         pdf_count: 0,
-        queue: VecDeque::new(),
-        visited: HashSet::from([seed.clone()]),
+        queue,
+        visited,
         seen_content: HashSet::new(),
         seen_emails: HashSet::new(),
         last_page_new: false,
@@ -1114,7 +1304,7 @@ pub(crate) async fn crawl_host(
         Ok(page) => page,
         Err(error) => {
             state.crawl.errors.push(format!("{seed}: {error}"));
-            state.crawl.retry_later = !error.is_site_error();
+            state.crawl.retry_later = !error.is_site_failure();
             return state.crawl;
         }
     };
@@ -1141,6 +1331,7 @@ pub(crate) async fn crawl_host(
     let directory = state.prefix.is_some();
     let mut ranked = rank_candidates(&state.host, &state.visited, &anchors, &[], category);
     let mapped = if settings.stopped()
+        || skip_map
         || (!directory && !settings.map_always && ranked.iter().any(|(_, _, score)| *score > 0))
     {
         Vec::new()
@@ -1151,6 +1342,14 @@ pub(crate) async fn crawl_host(
 
     if directory {
         crawl_directory(settings, &mut state, mapped).await;
+        state.crawl.cursor = Some(DirectoryCursor {
+            prefix: state.prefix.clone().unwrap_or_default(),
+            completed: (!state.crawl.retry_later || was_completed)
+                && state.queue.is_empty()
+                && !state.visited.is_empty(),
+            queue: state.queue.iter().cloned().collect(),
+            visited: state.visited.iter().cloned().collect(),
+        });
         return state.crawl;
     }
 
@@ -1207,6 +1406,22 @@ pub(crate) async fn crawl_host(
     state.crawl
 }
 
+/// Take the next directory URL only when the page budget still allows a read;
+/// otherwise the queue stays untouched for the persisted cursor.
+fn take_directory_url(state: &mut HostState) -> Option<String> {
+    if state.crawl.pages.len() >= state.cap {
+        return None;
+    }
+    state.queue.pop_front()
+}
+
+/// A page that could not be read is not visited: put it back at the front so
+/// the next run retries it instead of silently skipping it.
+fn requeue_failed_page(state: &mut HostState, url: String) {
+    state.visited.remove(&url);
+    state.queue.push_front(url);
+}
+
 /// Directory mode: the list's own pages (from Map and from its links, plus
 /// pagination) up to `max_pages`, the start page included.
 async fn crawl_directory(
@@ -1214,26 +1429,33 @@ async fn crawl_directory(
     state: &mut HostState,
     mapped: Vec<crate::contextdev::MappedUrl>,
 ) {
+    if settings.stopped() {
+        state.crawl.retry_later = true;
+        return;
+    }
     let prefix = state.prefix.clone().unwrap_or_default();
     for page in mapped {
         if state.queue.len() < state.cap * 3
             && url_host(&page.url).is_some_and(|link| same_host(&link, &state.host))
             && url_path(&page.url).starts_with(prefix.as_str())
             && !state.queue.contains(&page.url)
+            && !state.visited.contains(&page.url)
         {
             state.queue.push_back(page.url);
         }
     }
     let mut streak = 0usize;
-    while let Some(url) = state.queue.pop_front() {
-        if state.crawl.pages.len() >= state.cap {
-            break;
+    while let Some(url) = take_directory_url(state) {
+        // A saved frontier can predate a redirect to another host.
+        if url_host(&url).is_none_or(|link| !same_host(&link, &state.host)) {
+            continue;
         }
         if state.visited.contains(&url) || is_pdf_url(&url) {
             continue;
         }
         let before = state.crawl.errors.len();
         if read_page(settings, state, &url).await.is_none() {
+            requeue_failed_page(state, url);
             state.crawl.retry_later = true;
             break;
         }
@@ -1373,6 +1595,29 @@ pub(crate) async fn promote_search_leads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_prefix_keeps_the_landing_path() {
+        assert_eq!(
+            directory_prefix("https://www.diocesi.brescia.it/wd-annuario-enti/"),
+            "/wd-annuario-enti/"
+        );
+        assert_eq!(
+            directory_prefix("https://www.diocesi.brescia.it/wd-annuario-enti"),
+            "/wd-annuario-enti/"
+        );
+        assert_eq!(
+            directory_prefix("https://www.avisveneto.it/sede-regionale/sedi-avis"),
+            "/sede-regionale/sedi-avis/"
+        );
+        assert_eq!(
+            directory_prefix(
+                "https://www.chiesacattolica.it/annuario-cei/diocesi/80/diocesi-di-brescia"
+            ),
+            "/annuario-cei/diocesi/80/diocesi-di-brescia/"
+        );
+        assert_eq!(directory_prefix("https://example.test/"), "/");
+    }
 
     #[test]
     fn internal_addresses_are_recognised() {
@@ -1774,6 +2019,225 @@ mod tests {
         let found: Vec<&str> = parsed.emails.iter().map(|hit| hit.email.as_str()).collect();
         assert_eq!(found, ["utente@example.test"]);
         assert_eq!(decode_cfemail("zz"), None);
+    }
+
+    #[test]
+    fn discovery_directory_cap_keeps_the_next_url_queued() {
+        let mut state = HostState {
+            host: "example.test".to_owned(),
+            cap: 1,
+            pdf_cap: 0,
+            pdf_count: 0,
+            queue: VecDeque::from(["https://example.test/list/next".to_owned()]),
+            visited: HashSet::new(),
+            seen_content: HashSet::new(),
+            seen_emails: HashSet::new(),
+            last_page_new: false,
+            prefix: Some("/list/".to_owned()),
+            crawl: HostCrawl::default(),
+        };
+        state.crawl.pages.push(FetchedPage {
+            url: "https://example.test/list/".to_owned(),
+            html: String::new(),
+            via: "test",
+        });
+        assert!(take_directory_url(&mut state).is_none());
+        assert_eq!(
+            state.queue.front().map(String::as_str),
+            Some("https://example.test/list/next")
+        );
+    }
+
+    #[test]
+    fn discovery_directory_failed_page_is_requeued_not_visited() {
+        let url = "https://example.test/list/failed".to_owned();
+        let mut state = HostState {
+            host: "example.test".to_owned(),
+            cap: 2,
+            pdf_cap: 0,
+            pdf_count: 0,
+            queue: VecDeque::new(),
+            visited: HashSet::from([url.clone()]),
+            seen_content: HashSet::new(),
+            seen_emails: HashSet::new(),
+            last_page_new: false,
+            prefix: Some("/list/".to_owned()),
+            crawl: HostCrawl::default(),
+        };
+        requeue_failed_page(&mut state, url.clone());
+        assert!(!state.visited.contains(&url));
+        assert_eq!(state.queue.front(), Some(&url));
+    }
+
+    #[test]
+    fn discovery_directory_resume_ignores_a_changed_prefix() {
+        let cursor = DirectoryCursor {
+            prefix: "/old/".to_owned(),
+            completed: false,
+            queue: vec!["https://example.test/old/next".to_owned()],
+            visited: vec!["https://example.test/old/".to_owned()],
+        };
+        assert!(usable_resume(Some(cursor.clone()), "/new/").is_none());
+        assert_eq!(usable_resume(Some(cursor.clone()), "/old/"), Some(cursor));
+    }
+
+    #[test]
+    fn discovery_directory_skips_map_for_pending_or_completed_resumes() {
+        assert!(!skip_map_for_resume(None));
+        assert!(!skip_map_for_resume(Some(&DirectoryCursor {
+            prefix: "/list/".to_owned(),
+            completed: false,
+            queue: Vec::new(),
+            visited: vec!["https://example.test/".to_owned()],
+        })));
+        assert!(skip_map_for_resume(Some(&DirectoryCursor {
+            prefix: "/list/".to_owned(),
+            completed: false,
+            queue: vec!["https://example.test/next".to_owned()],
+            visited: vec!["https://example.test/".to_owned()],
+        })));
+        assert!(skip_map_for_resume(Some(&DirectoryCursor {
+            prefix: "/list/".to_owned(),
+            completed: true,
+            queue: Vec::new(),
+            visited: vec!["https://example.test/".to_owned()],
+        })));
+    }
+
+    #[test]
+    fn discovery_directory_resume_is_exhausted_only_with_read_pages_and_no_queue() {
+        assert!(!resume_is_exhausted(None));
+        assert!(!resume_is_exhausted(Some(&DirectoryCursor::default())));
+        assert!(!resume_is_exhausted(Some(&DirectoryCursor {
+            prefix: "/list/".to_owned(),
+            completed: false,
+            queue: vec!["https://example.test/next".to_owned()],
+            visited: vec!["https://example.test/".to_owned()],
+        })));
+        assert!(!resume_is_exhausted(Some(&DirectoryCursor {
+            prefix: "/list/".to_owned(),
+            completed: false,
+            queue: Vec::new(),
+            visited: vec!["https://example.test/".to_owned()],
+        })));
+        assert!(resume_is_exhausted(Some(&DirectoryCursor {
+            prefix: "/list/".to_owned(),
+            completed: true,
+            queue: Vec::new(),
+            visited: vec!["https://example.test/".to_owned()],
+        })));
+    }
+
+    #[test]
+    fn discovery_directory_resume_keeps_frontier_and_seed() {
+        let cursor = DirectoryCursor {
+            prefix: "/list/".to_owned(),
+            completed: false,
+            queue: vec!["https://example.test/list/next".to_owned()],
+            visited: vec!["https://example.test/list/old".to_owned()],
+        };
+        let (queue, visited) = resume_directory_state(Some(cursor), "https://example.test/list/");
+        assert_eq!(
+            queue.into_iter().collect::<Vec<_>>(),
+            ["https://example.test/list/next"]
+        );
+        assert!(visited.contains("https://example.test/list/"));
+        assert!(visited.contains("https://example.test/list/old"));
+    }
+
+    #[test]
+    fn discovery_page_failure_actions_match_the_retry_policy() {
+        use crate::contextdev::ContextError;
+        assert_eq!(
+            page_failure_action(&ContextError::NotFound, false),
+            PageFailure::Continue
+        );
+        assert_eq!(
+            page_failure_action(&ContextError::Failed("PDF_IMAGES_ONLY".to_owned()), false),
+            PageFailure::Continue
+        );
+        assert_eq!(
+            page_failure_action(&ContextError::Transient("x".to_owned()), false),
+            PageFailure::RetryLater
+        );
+        assert_eq!(
+            page_failure_action(&ContextError::BadRequest("x".to_owned()), false),
+            PageFailure::Continue
+        );
+        assert_eq!(
+            page_failure_action(&ContextError::Unauthorized("x".to_owned()), true),
+            PageFailure::Stop
+        );
+        assert_eq!(
+            page_failure_action(&ContextError::NotFound, true),
+            PageFailure::Stop
+        );
+        assert_eq!(
+            page_failure_action(&ContextError::Unauthorized("x".to_owned()), false),
+            PageFailure::RetryLater
+        );
+    }
+
+    #[test]
+    fn discovery_stopped_page_failure_keeps_the_host_pending() {
+        use crate::contextdev::ContextError;
+        let context = crate::contextdev::ContextDev::new("test-key".to_owned(), 1, None).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let settings = CrawlSettings {
+            context: &context,
+            max_pages: 1,
+            extend_to: 0,
+            map_always: false,
+            max_pdfs: 0,
+            directory: true,
+            directory_prefix: None,
+            ai: None,
+            cancel: &cancel,
+        };
+        let mut state = HostState {
+            host: "example.test".to_owned(),
+            cap: 1,
+            pdf_cap: 0,
+            pdf_count: 0,
+            queue: VecDeque::new(),
+            visited: HashSet::new(),
+            seen_content: HashSet::new(),
+            seen_emails: HashSet::new(),
+            last_page_new: false,
+            prefix: Some("/".to_owned()),
+            crawl: HostCrawl::default(),
+        };
+        assert!(!page_failed(
+            &settings,
+            &mut state,
+            "https://example.test/role.pdf",
+            &ContextError::UsageExceeded
+        ));
+        assert!(state.crawl.retry_later);
+    }
+
+    #[test]
+    fn discovery_data_u_data_d_addresses_are_joined() {
+        let html = r#"<a class="protected-email" data-u="santamariaassunta" data-d="diocesidiroma.it">Email</a>"#;
+        let parsed = parse_page("https://www.diocesidiroma.it/phpenti/ente/?ID=114", html);
+        let found: Vec<&str> = parsed.emails.iter().map(|hit| hit.email.as_str()).collect();
+        assert_eq!(found, ["santamariaassunta@diocesidiroma.it"]);
+        let reversed =
+            r#"<a class="protected-email" data-d="diocesidiroma.it" data-u="curia">Email</a>"#;
+        let parsed = parse_page("https://www.diocesidiroma.it/phpenti/ente/?ID=80", reversed);
+        let found: Vec<&str> = parsed.emails.iter().map(|hit| hit.email.as_str()).collect();
+        assert_eq!(found, ["curia@diocesidiroma.it"]);
+        let unrelated = r#"<a data-u="info" data-d="example.test">widget</a>"#;
+        let parsed = parse_page("https://example.test/", unrelated);
+        assert!(parsed.emails.is_empty());
+        let lookalike =
+            r#"<a class="unprotected-email" data-u="info" data-d="example.test">widget</a>"#;
+        let parsed = parse_page("https://example.test/", lookalike);
+        assert!(parsed.emails.is_empty());
+        let data_class =
+            r#"<a data-class="protected-email" data-u="info" data-d="example.test">widget</a>"#;
+        let parsed = parse_page("https://example.test/", data_class);
+        assert!(parsed.emails.is_empty());
     }
 
     #[test]

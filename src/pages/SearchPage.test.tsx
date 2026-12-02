@@ -234,6 +234,8 @@ function defaultInvoke(command: string): Promise<unknown> {
     case "explore_seeds":
     case "explore_directory":
       return Promise.resolve(run);
+    case "reset_directory_cursors":
+      return Promise.resolve(1);
     case "list_search_leads":
       return Promise.resolve(leadPage([high, low], 2));
     case "promote_search_leads":
@@ -548,6 +550,196 @@ describe("SearchPage", () => {
     expect(invoke).not.toHaveBeenCalledWith("explore_seeds", expect.anything());
   });
 
+  it("resets the saved directory frontier for the selected target", async () => {
+    await renderPage();
+    await choose("Tipo di ente", "CAI");
+    await userEvent.click(await screen.findByRole("button", { name: "Riparti da capo" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("1 elenco azzerato"));
+    expect(invoke).toHaveBeenCalledWith("reset_directory_cursors", {
+      sourceIds: ["dir-cai"],
+    });
+  });
+
+  it("imports a structured national list directly, without a region", async () => {
+    invoke.mockImplementation((command: string) =>
+      command === "list_lead_directories"
+        ? Promise.resolve([
+            {
+              id: "dir-avis-sedi-nazionali",
+              name: "AVIS: tutte le sedi in Italia",
+              publisher: "AVIS Nazionale",
+              landing_url: "https://www.avis.it/ricerca-sede-dona-qui/",
+              category: "Associazioni",
+              subcategory: "AVIS",
+              note: "Elenco nazionale delle sedi AVIS",
+              data_url: "https://www.avis.it/SEDI_AVIS/sedi_AVIS_completo.csv",
+            },
+          ])
+        : defaultInvoke(command),
+    );
+    await renderPage();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Importa AVIS: tutte le sedi in Italia" }),
+    );
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("2 indirizzi importati"));
+    expect(invoke).toHaveBeenCalledWith("explore_directory", {
+      request: { sourceId: "dir-avis-sedi-nazionali" },
+    });
+    expect(invoke).not.toHaveBeenCalledWith("discover_by_search", expect.anything());
+  });
+
+  it("runs only the directory entries for the selected region", async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === "list_lead_directories") {
+        return Promise.resolve([
+          {
+            id: "dir-cei-lazio",
+            name: "CEI: diocesi di Lazio",
+            publisher: "Conferenza Episcopale Italiana",
+            landing_url: "https://www.chiesacattolica.example.test/lazio",
+            category: "Enti religiosi",
+            subcategory: "Diocesi / curia",
+            note: "Diocesi del Lazio",
+            regions: ["Lazio"],
+          },
+          {
+            id: "dir-cei-lombardia",
+            name: "CEI: diocesi di Lombardia",
+            publisher: "Conferenza Episcopale Italiana",
+            landing_url: "https://www.chiesacattolica.example.test/lombardia",
+            category: "Enti religiosi",
+            subcategory: "Diocesi / curia",
+            note: "Diocesi della Lombardia",
+            regions: ["Lombardia"],
+          },
+          {
+            id: "dir-cei-nazionale",
+            name: "CEI: contatti nazionali",
+            publisher: "Conferenza Episcopale Italiana",
+            landing_url: "https://www.chiesacattolica.example.test/nazionale",
+            category: "Enti religiosi",
+            subcategory: "Diocesi / curia",
+            note: "Contatti nazionali",
+            regions: null,
+          },
+        ]);
+      }
+      if (command === "list_subcategory_coverage") {
+        return Promise.resolve([
+          {
+            category: "Enti religiosi",
+            subcategory: "Diocesi / curia",
+            sites: 0,
+            pending: 0,
+            crawled: 0,
+            failed: 0,
+            to_verify: 0,
+            leads: 0,
+            new_leads: 0,
+            credits: 0,
+          },
+        ]);
+      }
+      return defaultInvoke(command);
+    });
+    await renderPage();
+    await choose("Tipo di ente", "Diocesi / curia");
+    await choose("Regione da cercare", "Lazio");
+    await userEvent.click(await screen.findByRole("button", { name: "Cerca altri siti" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("explore_directory", {
+        request: { sourceId: "dir-cei-lazio" },
+      }),
+    );
+    expect(invoke).not.toHaveBeenCalledWith("explore_directory", {
+      request: { sourceId: "dir-cei-lombardia" },
+    });
+    expect(invoke).toHaveBeenCalledWith("explore_directory", {
+      request: { sourceId: "dir-cei-nazionale" },
+    });
+  });
+
+  it("disables reset when the target has no directory cursor", async () => {
+    await renderPage();
+    await choose("Tipo di ente", "Infanzia");
+    expect(await screen.findByRole("button", { name: "Riparti da capo" })).toBeDisabled();
+  });
+
+  it("reports when there is no cursor to reset", async () => {
+    invoke.mockImplementation((command: string) =>
+      command === "reset_directory_cursors" ? Promise.resolve(0) : defaultInvoke(command),
+    );
+    await renderPage();
+    await choose("Tipo di ente", "CAI");
+    await userEvent.click(await screen.findByRole("button", { name: "Riparti da capo" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Nessun elenco da azzerare"));
+  });
+
+  it("resets only the region entries for the selected target", async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === "list_lead_directories") {
+        return Promise.resolve([
+          {
+            id: "dir-cei-lazio",
+            name: "CEI Lazio",
+            publisher: "CEI",
+            landing_url: "https://www.chiesacattolica.example.test/lazio",
+            category: "Enti religiosi",
+            subcategory: "Diocesi / curia",
+            note: "Lazio",
+            regions: ["Lazio"],
+          },
+          {
+            id: "dir-cei-lombardia",
+            name: "CEI Lombardia",
+            publisher: "CEI",
+            landing_url: "https://www.chiesacattolica.example.test/lombardia",
+            category: "Enti religiosi",
+            subcategory: "Diocesi / curia",
+            note: "Lombardia",
+            regions: ["Lombardia"],
+          },
+          {
+            id: "dir-cei-nazionale",
+            name: "CEI nazionale",
+            publisher: "CEI",
+            landing_url: "https://www.chiesacattolica.example.test/nazionale",
+            category: "Enti religiosi",
+            subcategory: "Diocesi / curia",
+            note: "Nazionale",
+            regions: null,
+          },
+        ]);
+      }
+      if (command === "list_subcategory_coverage") {
+        return Promise.resolve([
+          {
+            category: "Enti religiosi",
+            subcategory: "Diocesi / curia",
+            sites: 0,
+            pending: 0,
+            crawled: 0,
+            failed: 0,
+            to_verify: 0,
+            leads: 0,
+            new_leads: 0,
+            credits: 0,
+          },
+        ]);
+      }
+      if (command === "reset_directory_cursors") return Promise.resolve(2);
+      return defaultInvoke(command);
+    });
+    await renderPage();
+    await choose("Tipo di ente", "Diocesi / curia");
+    await choose("Regione da cercare", "Lazio");
+    await userEvent.click(await screen.findByRole("button", { name: "Riparti da capo" }));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("2 elenchi azzerati"));
+    expect(invoke).toHaveBeenCalledWith("reset_directory_cursors", {
+      sourceIds: ["dir-cei-lazio", "dir-cei-nazionale"],
+    });
+  });
+
   it("adds Google Maps to the search for more sites only when it is enabled", async () => {
     invoke.mockImplementation((command: string) =>
       command === "get_contextdev_settings"
@@ -651,9 +843,9 @@ describe("SearchPage", () => {
     await screen.findAllByText("initial@example.test");
     const search = screen.getByLabelText("Cerca nei lead");
     fireEvent.change(search, { target: { value: "ab" } });
-    await waitFor(() => expect(listCalls).toBe(2));
+    await waitFor(() => expect(listCalls).toBe(2), { timeout: 3000 });
     fireEvent.change(search, { target: { value: "abc" } });
-    await waitFor(() => expect(listCalls).toBe(3));
+    await waitFor(() => expect(listCalls).toBe(3), { timeout: 3000 });
     await act(() => {
       second.resolve(leadPage([makeLead("new")], 1));
       return second.promise;

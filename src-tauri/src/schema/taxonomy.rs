@@ -769,6 +769,7 @@ pub const TAXONOMY: &[(&str, &[&str])] = &[
         "Associazioni",
         &[
             "Alpini",
+            "AVIS",
             "CAI",
             "NOI",
             "Associazione genitori",
@@ -920,6 +921,269 @@ pub(crate) fn seed_taxonomy(db: &Connection) -> Result<(), String> {
 
 pub(crate) fn migrate_expanded_domain_taxonomy(db: &Connection) -> Result<(), String> {
     seed_taxonomy(db)?;
+    Ok(())
+}
+
+/// Migration 70: AVIS is its own subcategory, like CAI, Lions and Rotary, so an
+/// AVIS lead stays filterable after promotion. Existing AVIS runs that used the
+/// generic volunteering label are reclassified through their run/source link.
+pub(crate) fn migrate_avis_subcategory(db: &Connection) -> Result<(), String> {
+    seed_taxonomy(db)?;
+    if has_table(db, "search_runs")? && has_table(db, "search_leads")? && has_table(db, "contacts")?
+    {
+        db.execute(
+            "UPDATE search_leads SET subcategory='AVIS'
+             WHERE subcategory='Volontariato / solidarietà'
+               AND run_id IN (SELECT id FROM search_runs WHERE source_id LIKE 'dir-avis-%')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        db.execute(
+            "UPDATE contacts SET
+                 category='Associazioni',
+                 category_id=(SELECT id FROM categories WHERE name='Associazioni'),
+                 subcategory='AVIS',
+                 subcategory_id=(
+                     SELECT s.id FROM subcategories s
+                     JOIN categories c ON c.id=s.category_id
+                     WHERE c.name='Associazioni' AND s.name='AVIS'
+                 )
+             WHERE category='Associazioni'
+               AND subcategory='Volontariato / solidarietà'
+               AND source_file IN (
+                   SELECT 'cerca-lead/'||id FROM search_runs WHERE source_id LIKE 'dir-avis-%'
+               )",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Migration 71: finish the AVIS/CEI cleanup after migration 70.
+/// - CEI directories used the free-text `Diocesi`; canonicalise it to
+///   `Diocesi / curia` in contacts, candidates, claims and benchmark cases.
+/// - AVIS seeds and deterministic `avis.it` addresses still used the generic
+///   volunteering label; move them to `AVIS`.
+/// - Built-in deterministic catalog 1.5.0 moves `avis.it` from the volunteering
+///   rule to its own `AVIS` rule and re-evaluates deterministic contacts.
+pub(crate) fn migrate_avis_catalog_and_cei_labels(db: &Connection) -> Result<(), String> {
+    migrate_canonical_subcategory_labels(db)?;
+
+    for table in ["search_leads", "search_seeds"] {
+        if has_table(db, table)? {
+            db.execute(
+                &format!(
+                    "UPDATE {table} SET subcategory='Diocesi / curia'
+                     WHERE lower(trim(coalesce(subcategory,'')))=lower('Diocesi')"
+                ),
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+    }
+
+    if has_table(db, "search_leads")? {
+        db.execute(
+            "UPDATE search_leads SET subcategory='AVIS'
+             WHERE subcategory='Volontariato / solidarietà'
+               AND (lower(email) LIKE '%@avis.it'
+                    OR lower(email) LIKE '%@pec.avis.it'
+                    OR lower(email) LIKE '%@avis.vda.it'
+                    OR lower(email) LIKE '%@%.avis.vda.it')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+
+    if has_table(db, "search_seeds")? {
+        db.execute(
+            "UPDATE search_seeds SET subcategory='AVIS'
+             WHERE subcategory='Volontariato / solidarietà'
+               AND (list_name LIKE 'Elenco: AVIS%'
+                    OR url LIKE '%://avis.it/%' OR url LIKE '%://www.avis.it/%'
+                    OR url LIKE '%://avis.vda.it/%' OR url LIKE '%://www.avis.vda.it/%'
+                    OR url LIKE '%://avisveneto.it/%' OR url LIKE '%://www.avisveneto.it/%'
+                    OR url LIKE '%://avis-liguria.it/%' OR url LIKE '%://www.avis-liguria.it/%'
+                    OR url LIKE '%://avispiemonte.it/%' OR url LIKE '%://www.avispiemonte.it/%'
+                    OR url LIKE '%://avisprovincialepadova.it/%'
+                    OR url LIKE '%://www.avisprovincialepadova.it/%'
+                    OR url LIKE '%://avisemiliaromagna.it/%'
+                    OR url LIKE '%://www.avisemiliaromagna.it/%')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+
+    super::refresh_builtin_deterministic_catalog(db, "1.5.0")?;
+
+    if has_table(db, "email_candidates")? {
+        db.execute(
+            "UPDATE email_candidates SET subcategory='AVIS'
+             WHERE lower(trim(coalesce(subcategory,'')))=lower('Volontariato / solidarietà')
+               AND (lower(canonical_email) LIKE '%@avis.it'
+                    OR lower(canonical_email) LIKE '%@pec.avis.it'
+                    OR contact_id IN (SELECT id FROM contacts WHERE subcategory='AVIS'))",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    if has_table(db, "classification_claims")? {
+        db.execute(
+            "UPDATE classification_claims SET subcategory='AVIS'
+             WHERE lower(trim(coalesce(subcategory,'')))=lower('Volontariato / solidarietà')
+               AND contact_id IN (SELECT id FROM contacts WHERE subcategory='AVIS')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Migration 72: AVIS contacts and leads that predate the directory catalog.
+/// They may not be linked to a `dir-avis-*` run, so match the published AVIS
+/// domains, the AVIS organization name and the source URL. The generic
+/// volunteering label is replaced only for these AVIS signals.
+pub(crate) fn migrate_avis_legacy_contacts(db: &Connection) -> Result<(), String> {
+    const AVIS_HOSTS: [&str; 7] = [
+        "avis.it",
+        "avis.vda.it",
+        "avisveneto.it",
+        "avis-liguria.it",
+        "avispiemonte.it",
+        "avisprovincialepadova.it",
+        "avisemiliaromagna.it",
+    ];
+    let domain = AVIS_HOSTS
+        .iter()
+        .map(|host| format!("lower(email) LIKE '%@{host}' OR lower(email) LIKE '%@%.{host}'"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let name = "lower(coalesce(organization_name,'')) LIKE '%avis comunale%'
+        OR lower(coalesce(organization_name,'')) LIKE '%avis provinciale%'
+        OR lower(coalesce(organization_name,'')) LIKE '%avis regionale%'
+        OR lower(coalesce(organization_name,'')) LIKE '%avis nazionale%'
+        OR lower(coalesce(organization_name,'')) LIKE '%avis equiparata%'";
+    let source = AVIS_HOSTS
+        .iter()
+        .map(|host| {
+            format!(
+                "lower(coalesce(source_url,'')) IN
+                     ('http://{host}','https://{host}','http://www.{host}','https://www.{host}')
+                 OR lower(coalesce(source_url,'')) LIKE 'http://{host}/%'
+                 OR lower(coalesce(source_url,'')) LIKE 'https://{host}/%'
+                 OR lower(coalesce(source_url,'')) LIKE 'http://www.{host}/%'
+                 OR lower(coalesce(source_url,'')) LIKE 'https://www.{host}/%'
+                 OR lower(coalesce(source_url,'')) LIKE 'http://%.{host}/%'
+                 OR lower(coalesce(source_url,'')) LIKE 'https://%.{host}/%'"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let seed_url = AVIS_HOSTS
+        .iter()
+        .map(|host| {
+            format!(
+                "url IN ('http://{host}','https://{host}','http://www.{host}','https://www.{host}')
+                 OR url LIKE 'http://{host}/%' OR url LIKE 'https://{host}/%'
+                 OR url LIKE 'http://www.{host}/%' OR url LIKE 'https://www.{host}/%'
+                 OR url LIKE 'http://%.{host}/%' OR url LIKE 'https://%.{host}/%'"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let generic = "lower(trim(coalesce(subcategory,'')))=lower('Volontariato / solidarietà')";
+
+    db.execute(
+        &format!(
+            "UPDATE contacts SET
+                 category='Associazioni',
+                 category_id=(SELECT id FROM categories WHERE name='Associazioni'),
+                 subcategory='AVIS',
+                 subcategory_id=(
+                     SELECT s.id FROM subcategories s
+                     JOIN categories c ON c.id=s.category_id
+                     WHERE c.name='Associazioni' AND s.name='AVIS'
+                 )
+             WHERE category='Associazioni' AND ({generic})
+               AND ({domain} OR {name} OR {source})"
+        ),
+        [],
+    )
+    .map_err(|error| error.to_string())?;
+
+    if has_table(db, "search_leads")? {
+        let lead_name = "lower(coalesce(organization,'')) LIKE '%avis comunale%'
+            OR lower(coalesce(organization,'')) LIKE '%avis provinciale%'
+            OR lower(coalesce(organization,'')) LIKE '%avis regionale%'
+            OR lower(coalesce(organization,'')) LIKE '%avis nazionale%'
+            OR lower(coalesce(organization,'')) LIKE '%avis equiparata%'";
+        db.execute(
+            &format!(
+                "UPDATE search_leads SET subcategory='AVIS'
+                 WHERE ({generic}) AND ({domain} OR {lead_name} OR {source})"
+            ),
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+
+    if has_table(db, "search_seeds")? {
+        db.execute(
+            &format!(
+                "UPDATE search_seeds SET subcategory='AVIS'
+                 WHERE lower(trim(coalesce(subcategory,'')))=lower('Volontariato / solidarietà')
+                   AND (list_name LIKE 'Elenco: AVIS%'
+                        OR lower(coalesce(name,'')) LIKE '%avis comunale%'
+                        OR lower(coalesce(name,'')) LIKE '%avis provinciale%'
+                        OR lower(coalesce(name,'')) LIKE '%avis regionale%'
+                        OR lower(coalesce(name,'')) LIKE '%avis nazionale%'
+                        OR {seed_url})"
+            ),
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+
+    if has_table(db, "email_candidates")? {
+        let candidate_domain = AVIS_HOSTS
+            .iter()
+            .map(|host| {
+                format!(
+                    "lower(canonical_email) LIKE '%@{host}'
+                     OR lower(canonical_email) LIKE '%@%.{host}'"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        db.execute(
+            &format!(
+                "UPDATE email_candidates SET subcategory='AVIS'
+                 WHERE lower(trim(coalesce(subcategory,'')))=lower('Volontariato / solidarietà')
+                   AND ({candidate_domain} OR {name} OR {source}
+                        OR contact_id IN (SELECT id FROM contacts WHERE subcategory='AVIS'))"
+            ),
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    if has_table(db, "classification_claims")? {
+        db.execute(
+            "UPDATE classification_claims SET subcategory='AVIS'
+             WHERE lower(trim(coalesce(subcategory,'')))=lower('Volontariato / solidarietà')
+               AND contact_id IN (SELECT id FROM contacts WHERE subcategory='AVIS')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    if has_table(db, "reviewed_benchmark_cases")? {
+        db.execute(
+            "UPDATE reviewed_benchmark_cases SET subcategory='AVIS'
+             WHERE case_id='direct-assoc-avis-sangue'",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 

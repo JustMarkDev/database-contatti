@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
 
 /**
- * Regression guards for the single-island layout, the Windows/default-chrome
- * sidebar-toggle clearance, and the overlay paint order.
+ * Regression guards for the single-island layout, the sidebar header toggle,
+ * and the overlay paint order.
  *
  * The island flattening rules must stay UNLAYERED. Tailwind's utilities layer
  * (emitted by `@import "tailwindcss"`) always beats `@layer components`, so a
@@ -101,7 +101,6 @@ const css = stripComments(appCssSource);
 const scanCss = stripCommentsAndStrings(appCssSource);
 
 const LAYER_PRELUDE = /^@layer(?:\s|$)/;
-const MOBILE_MEDIA_PRELUDE = /@media\s*\(\s*max-width:\s*767px\s*\)/;
 const SELECTOR_BOUNDARY_BEFORE = new Set(["{", "}", ";", ","]);
 
 interface BlockFrame {
@@ -353,62 +352,23 @@ describe("island section dividers", () => {
   });
 });
 
-describe("default-chrome toggle clearance", () => {
-  it("pins the toggle to the top-right corner on default chrome", () => {
-    const body = ruleBodyFor(':root[data-window-chrome="default"] .window-traffic-toggle');
-    expect(body).toContain("right: var(--sidebar-island-inset)");
-    expect(body).toContain("left: auto");
-    expect(body).toContain("top: var(--sidebar-island-inset)");
+describe("sidebar toggle placement", () => {
+  it("anchors the toggle to the sidebar header row instead of the window corner", () => {
+    const body = ruleBodyFor(".sidebar-header-row");
+    expect(body).toContain("display: flex");
+    expect(body).toContain("align-items: center");
+    expect(ruleBodyFor(".sidebar-header-toggle")).toContain("margin-left: auto");
   });
 
-  it("keeps the non-overlay fallback selector in the same rule as the :root default", () => {
-    const defaultBody = ruleBodyFor(':root[data-window-chrome="default"] .window-traffic-toggle');
-    const fallbackBody = ruleBodyFor(
-      ".window-chrome-layer:not(.window-chrome-overlay) .window-traffic-toggle",
-    );
-    for (const declaration of [
-      "top: var(--sidebar-island-inset)",
-      "right: var(--sidebar-island-inset)",
-      "left: auto",
-    ]) {
-      expect(defaultBody, declaration).toContain(declaration);
-      expect(fallbackBody, declaration).toContain(declaration);
-    }
+  it("stacks brand and toggle in the collapsed icon rail", () => {
+    const body = ruleBodyFor('[data-slot="sidebar"][data-collapsible="icon"] .sidebar-header-row');
+    expect(body).toContain("flex-direction: column");
   });
 
-  it("reserves header space for the toggle size plus an explicit clearance gap", () => {
-    const body = ruleBodyFor(':root[data-window-chrome="default"] .island-section-header');
-    expect(body).toContain("padding-right");
-    expect(body).toContain("var(--titlebar-toggle-size)");
-    expect(body).toContain("20px");
-    // 12px is the deliberate breathing margin documented next to the rule.
-    expect(body).toContain("12px");
-  });
-
-  it("resets the clearance to the base gutter on mobile", () => {
-    const selector = ':root[data-window-chrome="default"] .island-section-header';
-    const mobileResets = ruleSelectorIndices(css, selector)
-      .map((_, occurrence) => ({
-        occurrence,
-        braceIndex: openingBraceAt(css, selector, occurrence),
-      }))
-      .filter(({ braceIndex }) =>
-        framesAt(scanCss, braceIndex).some((frame) => MOBILE_MEDIA_PRELUDE.test(frame.prelude)),
-      );
-    expect(mobileResets.length, "mobile reset rule").toBeGreaterThanOrEqual(1);
-    for (const reset of mobileResets) {
-      // The clearance rule it overrides is unlayered, so the reset must be too.
-      const enclosing = framesAt(scanCss, reset.braceIndex);
-      expect(
-        enclosing.some((frame) => frame.isLayer),
-        "mobile reset must be unlayered",
-      ).toBe(false);
-      expect(ruleBody(css, scanCss, selector, reset.occurrence)).toContain("padding-right: 20px");
-    }
-  });
-
-  it("defines the toggle size variable used by the clearance calc", () => {
-    expect(css).toMatch(/--titlebar-toggle-size:\s*\d+px/);
+  it("removes the old floating chrome toggle and its header clearance", () => {
+    expect(css).not.toContain(".window-traffic-toggle");
+    expect(css).not.toContain("--titlebar-toggle-size");
+    expect(ruleBodyFor(".sidebar-header-row")).toContain("align-items: center");
   });
 });
 

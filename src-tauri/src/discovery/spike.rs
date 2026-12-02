@@ -82,6 +82,7 @@ async fn contextdev_live_spike() {
         map_always: false,
         max_pdfs: 0,
         directory: false,
+        directory_prefix: None,
         ai: None,
         cancel: &cancel,
     };
@@ -98,7 +99,7 @@ async fn contextdev_live_spike() {
         for seed in seeds {
             let before = context.credits_used();
             let started = Instant::now();
-            let crawl = crawl_host(&settings, &[seed[0].clone()], Some(category)).await;
+            let crawl = crawl_host(&settings, &[seed[0].clone()], Some(category), None).await;
             let credits = context.credits_used() - before;
             let host = crawl.site_host.clone().unwrap_or_else(|| seed[1].clone());
             let found: HashSet<String> = crawl
@@ -147,8 +148,14 @@ async fn contextdev_live_spike() {
             .iter()
             .find(|(name, _)| name == category)
             .map(|(_, phrase)| *phrase);
-        let plain = context.map(host, None, None).await.unwrap_or_default();
-        let searched = context.map(host, None, phrase).await.unwrap_or_default();
+        let plain = context
+            .map(host, None, None, false)
+            .await
+            .unwrap_or_default();
+        let searched = context
+            .map(host, None, phrase, false)
+            .await
+            .unwrap_or_default();
         let home = crawl.pages.first();
         let anchors = home.map_or_else(Vec::new, |page| page_anchors(&page.url, &page.html));
         let ranked = rank_candidates(host, &HashSet::new(), &anchors, &plain, Some(category));
@@ -284,7 +291,7 @@ async fn contextdev_live_spike() {
         &[],
     );
     for hub in hubs {
-        let crawl = crawl_host(&settings, &[hub[0].clone()], None).await;
+        let crawl = crawl_host(&settings, &[hub[0].clone()], None, None).await;
         let fresh = crawl
             .outbound
             .iter()

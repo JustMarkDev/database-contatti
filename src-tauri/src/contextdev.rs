@@ -22,9 +22,17 @@ const SEARCH_TIMEOUT_MS: u64 = 30_000;
 /// Above the longest server-side deadline, so it arrives as a clean 408.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(90);
 const MAP_MAX_LINKS: &str = "1000";
+/// Server-side noise filter for Map (documented at
+/// https://docs.context.dev/map/filter-and-search.md): feeds, login/privacy
+/// pages, tags and paginated archives never hold an institution's own role
+/// mailboxes. Event and calendar pages are kept: they can carry a contact.
+const MAP_EXCLUDE_URL_REGEX: &str = r"(?i)(?:/feed/?$|/rss/?$|/wp-login(?:[-_.\/?#]|$)|/login(?:[-_.\/?#]|$)|/privacy(?:[-_.\/?#]|$)|/cookie(?:[-_.\/?#]|$)|/tag/|/author/|/page/\d+|/search(?:[-_.\/?#]|$))";
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
-/// Social, directory and booking sites never hold an institution's own role mailboxes.
-pub(crate) const EXCLUDED_DOMAINS: [&str; 13] = [
+/// Social, marketplace and booking platforms are not organization sources.
+/// Italian directories (PagineGialle, TuttoItalia, Comuni-Italiani, …) are
+/// allowed: they can be the only public source, and the stored source URL keeps
+/// the provenance.
+pub(crate) const EXCLUDED_DOMAINS: [&str; 15] = [
     "facebook.com",
     "instagram.com",
     "youtube.com",
@@ -33,11 +41,13 @@ pub(crate) const EXCLUDED_DOMAINS: [&str; 13] = [
     "twitter.com",
     "wikipedia.org",
     "tripadvisor.it",
-    "paginegialle.it",
-    "paginebianche.it",
     "booking.com",
     "airbnb.com",
     "airbnb.it",
+    "subito.it",
+    "kijiji.it",
+    "amazon.it",
+    "ebay.it",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,9 +75,23 @@ impl ContextError {
         matches!(self, Self::Failed(message) if message.starts_with("WEBSITE_ACCESS_ERROR"))
     }
 
-    /// Only these mark a seed `failed`; credit and capacity errors leave it pending.
-    pub(crate) fn is_site_error(&self) -> bool {
-        matches!(self, Self::Blocked | Self::NotFound | Self::Failed(_))
+    /// A failure owned by the site (blocked, 404/410, unreachable, a scanned
+    /// PDF without text). A plain malformed/protocol `Failed` stays retryable,
+    /// and so do key/request errors: a revoked key must not permanently fail
+    /// every in-flight seed.
+    pub(crate) fn is_site_failure(&self) -> bool {
+        match self {
+            Self::Blocked | Self::NotFound => true,
+            Self::Failed(message) => {
+                self.is_access_error()
+                    || message.starts_with("indirizzo non pubblico")
+                    || message.starts_with("URL non http")
+                    || message.starts_with("PDF_IMAGES_ONLY")
+                    || message.contains("HTTP 404")
+                    || message.contains("HTTP 410")
+            }
+            _ => false,
+        }
     }
 }
 
@@ -125,6 +149,7 @@ fn api_error(status: u16, body: &str, retry_after: Option<u64>) -> ContextError 
         }
         400 => ContextError::BadRequest(message),
         401 | 403 => ContextError::Unauthorized(message),
+        404 | 410 => ContextError::NotFound,
         408 | 500..=599 => ContextError::Transient(message),
         _ => ContextError::Failed(message),
     }
@@ -642,6 +667,7 @@ impl ContextDev {
         domain: &str,
         url_regex: Option<&str>,
         search: Option<&str>,
+        directory: bool,
     ) -> Result<Vec<MappedUrl>, ContextError> {
         check_public_host(domain)?;
         let timeout = MAP_TIMEOUT_MS.to_string();
@@ -651,6 +677,9 @@ impl ContextDev {
             ("timeoutOpts[milliseconds]", timeout.as_str()),
             ("timeoutOpts[behavior]", "fail"),
         ];
+        if directory {
+            query.push(("excludeUrlRegex", MAP_EXCLUDE_URL_REGEX));
+        }
         query.extend(url_regex.map(|regex| ("urlRegex", regex)));
         query.extend(search.map(|text| ("search", text)));
         self.call(
@@ -884,6 +913,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn map_exclude_regex_is_short_and_matches_privacy_variants() {
+        assert!(MAP_EXCLUDE_URL_REGEX.len() <= 256);
+        let regex = regex::Regex::new(MAP_EXCLUDE_URL_REGEX).expect("valid RE2");
+        for url in [
+            "https://example.test/privacy-policy",
+            "https://example.test/cookie-policy",
+            "https://example.test/wp-login.php",
+            "https://example.test/login",
+        ] {
+            assert!(regex.is_match(url), "{url}");
+        }
+        assert!(!regex.is_match("https://example.test/contatti"));
+    }
+
+    #[test]
     fn contextdev_scrape_returns_final_url_and_html_or_the_output_error() {
         let ok = r#"{"url":"https://www.scuola.example.test/contatti","request_id":"r",
             "html":{"requested":true,"success":true,"data":"<a href=\"mailto:utente@example.test\">x</a>"},
@@ -952,6 +996,8 @@ mod tests {
             api_error(401, "", None),
             ContextError::Unauthorized(_)
         ));
+        assert_eq!(api_error(404, "{}", None), ContextError::NotFound);
+        assert_eq!(api_error(410, "{}", None), ContextError::NotFound);
 
         let rate = ContextError::RateLimited(Duration::from_secs(4));
         assert_eq!(retry_delay(&rate, 1), Some(Duration::from_secs(4)));
@@ -974,10 +1020,19 @@ mod tests {
         assert!(failed("WEBSITE_ACCESS_ERROR").is_access_error());
         assert!(!ContextError::Blocked.is_access_error());
         assert!(!failed("PDF_IMAGES_ONLY").is_access_error());
-        assert!(ContextError::NotFound.is_site_error());
-        assert!(!ContextError::UsageExceeded.is_site_error());
-        assert!(!rate.is_site_error());
-        assert!(!transient.is_site_error());
+        assert!(ContextError::NotFound.is_site_failure());
+        assert!(ContextError::Blocked.is_site_failure());
+        assert!(!ContextError::BadRequest(String::new()).is_site_failure());
+        assert!(!ContextError::Unauthorized(String::new()).is_site_failure());
+        assert!(failed("WEBSITE_ACCESS_ERROR").is_site_failure());
+        assert!(failed("HTTP 404").is_site_failure());
+        assert!(failed("HTTP 410").is_site_failure());
+        assert!(failed("indirizzo non pubblico: x").is_site_failure());
+        assert!(failed("URL non http: ftp://x").is_site_failure());
+        assert!(failed("PDF_IMAGES_ONLY: scanned").is_site_failure());
+        assert!(!failed("risposta context.dev Map non valida").is_site_failure());
+        assert!(!failed("INVALID_RESPONSE").is_site_failure());
+        assert!(!transient.is_site_failure());
     }
 
     #[test]

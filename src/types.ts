@@ -159,6 +159,12 @@ export type LeadDirectory = {
   category: string;
   subcategory: string;
   note: string;
+  /** Structured public list (CSV) imported directly; null for page crawls. */
+  data_url?: string | null;
+  /** Path directory mode follows instead of the landing path. */
+  prefix?: string | null;
+  /** Administrative regions covered; null means national. */
+  regions?: string[] | null;
 };
 export type LeadFilters = {
   query: string;

@@ -63,19 +63,17 @@ function TitlebarSidebarTrigger({ className }: { className?: string }) {
   );
 }
 
-/** Fixed chrome: toggle stays pinned next to traffic lights and never scrolls with pages. */
+/**
+ * Fixed chrome for the transparent macOS title bar only: the native traffic
+ * lights overlay the webview, so the top strip stays draggable. Windows keeps
+ * its native frame and renders no fixed layer, which keeps app controls away
+ * from the caption buttons.
+ */
 function WindowChrome({ overlay }: { overlay: boolean }) {
-  const { isMobile } = useSidebar();
-  if (isMobile || typeof document === "undefined") return null;
+  if (!overlay || typeof document === "undefined") return null;
   return createPortal(
-    <div
-      className={cn("window-chrome-layer", overlay && "window-chrome-overlay")}
-      aria-hidden={false}
-    >
-      {overlay && <div className="window-drag-region" data-tauri-drag-region aria-hidden="true" />}
-      <div className="window-traffic-toggle">
-        <TitlebarSidebarTrigger className="window-traffic-toggle-button" />
-      </div>
+    <div className="window-chrome-layer window-chrome-overlay" aria-hidden="true">
+      <div className="window-drag-region" data-tauri-drag-region aria-hidden="true" />
     </div>,
     document.body,
   );
@@ -185,9 +183,12 @@ export default function App() {
       <ConfirmDialogHost />
       <SidebarProvider>
         <WindowChrome overlay={overlayChrome} />
-        <Sidebar role="navigation" aria-label="Menu principale" collapsible="offcanvas">
+        <Sidebar role="navigation" aria-label="Menu principale" collapsible="icon">
           <SidebarHeader>
-            <SidebarBrand overlay={overlayChrome} />
+            <div className="sidebar-header-row">
+              <SidebarBrand overlay={overlayChrome} />
+              <TitlebarSidebarTrigger className="sidebar-header-toggle" />
+            </div>
           </SidebarHeader>
           <SidebarContent>
             <SidebarGroup>
@@ -198,6 +199,7 @@ export default function App() {
                     onClick={() => activatePage("contacts")}
                     title="Contatti"
                     tooltip="Contatti"
+                    aria-label="Contatti"
                     aria-current={activePage === "contacts" ? "page" : undefined}
                   >
                     <Icon name="contacts" />
@@ -212,6 +214,7 @@ export default function App() {
                     onClick={() => activatePage("ai")}
                     title="Classificazione IA"
                     tooltip="Classificazione IA"
+                    aria-label="Classificazione IA"
                     aria-current={activePage === "ai" ? "page" : undefined}
                   >
                     <Icon name="ai" />
@@ -227,6 +230,7 @@ export default function App() {
                     onClick={() => activatePage("search")}
                     title="Cerca lead"
                     tooltip="Cerca lead"
+                    aria-label="Cerca lead"
                     aria-current={activePage === "search" ? "page" : undefined}
                   >
                     <Icon name="search" />
@@ -241,6 +245,7 @@ export default function App() {
                     onClick={() => activatePage("blacklist")}
                     title="Blacklist"
                     tooltip="Blacklist"
+                    aria-label="Blacklist"
                     aria-current={activePage === "blacklist" ? "page" : undefined}
                   >
                     <Icon name="blacklist" />
@@ -260,6 +265,7 @@ export default function App() {
                     onClick={() => activatePage("settings")}
                     title="Impostazioni"
                     tooltip="Impostazioni"
+                    aria-label="Impostazioni"
                     aria-current={activePage === "settings" ? "page" : undefined}
                   >
                     <Icon name="settings" />

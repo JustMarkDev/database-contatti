@@ -2666,7 +2666,7 @@ fn discovery_pages() -> Vec<FetchedPage> {
 
 #[test]
 fn search_discovery_migration_creates_tables_fresh_and_upgrades_from_v46() {
-    assert_eq!(LATEST_SCHEMA_VERSION, 69);
+    assert_eq!(LATEST_SCHEMA_VERSION, 75);
 
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
@@ -2998,6 +2998,42 @@ fn lead_promotion_fills_empty_contact_fields_without_overwriting_known_ones() {
 }
 
 #[test]
+fn promoting_an_avis_lead_replaces_only_the_generic_volunteering_label() {
+    let db = Connection::open_in_memory().unwrap();
+    setup_schema(&db).unwrap();
+    seed_lead_contact(&db, "avis-contact", "sede@avis.it");
+    db.execute(
+        "UPDATE contacts SET category='Associazioni', subcategory='Volontariato / solidarietà',
+             email_comparison_key=email WHERE id='avis-contact'",
+        [],
+    )
+    .unwrap();
+    insert_source_lead(
+        &db,
+        "dir-avis-sedi-nazionali",
+        "sede@avis.it",
+        crate::discovery::LeadContext {
+            category: Some("Associazioni".to_owned()),
+            subcategory: Some("AVIS".to_owned()),
+            organization: Some("Avis Comunale Esempio".to_owned()),
+            ..Default::default()
+        },
+    );
+    crate::discovery::promote_leads_inner(&db, &crate::discovery::LeadFilters::default()).unwrap();
+    let (subcategory, linked): (String, String) = db
+        .query_row(
+            "SELECT c.subcategory, s.name FROM contacts c
+             LEFT JOIN subcategories s ON s.id=c.subcategory_id
+             WHERE c.id='avis-contact'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(subcategory, "AVIS");
+    assert_eq!(linked, "AVIS");
+}
+
+#[test]
 fn lead_promotion_keeps_known_status_and_collapses_repeated_imports() {
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
@@ -3234,7 +3270,8 @@ fn lead_source_catalog_migration_upgrades_from_v47_keeping_sandbox_rows() {
     let mut db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
     db.execute_batch(
-        "ALTER TABLE search_runs DROP COLUMN source_id;
+        "DROP INDEX IF EXISTS idx_search_leads_coverage;
+         ALTER TABLE search_runs DROP COLUMN source_id;
          ALTER TABLE search_leads DROP COLUMN category;
          ALTER TABLE search_leads DROP COLUMN subcategory;
          ALTER TABLE search_leads DROP COLUMN organization;
@@ -4490,8 +4527,8 @@ fn upgrade_to_v56_reclassifies_superseded_deterministic_results() {
             |row| row.get(0),
         )
         .unwrap();
-    // Migration 57 carries the catalog on to 1.4.0.
-    assert_eq!(version, "1.4.0");
+    // Migration 71 carries the catalog on to 1.5.0 (AVIS domain rule).
+    assert_eq!(version, "1.5.0");
 }
 
 #[test]

@@ -21,6 +21,12 @@ pub(crate) struct LeadDirectory {
     pub(crate) category: &'static str,
     pub(crate) subcategory: &'static str,
     pub(crate) note: &'static str,
+    /// A structured public list (CSV) imported directly, without a crawl.
+    pub(crate) data_url: Option<&'static str>,
+    /// Directory mode follows links under this path instead of the landing path.
+    pub(crate) prefix: Option<&'static str>,
+    /// Administrative regions this directory covers; `None` means national.
+    pub(crate) regions: Option<&'static [&'static str]>,
 }
 
 const fn directory(
@@ -40,6 +46,86 @@ const fn directory(
         category,
         subcategory,
         note,
+        data_url: None,
+        prefix: None,
+        regions: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn directory_in_regions(
+    id: &'static str,
+    name: &'static str,
+    publisher: &'static str,
+    landing_url: &'static str,
+    regions: &'static [&'static str],
+    category: &'static str,
+    subcategory: &'static str,
+    note: &'static str,
+) -> LeadDirectory {
+    LeadDirectory {
+        regions: Some(regions),
+        ..directory(
+            id,
+            name,
+            publisher,
+            landing_url,
+            category,
+            subcategory,
+            note,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn data_directory(
+    id: &'static str,
+    name: &'static str,
+    publisher: &'static str,
+    landing_url: &'static str,
+    data_url: &'static str,
+    category: &'static str,
+    subcategory: &'static str,
+    note: &'static str,
+) -> LeadDirectory {
+    LeadDirectory {
+        data_url: Some(data_url),
+        ..directory(
+            id,
+            name,
+            publisher,
+            landing_url,
+            category,
+            subcategory,
+            note,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn directory_with_prefix(
+    id: &'static str,
+    name: &'static str,
+    publisher: &'static str,
+    landing_url: &'static str,
+    prefix: &'static str,
+    regions: &'static [&'static str],
+    category: &'static str,
+    subcategory: &'static str,
+    note: &'static str,
+) -> LeadDirectory {
+    LeadDirectory {
+        prefix: Some(prefix),
+        regions: Some(regions),
+        ..directory(
+            id,
+            name,
+            publisher,
+            landing_url,
+            category,
+            subcategory,
+            note,
+        )
     }
 }
 
@@ -64,47 +150,52 @@ pub(crate) const DIRECTORIES: &[LeadDirectory] = &[
         "Caritas / ente caritativo religioso",
         "Email e siti delle Caritas di ogni diocesi.",
     ),
-    directory(
+    directory_in_regions(
         "dir-rotary-2080",
         "Rotary: club del Distretto 2080",
         "Rotary International Distretto 2080",
         "https://www.rotary2080.org/club/",
+        &["Lazio", "Sardegna"],
         "Associazioni",
         "Rotary",
         "Email dei club di Lazio e Sardegna. Altri distretti: aggiungi il loro elenco club.",
     ),
-    directory(
+    directory_in_regions(
         "dir-rotary-2071",
         "Rotary: club del Distretto 2071",
         "Rotary International Distretto 2071",
         "https://www.rotary2071.org/club/",
+        &["Toscana"],
         "Associazioni",
         "Rotary",
         "Club della Toscana: ogni pagina club ha il sito e l'email del club.",
     ),
-    directory(
+    directory_in_regions(
         "dir-rotary-2042",
         "Rotary: club del Distretto 2042",
         "Rotary International Distretto 2042",
         "https://rotary2042.it/club/",
+        &["Lombardia"],
         "Associazioni",
         "Rotary",
         "Club della Lombardia (Bergamo, Como, Lecco, Milano, Monza, Sondrio, Varese).",
     ),
-    directory(
+    directory_in_regions(
         "dir-lions-108ib1",
         "Lions: club del Distretto 108 Ib1",
         "Lions Clubs International Distretto 108 Ib1",
         "https://www.lions108ib1.it/circoscrizioni",
+        &["Lombardia"],
         "Associazioni",
         "Lions",
         "Club di Como, Lecco, Monza Brianza, Sondrio e Varese, con i referenti di zona.",
     ),
-    directory(
+    directory_in_regions(
         "dir-fom-oratori",
         "Oratori ambrosiani (FOM)",
         "Fondazione Oratori Milanesi",
         "https://www.chiesadimilano.it/pgfom/oratori/",
+        &["Lombardia"],
         RELIGIOSI,
         "Oratorio / centro giovanile",
         "Pagine e siti degli oratori della diocesi di Milano.",
@@ -126,6 +217,338 @@ pub(crate) const DIRECTORIES: &[LeadDirectory] = &[
         RELIGIOSI,
         "Altro ente religioso",
         "Siti delle associazioni diocesane di Azione Cattolica.",
+    ),
+    // Dioceses publish one record per parish with a `@diocesi.<city>.it` mailbox;
+    // the zone pages nest the parish links, so the directory crawl has to follow
+    // the site's own annuario instead of stopping at the home page.
+    directory_in_regions(
+        "dir-diocesi-brescia",
+        "Diocesi di Brescia: parrocchie e unità pastorali",
+        "Diocesi di Brescia",
+        "https://www.diocesi.brescia.it/wd-annuario-enti/",
+        &["Lombardia"],
+        RELIGIOSI,
+        "Parrocchia",
+        "Annuario delle parrocchie: ogni scheda riporta email, telefono e indirizzo.",
+    ),
+    directory_with_prefix(
+        "dir-diocesi-roma",
+        "Diocesi di Roma: parrocchie ed enti",
+        "Diocesi di Roma",
+        "https://www.diocesidiroma.it/phpenti/",
+        "/phpenti/",
+        &["Lazio"],
+        RELIGIOSI,
+        "Parrocchia",
+        "Annuario diocesano: schede di parrocchie ed enti con email protette e recapiti.",
+    ),
+    directory_in_regions(
+        "dir-diocesi-torino",
+        "Diocesi di Torino: parrocchie e unità pastorali",
+        "Diocesi di Torino",
+        "https://www.diocesi.torino.it/site/wd-annuario-enti/",
+        &["Piemonte"],
+        RELIGIOSI,
+        "Parrocchia",
+        "Annuario delle parrocchie: schede con email parr.*@diocesi.to.it, telefono e indirizzo.",
+    ),
+    directory_in_regions(
+        "dir-diocesi-fidenza",
+        "Diocesi di Fidenza: parrocchie ed enti",
+        "Diocesi di Fidenza",
+        "https://www.diocesifidenza.it/wd-annuario-enti/",
+        &["Emilia Romagna"],
+        RELIGIOSI,
+        "Parrocchia",
+        "Annuario diocesano: schede con email parrocchiali, telefono e indirizzo.",
+    ),
+    directory_in_regions(
+        "dir-diocesi-ancona",
+        "Diocesi di Ancona: parrocchie ed enti",
+        "Diocesi di Ancona",
+        "https://www.diocesi.ancona.it/wd-annuario-enti/",
+        &["Marche"],
+        RELIGIOSI,
+        "Parrocchia",
+        "Annuario diocesano: schede con email parrocchiali, telefono e indirizzo.",
+    ),
+    directory_in_regions(
+        "dir-diocesi-messina",
+        "Diocesi di Messina: parrocchie ed enti",
+        "Diocesi di Messina",
+        "https://www.diocesimessina.it/wd-annuario-enti/",
+        &["Sicilia"],
+        RELIGIOSI,
+        "Parrocchia",
+        "Annuario diocesano: schede con email parrocchiali, telefono e indirizzo.",
+    ),
+    directory_in_regions(
+        "dir-cei-brescia",
+        "CEI: diocesi di Brescia",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/diocesi/80/diocesi-di-brescia",
+        &["Lombardia"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Scheda CEI della diocesi: recapiti della curia e link alle parrocchie.",
+    ),
+    // The national CEI page lists dioceses in a form, not as links. Each
+    // ecclesiastical region page links its dioceses, and the `/annuario-cei/`
+    // prefix lets directory mode follow those links.
+    directory_with_prefix(
+        "dir-cei-abruzzo-molise",
+        "CEI: diocesi di Abruzzo-Molise",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=24",
+        "/annuario-cei/",
+        &["Abruzzo", "Molise"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-basilicata",
+        "CEI: diocesi di Basilicata",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=30",
+        "/annuario-cei/",
+        &["Basilicata"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-calabria",
+        "CEI: diocesi di Calabria",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=28",
+        "/annuario-cei/",
+        &["Calabria"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-campania",
+        "CEI: diocesi di Campania",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=27",
+        "/annuario-cei/",
+        &["Campania"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-emilia-romagna",
+        "CEI: diocesi di Emilia-Romagna",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=21",
+        "/annuario-cei/",
+        &["Emilia Romagna"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-lazio",
+        "CEI: diocesi di Lazio",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=26",
+        "/annuario-cei/",
+        &["Lazio"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-liguria",
+        "CEI: diocesi di Liguria",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=18",
+        "/annuario-cei/",
+        &["Liguria"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-lombardia",
+        "CEI: diocesi di Lombardia",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=19",
+        "/annuario-cei/",
+        &["Lombardia"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-marche",
+        "CEI: diocesi delle Marche",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=23",
+        "/annuario-cei/",
+        &["Marche"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-piemonte",
+        "CEI: diocesi di Piemonte",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=17",
+        "/annuario-cei/",
+        &["Piemonte", "Valle d'Aosta"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-puglia",
+        "CEI: diocesi di Puglia",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=29",
+        "/annuario-cei/",
+        &["Puglia"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-sardegna",
+        "CEI: diocesi di Sardegna",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=32",
+        "/annuario-cei/",
+        &["Sardegna"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-sicilia",
+        "CEI: diocesi di Sicilia",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=31",
+        "/annuario-cei/",
+        &["Sicilia"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-toscana",
+        "CEI: diocesi di Toscana",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=22",
+        "/annuario-cei/",
+        &["Toscana"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-triveneto",
+        "CEI: diocesi di Triveneto",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=20",
+        "/annuario-cei/",
+        &["Trentino Alto Adige", "Veneto", "Friuli Venezia Giulia"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_with_prefix(
+        "dir-cei-umbria",
+        "CEI: diocesi di Umbria",
+        "Conferenza Episcopale Italiana",
+        "https://www.chiesacattolica.it/annuario-cei/regione/?id=25",
+        "/annuario-cei/",
+        &["Umbria"],
+        RELIGIOSI,
+        "Diocesi / curia",
+        "Diocesi della regione ecclesiastica: recapiti della curia.",
+    ),
+    directory_in_regions(
+        "dir-avis-veneto",
+        "AVIS Veneto: sedi e comitati",
+        "AVIS Regionale Veneto",
+        "https://www.avisveneto.it/sede-regionale/sedi-avis/",
+        &["Veneto"],
+        "Associazioni",
+        "AVIS",
+        "Sedi comunali e provinciali elencate nella pagina regionale (solo la pagina letta).",
+    ),
+    directory_in_regions(
+        "dir-avis-liguria",
+        "AVIS Liguria: sedi e comitati",
+        "AVIS Regionale Liguria",
+        "https://www.avis-liguria.it/sedi-avis",
+        &["Liguria"],
+        "Associazioni",
+        "AVIS",
+        "Sedi comunali e provinciali della Liguria con email e telefono.",
+    ),
+    directory_in_regions(
+        "dir-avis-piemonte",
+        "AVIS Piemonte: sedi provinciali",
+        "AVIS Regionale Piemonte",
+        "https://www.avispiemonte.it/sedi",
+        &["Piemonte"],
+        "Associazioni",
+        "AVIS",
+        "Sedi provinciali del Piemonte con email e sito.",
+    ),
+    directory_in_regions(
+        "dir-avis-valle-d-aosta",
+        "AVIS Valle d'Aosta: sede regionale",
+        "AVIS Regionale Valle d'Aosta",
+        "https://www.avis.vda.it/contatti",
+        &["Valle d'Aosta"],
+        "Associazioni",
+        "AVIS",
+        "Sede regionale e recapiti AVIS della Valle d'Aosta.",
+    ),
+    directory_in_regions(
+        "dir-avis-padova",
+        "AVIS Padova: sedi comunali",
+        "AVIS Provinciale Padova",
+        "https://www.avisprovincialepadova.it/sedi-avis",
+        &["Veneto"],
+        "Associazioni",
+        "AVIS",
+        "Tutte le sedi comunali della provincia di Padova con email.",
+    ),
+    directory_in_regions(
+        "dir-avis-emilia-romagna",
+        "AVIS Emilia-Romagna: tutti i contatti",
+        "AVIS Regionale Emilia-Romagna",
+        "https://avisemiliaromagna.it/tutti-i-contatti",
+        &["Emilia Romagna"],
+        "Associazioni",
+        "AVIS",
+        "Contatti delle sedi e dei referenti regionali dell'Emilia-Romagna.",
+    ),
+    directory(
+        "dir-avis-nazionale",
+        "AVIS Nazionale: contatti",
+        "AVIS Nazionale",
+        "https://www.avis.it/contatti/",
+        "Associazioni",
+        "AVIS",
+        "Uffici e referenti nazionali AVIS con email dirette.",
+    ),
+    data_directory(
+        "dir-avis-sedi-nazionali",
+        "AVIS: tutte le sedi in Italia",
+        "AVIS Nazionale",
+        "https://www.avis.it/ricerca-sede-dona-qui/",
+        "https://www.avis.it/SEDI_AVIS/sedi_AVIS_completo.csv",
+        "Associazioni",
+        "AVIS",
+        "Elenco nazionale delle sedi AVIS: nome, indirizzo, CAP, provincia, email e sito.",
     ),
 ];
 
@@ -150,7 +573,77 @@ mod tests {
             assert!(entry.landing_url.starts_with("https://"), "{}", entry.id);
             assert!(!entry.category.is_empty() && !entry.subcategory.is_empty());
             assert!(crate::lead_crawl::normalize_seed_url(entry.landing_url).is_some());
+            if let Some(data_url) = entry.data_url {
+                assert!(data_url.starts_with("https://"), "{}", entry.id);
+                assert!(crate::lead_crawl::normalize_seed_url(data_url).is_some());
+            }
+            if let Some(prefix) = entry.prefix {
+                assert!(
+                    prefix.starts_with('/') && prefix.ends_with('/'),
+                    "{}",
+                    entry.id
+                );
+            }
+            if let Some(regions) = entry.regions {
+                assert!(!regions.is_empty(), "{}", entry.id);
+                for region in regions {
+                    assert!(
+                        crate::parsing::REGIONS.contains(region),
+                        "{}: unknown region {region}",
+                        entry.id
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn lead_directories_use_existing_taxonomy() {
+        for entry in DIRECTORIES {
+            let subcategories = crate::schema::TAXONOMY
+                .iter()
+                .find(|(category, _)| *category == entry.category)
+                .map(|(_, subcategories)| *subcategories);
+            assert!(
+                subcategories
+                    .is_some_and(|subcategories| subcategories.contains(&entry.subcategory)),
+                "{}: {} / {}",
+                entry.id,
+                entry.category,
+                entry.subcategory
+            );
+        }
+    }
+
+    #[test]
+    fn cei_directories_cover_every_italian_region() {
+        for region in crate::parsing::REGIONS {
+            assert!(
+                DIRECTORIES.iter().any(|entry| {
+                    entry.subcategory == "Diocesi / curia"
+                        && entry
+                            .regions
+                            .is_some_and(|regions| regions.contains(region))
+                }),
+                "no CEI directory covers {region}"
+            );
+        }
+    }
+
+    #[test]
+    fn avis_directories_are_filterable_and_the_national_list_is_structured() {
+        for entry in DIRECTORIES.iter().filter(|entry| entry.id.contains("avis")) {
+            assert_eq!(entry.subcategory, "AVIS", "{}", entry.id);
+        }
+        let national = DIRECTORIES
+            .iter()
+            .find(|entry| entry.id == "dir-avis-sedi-nazionali")
+            .expect("national AVIS list");
+        assert_eq!(
+            national.data_url,
+            Some("https://www.avis.it/SEDI_AVIS/sedi_AVIS_completo.csv")
+        );
+        assert_eq!(national.subcategory, "AVIS");
     }
 
     #[test]
@@ -169,6 +662,14 @@ mod tests {
             expected
         );
         assert_eq!(geography.resolve("Bergamo", "BG", "Lombardia"), expected);
+        assert_eq!(
+            geography.resolve("Castro", "LE", ""),
+            (
+                Some("Castro".to_owned()),
+                Some("Lecce".to_owned()),
+                Some("Puglia".to_owned())
+            )
+        );
         assert_eq!(
             geography
                 .resolve("UDINE", "UDINE", "FRIULI-VENEZIA G.")

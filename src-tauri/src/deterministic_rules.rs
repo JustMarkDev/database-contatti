@@ -425,6 +425,7 @@ fn canonical_label(value: &str) -> Option<&'static str> {
             "Altro ente pubblico"
         }
         "Alpini" | "alpini" => "Alpini",
+        "AVIS" | "avis" => "AVIS",
         "CAI" | "cai" => "CAI",
         "NOI" | "noi" => "NOI",
         "Associazione genitori" | "associazione_genitori" | "associazionegenitori" => {

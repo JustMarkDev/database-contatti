@@ -90,11 +90,17 @@ fn parse_models_plain(stdout: &str) -> Vec<OpenCodeModelInfo> {
     for line in stdout.lines() {
         let id = line.trim();
         if id.contains('/') && !id.starts_with('{') {
-            let id = id.split('#').next().unwrap_or(id).to_owned();
+            let (id, variant) = match id.split_once('#') {
+                Some((id, variant)) => (id, Some(variant.trim())),
+                None => (id, None),
+            };
+            let variant = variant.filter(|variant| !variant.is_empty());
             if !id.is_empty() {
                 models.push(OpenCodeModelInfo {
-                    id,
-                    variants: Vec::new(),
+                    id: id.to_owned(),
+                    variants: variant
+                        .map(|variant| vec![variant.to_owned()])
+                        .unwrap_or_default(),
                 });
             }
         }
@@ -176,13 +182,7 @@ fn inspect_opencode() -> OpenCodeStatus {
     let selected_effort = models
         .iter()
         .find(|model| model.id == selected_model)
-        .and_then(|model| {
-            ["medium", "low", "high"]
-                .into_iter()
-                .find(|variant| model.variants.iter().any(|item| item == variant))
-                .map(str::to_owned)
-                .or_else(|| model.variants.first().cloned())
-        });
+        .and_then(|model| model.variants.first().cloned());
     let error = if let Some(error) = models_error {
         Some(error)
     } else if models.is_empty() {
@@ -246,8 +246,13 @@ pub(crate) fn model_run_arg(model: &str, effort: Option<&str>) -> String {
     }
 }
 
-pub(crate) fn is_effort_allowed(variants: &[String], effort: &str) -> bool {
-    variants.is_empty() || variants.iter().any(|variant| variant == effort)
+/// OpenCode publishes one default variant per model, not the whole set. Any
+/// level from the known list is accepted (the CLI validates it on use); the
+/// variant list only tells us which one the CLI prints as the default.
+pub(crate) const KNOWN_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+pub(crate) fn is_effort_allowed(_variants: &[String], effort: &str) -> bool {
+    KNOWN_EFFORTS.contains(&effort)
 }
 
 impl OpenCodeProvider {
@@ -509,20 +514,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_models_plain_strips_variant_suffix() {
+    fn parse_models_plain_keeps_variant_suffix_as_default() {
         let stdout = "opencode-go/muse-spark-1.3-contributor\nanthropic/claude-sonnet-4-5#high\n";
         let models = parse_models_plain(stdout);
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "opencode-go/muse-spark-1.3-contributor");
         assert!(models[0].variants.is_empty());
         assert_eq!(models[1].id, "anthropic/claude-sonnet-4-5");
+        assert_eq!(models[1].variants, vec!["high".to_owned()]);
     }
 
     #[test]
-    fn effort_gate_passes_with_empty_variants() {
+    fn effort_gate_accepts_known_levels_even_when_the_cli_lists_one_default() {
         assert!(is_effort_allowed(&[], "high"));
-        let variants = vec!["low".to_owned(), "high".to_owned()];
+        let variants = vec!["xhigh".to_owned()];
         assert!(is_effort_allowed(&variants, "high"));
+        assert!(is_effort_allowed(&variants, "max"));
         assert!(!is_effort_allowed(&variants, "minimal"));
     }
 

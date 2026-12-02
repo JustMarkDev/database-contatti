@@ -13,10 +13,11 @@
 use crate::contextdev::{ContextDev, ContextError};
 use crate::discovery::{
     CrawlSettings, HostCrawl, LeadAccumulator, LeadContext, RunRecord, append_leads, collect_leads,
-    crawl_host, create_run, finish_run, html_to_text, page_anchors, parse_page, url_host,
+    crawl_host, create_run, finish_run, html_to_text, page_anchors, parse_page,
+    save_directory_cursor, url_host,
 };
 use crate::lead_ai::LeadAi;
-use crate::lead_directories::{DIRECTORIES, Geography};
+use crate::lead_directories::{DIRECTORIES, Geography, LeadDirectory};
 use crate::{SearchRunSummary, open_db};
 use futures::StreamExt;
 use rusqlite::{Connection, params};
@@ -27,6 +28,8 @@ use tauri::Emitter;
 
 const MAX_EXPLORE_SITES: usize = 500;
 const MAX_DIRECTORY_PAGES: usize = 200;
+/// A structured public list is small; refuse an unexpectedly huge body.
+const MAX_DIRECTORY_CSV_BYTES: usize = 8 * 1024 * 1024;
 /// A host crawled this recently is not crawled again from another list.
 const RECRAWL_AFTER_DAYS: i64 = 30;
 const MAX_RUN_ERRORS: usize = 300;
@@ -245,7 +248,16 @@ pub(crate) fn subcategory_coverage(
                     COUNT(DISTINCT CASE WHEN d.status='crawled' THEN d.host END),
                     COUNT(DISTINCT CASE WHEN d.status='failed' THEN d.host END),
                     COUNT(DISTINCT CASE WHEN d.status='verifica' THEN d.host END),
-                    coalesce(SUM(CASE WHEN d.status='crawled' THEN d.lead_count END), 0),
+                    MAX(
+                        coalesce(SUM(CASE WHEN d.status='crawled' THEN d.lead_count END), 0),
+                        coalesce((SELECT COUNT(DISTINCT l.email_comparison_key)
+                                  FROM search_leads l
+                                  WHERE l.category=c.name AND l.subcategory=s.name
+                                    AND (?1 IS NULL OR l.regione=?1)), 0),
+                        coalesce((SELECT COUNT(*) FROM contacts ct
+                                  WHERE ct.category=c.name AND ct.subcategory=s.name
+                                    AND (?1 IS NULL OR ct.regione=?1)), 0)
+                    ),
                     coalesce(SUM(d.credits_used), 0)
              FROM subcategories s JOIN categories c ON c.id=s.category_id
              LEFT JOIN search_seeds d ON d.category=c.name AND d.subcategory=s.name
@@ -544,6 +556,8 @@ pub(crate) struct DirectoryInfo {
     pub(crate) list_name: String,
     pub(crate) category: Option<String>,
     pub(crate) subcategory: Option<String>,
+    /// Directory mode follows this path instead of the landing path.
+    pub(crate) prefix: Option<String>,
 }
 
 pub(crate) struct CrawlJob {
@@ -953,6 +967,23 @@ pub(crate) async fn crawl_urls(
     let (ai_model, ai_effort) = (job.ai_model.clone(), job.ai_effort.clone());
     let context = open_context(&app, job.max_credits).await?;
     let concurrency = context.concurrency();
+    let cursor_source = job.source_id.clone();
+    let cursors = if job.directory.is_some() {
+        if let Some(source_id) = cursor_source.clone() {
+            crate::database::blocking({
+                let app = app.clone();
+                move || {
+                    let db = open_db(&app)?;
+                    crate::discovery::load_directory_cursors(&db, &source_id)
+                }
+            })
+            .await?
+        } else {
+            BTreeMap::new()
+        }
+    } else {
+        BTreeMap::new()
+    };
 
     let (run_id, geography, taxonomy) = crate::database::blocking(move || {
         let db = open_db(&setup_app)?;
@@ -1012,10 +1043,15 @@ pub(crate) async fn crawl_urls(
         },
         max_pdfs: job.max_pdfs.max(0) as usize,
         directory: job.directory.is_some(),
+        directory_prefix: job
+            .directory
+            .as_ref()
+            .and_then(|directory| directory.prefix.clone()),
         ai: Some(&ai),
         cancel: &CANCEL,
     };
 
+    let cursors = &cursors;
     let mut stream = futures::stream::iter(hosts)
         .map(|(host, (urls, seed))| {
             let (settings, job, ai, geography, now, app, siblings) =
@@ -1031,7 +1067,13 @@ pub(crate) async fn crawl_urls(
                         true,
                     );
                 }
-                let crawl = crawl_host(settings, &urls, seed.context.category.as_deref()).await;
+                let crawl = crawl_host(
+                    settings,
+                    &urls,
+                    seed.context.category.as_deref(),
+                    cursors.get(&host).cloned(),
+                )
+                .await;
                 let site = crawl.site_host.clone().unwrap_or_else(|| host.clone());
                 // Addresses the database already holds are not worth a model request.
                 let keys: Vec<String> = collect_leads(&crawl.pages, now).0.into_keys().collect();
@@ -1071,10 +1113,12 @@ pub(crate) async fn crawl_urls(
         let status = host_status(!crawl.pages.is_empty(), crawl.retry_later);
         let first_error = crawl.errors.first().cloned();
         let host_credits = crawl.credits;
+        let cursor = crawl.cursor.clone();
         errors.extend(crawl.errors.into_iter().chain(host_errors));
         let (persist_app, persist_run, persist_now) = (app.clone(), run_id.clone(), now.clone());
         linked_sites.extend(outbound);
         let persist_host = host.clone();
+        let persist_source = cursor_source.clone();
         let inserted = crate::database::blocking(move || {
             let db = open_db(&persist_app)?;
             let count = leads.len();
@@ -1090,6 +1134,9 @@ pub(crate) async fn crawl_urls(
                 )?;
             }
             add_host_credits(&db, &persist_host, host_credits)?;
+            if let (Some(source_id), Some(cursor)) = (persist_source.as_deref(), cursor.as_ref()) {
+                save_directory_cursor(&db, source_id, &persist_host, &cursor.prefix, cursor)?;
+            }
             Ok(inserted)
         })
         .await?;
@@ -1242,6 +1289,32 @@ pub(crate) async fn plan_lead_request(
         .map(|entry| (entry.id, entry.name, entry.note))
         .collect();
     ai.plan_request(&request, &sources).await
+}
+
+/// Clear the saved frontier of one directory source.
+pub(crate) fn reset_directory_cursor(db: &Connection, source_id: &str) -> Result<usize, String> {
+    db.execute(
+        "DELETE FROM directory_crawl_state WHERE source_id=?1",
+        params![source_id],
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Clear the saved frontier of directory sources so the next run starts over.
+#[tauri::command]
+pub(crate) async fn reset_directory_cursors(
+    app: tauri::AppHandle,
+    source_ids: Vec<String>,
+) -> Result<usize, String> {
+    crate::database::blocking(move || {
+        let db = open_db(&app)?;
+        let mut removed = 0usize;
+        for source_id in source_ids {
+            removed += reset_directory_cursor(&db, &source_id)?;
+        }
+        Ok(removed)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1528,12 +1601,18 @@ pub(crate) async fn explore_directory(
             .ok_or_else(|| format!("Elenco sconosciuto: {id}"))
     });
     let catalog = catalog.transpose()?;
-    let (url, name, category, subcategory) = match catalog {
+    if let Some(source) = catalog
+        && let Some(data_url) = source.data_url
+    {
+        return import_directory_csv(app, source, data_url).await;
+    }
+    let (url, name, category, subcategory, prefix) = match catalog {
         Some(source) => (
             source.landing_url.to_owned(),
             source.name.to_owned(),
             Some(source.category.to_owned()),
             Some(source.subcategory.to_owned()),
+            source.prefix.map(str::to_owned),
         ),
         None => {
             let url = request
@@ -1549,6 +1628,7 @@ pub(crate) async fn explore_directory(
                 name,
                 clean(request.category.clone()),
                 clean(request.subcategory.clone()),
+                None,
             )
         }
     };
@@ -1570,6 +1650,7 @@ pub(crate) async fn explore_directory(
                 list_name: format!("Elenco: {name}"),
                 category: category.clone(),
                 subcategory: subcategory.clone(),
+                prefix,
             }),
         },
         vec![SeedRow {
@@ -1583,6 +1664,195 @@ pub(crate) async fn explore_directory(
         }],
     )
     .await
+}
+
+/// A structured public list (CSV) is imported directly: it already has one row
+/// per organization with its email, address and province, so there is no page
+/// to map or scrape and no context.dev credit to spend.
+async fn import_directory_csv(
+    app: tauri::AppHandle,
+    source: &LeadDirectory,
+    data_url: &str,
+) -> Result<SearchRunSummary, String> {
+    let _guard = start_job()?;
+    let text = fetch_directory_csv(data_url).await?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let geography = crate::database::blocking({
+        let app = app.clone();
+        move || {
+            let db = open_db(&app)?;
+            Geography::load(&db)
+        }
+    })
+    .await?;
+    let leads = directory_leads_from_csv(
+        &text,
+        source.category,
+        source.subcategory,
+        data_url,
+        &geography,
+        &now,
+    )?;
+    if leads.is_empty() {
+        return Err("L'elenco non contiene indirizzi email validi".to_owned());
+    }
+    let label = format!("Elenco: {}", source.name);
+    let source_id = source.id.to_owned();
+    let (run_id, inserted) = crate::database::blocking(move || {
+        let db = open_db(&app)?;
+        let run_id = create_run(
+            &db,
+            &RunRecord {
+                kind: "directory",
+                query_text: &label,
+                source_id: Some(&source_id),
+                seed_count: 1,
+                now: &now,
+            },
+            "running",
+        )?;
+        let inserted = append_leads(&db, &run_id, leads)?;
+        finish_run(&db, &run_id, "completed", 1, 0, &[])?;
+        Ok((run_id, inserted))
+    })
+    .await?;
+    Ok(SearchRunSummary {
+        run_id,
+        lead_count: inserted as i64,
+        page_count: 1,
+        pdf_found: 0,
+        errors: Vec::new(),
+    })
+}
+
+async fn fetch_directory_csv(url: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .user_agent("database-contatti/1.0")
+        .build()
+        .map_err(|error| format!("Elenco non raggiungibile: {error}"))?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("Elenco non raggiungibile: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Elenco non raggiungibile: HTTP {}",
+            response.status()
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_DIRECTORY_CSV_BYTES as u64)
+    {
+        return Err("Elenco troppo grande".to_owned());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("Elenco non leggibile: {error}"))?;
+    if bytes.len() > MAX_DIRECTORY_CSV_BYTES {
+        return Err("Elenco troppo grande".to_owned());
+    }
+    let (text, _warning) = crate::parsing::decode_text(&bytes);
+    Ok(text)
+}
+
+/// Map a public CSV (one row per organization) to leads. Columns are matched
+/// by name so the same importer works for other registries; a row without a
+/// valid email is skipped. The province code resolves the comune and region
+/// through the gazetteer, the same vocabulary the contacts use.
+fn directory_leads_from_csv(
+    text: &str,
+    category: &str,
+    subcategory: &str,
+    data_url: &str,
+    geography: &Geography,
+    now: &str,
+) -> Result<Vec<LeadAccumulator>, String> {
+    const PLACEHOLDERS: [&str; 4] = ["no@avis.it", "no@mail.it", "no@email.it", "no.avis.it"];
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .trim(csv::Trim::All)
+        .from_reader(text.as_bytes());
+    let headers = reader
+        .headers()
+        .map_err(|error| format!("Intestazioni dell'elenco non valide: {error}"))?
+        .clone();
+    let column = |names: &[&str]| {
+        names.iter().find_map(|name| {
+            headers
+                .iter()
+                .position(|header| header.trim().eq_ignore_ascii_case(name))
+        })
+    };
+    let name_col = column(&["name", "nome", "denominazione"])
+        .ok_or_else(|| "L'elenco non ha una colonna nome".to_owned())?;
+    let address_col = column(&["Indirizzo", "address"]);
+    let city_col = column(&["Localita", "località", "comune"])
+        .ok_or_else(|| "L'elenco non ha una colonna località".to_owned())?;
+    let province_col = column(&["Provincia (sigla)", "provincia", "sigla"]);
+    let cap_col = column(&["CAP", "cap"]);
+    let country_col = column(&["Nazione", "paese", "country"]);
+    let website_col = column(&["url", "sito", "website"]);
+    let email_col = column(&["email", "e-mail", "mail"])
+        .ok_or_else(|| "L'elenco non ha una colonna email".to_owned())?;
+    let mut leads = Vec::new();
+    let mut seen = HashSet::new();
+    for record in reader.records().flatten() {
+        let get = |index: Option<usize>| {
+            index
+                .and_then(|index| record.get(index))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        let Some(raw_email) = get(Some(email_col)) else {
+            continue;
+        };
+        let email = crate::parsing::clean_email(raw_email);
+        let lower = email.to_ascii_lowercase();
+        if !crate::parsing::is_valid_email_syntax(&email) || PLACEHOLDERS.contains(&lower.as_str())
+        {
+            continue;
+        }
+        if !seen.insert(crate::parsing::email_comparison_key(&email)) {
+            continue;
+        }
+        let city = get(Some(city_col)).unwrap_or("");
+        let province = get(province_col).unwrap_or("");
+        let (comune, provincia, regione) = geography.resolve(city, province, "");
+        let country = get(country_col).unwrap_or("Italia");
+        let paese =
+            if country.eq_ignore_ascii_case("italia") || country.eq_ignore_ascii_case("italy") {
+                "Italia"
+            } else {
+                country
+            };
+        let context = LeadContext {
+            category: Some(category.to_owned()),
+            subcategory: Some(subcategory.to_owned()),
+            organization: get(Some(name_col)).map(str::to_owned),
+            comune,
+            provincia,
+            regione,
+            website: get(website_col).map(str::to_owned),
+            address: get(address_col).map(str::to_owned),
+            postal_code: get(cap_col).map(str::to_owned),
+            paese: Some(paese.to_owned()),
+            ..LeadContext::default()
+        };
+        leads.push(LeadAccumulator::from_source(
+            email.clone(),
+            crate::parsing::is_pec_email(&email),
+            data_url,
+            now,
+            None,
+            None,
+            context,
+        ));
+    }
+    Ok(leads)
 }
 
 /// Find the website of organizations known only by name, `<name> <comune>`:
@@ -1705,6 +1975,79 @@ mod tests {
     use crate::discovery::FetchedPage;
     use crate::schema::setup_schema;
     use std::collections::HashMap;
+
+    #[test]
+    fn directory_csv_maps_rows_to_avis_leads_with_geography() {
+        let db = Connection::open_in_memory().unwrap();
+        setup_schema(&db).unwrap();
+        let geography = Geography::load(&db).unwrap();
+        let csv = "\"name\",\"Indirizzo\",\"Localita\",\"Provincia (sigla)\",\"CAP\",\"Nazione\",\"email\",\"url\"\n\
+            \"Avis Comunale di Gaeta\",\"VIA S. AGOSTINO 29\",\"GAETA\",\"LT\",\"04024\",\"ITALIA\",\"gaeta.comunale@avis.it\",\"\"\n\
+            \"Avis Comunale di Gaeta\",\"VIA S. AGOSTINO 29\",\"GAETA\",\"LT\",\"04024\",\"ITALIA\",\"gaeta.comunale@avis.it\",\"\"\n\
+            \"Avis Comunale di Barile\",\"Via Croce 17\",\"BARILE\",\"PZ\",\"85022\",\"ITALIA\",\"barilavis@gmail.com\",\"\"\n\
+            \"Avis PEC\",\"Via Roma 1\",\"ROMA\",\"RM\",\"00100\",\"ITALIA\",\"sede@pec.avis.it\",\"\"\n\
+            \"Sede senza email\",\"Via Roma 1\",\"ROMA\",\"RM\",\"00100\",\"ITALIA\",\"\",\"\"\n\
+            \"Placeholder\",\"Via Roma 1\",\"ROMA\",\"RM\",\"00100\",\"ITALIA\",\"no@avis.it\",\"\"";
+        let leads = directory_leads_from_csv(
+            csv,
+            "Associazioni",
+            "AVIS",
+            "https://www.avis.it/SEDI_AVIS/sedi_AVIS_completo.csv",
+            &geography,
+            "2026-12-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(leads.len(), 3, "{leads:?}");
+        let gaeta = leads
+            .iter()
+            .find(|lead| lead.email() == "gaeta.comunale@avis.it")
+            .unwrap();
+        assert!(!gaeta.is_pec());
+        assert_eq!(gaeta.context.subcategory.as_deref(), Some("AVIS"));
+        assert_eq!(
+            gaeta.context.organization.as_deref(),
+            Some("Avis Comunale di Gaeta")
+        );
+        assert_eq!(gaeta.context.comune.as_deref(), Some("Gaeta"));
+        assert_eq!(gaeta.context.provincia.as_deref(), Some("Latina"));
+        assert_eq!(gaeta.context.regione.as_deref(), Some("Lazio"));
+        assert_eq!(gaeta.context.postal_code.as_deref(), Some("04024"));
+        assert_eq!(gaeta.context.address.as_deref(), Some("VIA S. AGOSTINO 29"));
+        assert_eq!(gaeta.context.paese.as_deref(), Some("Italia"));
+        assert!(
+            leads
+                .iter()
+                .find(|lead| lead.email() == "sede@pec.avis.it")
+                .unwrap()
+                .is_pec()
+        );
+    }
+
+    #[test]
+    #[ignore = "manual check against the live AVIS CSV: set AVIS_CSV to its path"]
+    fn live_avis_csv_parses_the_national_list() {
+        let path = std::env::var("AVIS_CSV").expect("AVIS_CSV path");
+        let text = std::fs::read_to_string(path).expect("AVIS CSV");
+        let db = Connection::open_in_memory().unwrap();
+        setup_schema(&db).unwrap();
+        let geography = Geography::load(&db).unwrap();
+        let leads = directory_leads_from_csv(
+            &text,
+            "Associazioni",
+            "AVIS",
+            "https://www.avis.it/SEDI_AVIS/sedi_AVIS_completo.csv",
+            &geography,
+            "2026-12-01T00:00:00Z",
+        )
+        .unwrap();
+        let with_region = leads
+            .iter()
+            .filter(|lead| lead.context.regione.is_some())
+            .count();
+        println!("AVIS leads: {} (with region: {with_region})", leads.len());
+        assert!(leads.len() > 3_000);
+        assert!(with_region > 3_000);
+    }
 
     #[test]
     fn lead_crawl_coverage_counts_distinct_sites_per_subcategory_without_catch_alls() {
