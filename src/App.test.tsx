@@ -1494,7 +1494,6 @@ describe("App orchestration", () => {
       "classificazione",
       "azioni",
     ]);
-    // The stored confidence is fixed per method, so the table does not show it.
     expect(screen.getByText("file")).toBeInTheDocument();
     expect(screen.queryByText(/90\s*%/)).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Dettagli" }));
@@ -1533,7 +1532,6 @@ describe("App orchestration", () => {
         }),
       );
     const header = () => screen.getByRole("columnheader", { name: "punteggio" });
-    // Numeric columns start with the highest value, then flip, then reset.
     await userEvent.click(within(header()).getByRole("button"));
     await sortedBy({ column: "score", direction: "desc" });
     expect(header()).toHaveAttribute("aria-sort", "descending");
@@ -1541,7 +1539,6 @@ describe("App orchestration", () => {
     await sortedBy({ column: "score", direction: "asc" });
     await userEvent.click(within(header()).getByRole("button"));
     await sortedBy(null);
-    // Text columns start alphabetically.
     await userEvent.click(
       within(screen.getByRole("columnheader", { name: "comune" })).getByRole("button"),
     );

@@ -1,5 +1,3 @@
-//! Deterministic catalog pass that runs before any model call.
-
 use super::*;
 
 #[cfg(test)]
@@ -126,9 +124,6 @@ pub(crate) fn run_deterministic_catalog_pass(
     let deterministic_hash = catalog
         .as_ref()
         .map(|catalog| format!("deterministic:{}", catalog.id));
-    // Full/fill runs leave unmatched contacts pending for AI; the follow-up
-    // queue is only needed when a later follow_up/audit/deterministic_only pass
-    // will read it. Writing no_match for every miss was dominating wall time.
     let track_follow_up = matches!(
         run_mode.as_str(),
         "follow_up" | "deterministic_audit" | "deterministic_only"
@@ -533,10 +528,6 @@ pub(crate) fn run_deterministic_catalog_pass(
     Ok(())
 }
 
-/// Empty, or a pipe-joined conflict left by merging source rows: both still
-/// need one resolved place.
-/// A school code's province prefix predates newer provinces (BT, MB, SU,
-/// Roma Capitale), so a contact's existing geography wins over it.
 fn keep_existing_geography(
     res: &mut DeterministicResult,
     comune: &Option<String>,
@@ -550,9 +541,6 @@ fn keep_existing_geography(
     }
 }
 
-/// A stored place conflicts with a rule's place unless they name the same
-/// gazetteer entry ("Florence" = "Firenze", "Roma Capitale" = "Roma") or the
-/// rule picks one of the options of a pipe-joined value, which apply replaces.
 fn geography_conflicts(
     names: &std::collections::HashMap<String, &'static str>,
     old: &Option<String>,
@@ -583,8 +571,6 @@ pub(super) fn empty_geo(value: &Option<String>) -> bool {
         .is_none_or(|text| text.trim().is_empty() || text.contains('|'))
 }
 
-/// Fill empty comune/provincia/regione from unique gazetteer hits. No AI, no taxonomy write.
-/// Pipe-joined conflicts stay: this path records no history, so it must not overwrite.
 struct OldGeo<'a> {
     comune: &'a Option<String>,
     provincia: &'a Option<String>,
@@ -622,7 +608,6 @@ fn fill_unique_gazetteer_geo(
         let Some(new) = new else {
             continue;
         };
-        // Only blank fields: pipe-separated conflicts belong to the rule/Jev paths.
         if old.as_deref().is_some_and(|value| !value.trim().is_empty()) {
             continue;
         }
@@ -631,7 +616,6 @@ fn fill_unique_gazetteer_geo(
             params![new, contact_id],
         )
         .map_err(|error| error.to_string())?;
-        // Logged like every other run write, so rollback can restore it.
         tx.execute(
             "INSERT INTO ai_field_changes(
                 id,run_id,contact_id,field_name,old_value,new_value,change_kind,status,
@@ -653,7 +637,6 @@ fn fill_unique_gazetteer_geo(
     Ok(())
 }
 
-/// The catalog rule that produced a deterministic result.
 pub(crate) struct DeterministicRule<'a> {
     pub(crate) catalog_id: &'a str,
     pub(crate) rule_id: &'a str,
@@ -732,7 +715,6 @@ pub(crate) fn apply_deterministic_to_contact_with_rule(
     let category_placeholder = normalized_history_value(before.0.as_deref()).is_none()
         || is_placeholder(before.0.as_deref().unwrap_or_default());
     let ai_owns_classification = before.10.eq_ignore_ascii_case("ai");
-    // A newer catalog supersedes an older deterministic result.
     let owns_classification = !ai_owns_classification
         && (overwrite_classification
             || category_placeholder
@@ -1024,7 +1006,6 @@ mod tests {
             .unwrap()
         };
         assert_eq!(comune(&db, "c1").as_deref(), Some("Aprigliano"));
-        // `.com` is not Como.
         assert_eq!(comune(&db, "c2"), None);
         let logged: i64 = db
             .query_row(

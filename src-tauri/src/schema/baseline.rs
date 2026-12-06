@@ -1,5 +1,3 @@
-//! The original baseline schema (migration 1).
-
 use super::*;
 
 pub(super) fn install_baseline_schema(db: &Connection) -> Result<(), String> {

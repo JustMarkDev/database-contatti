@@ -1,7 +1,5 @@
 name: Workflow lint
 
-# actionlint catches broken workflow syntax and shell mistakes; zizmor catches security problems
-# (unpinned actions, template injection, excessive permissions, cache poisoning).
 on:
   pull_request:
     paths:
@@ -31,11 +29,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      # SC2016 fires on `gh api -f query='...$id...'` strings that are meant to stay literal.
       - name: actionlint
         run: >-
           docker run --rm -v "$PWD:/repo" -w /repo
@@ -43,7 +40,7 @@ jobs:
           -color -ignore SC2016
 
       - name: Install zizmor
-        uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+        uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037
         with:
           tool: zizmor
 

@@ -1,8 +1,3 @@
-//! Read-only MCP server (JSON-RPC 2.0, one message per line on stdio) so an
-//! assistant can query the contacts database. It opens the app's SQLite file
-//! read-only and reuses the list/filter code of the UI, so results match the app
-//! (blacklisted and suppressed contacts never appear).
-
 use crate::{ListFilters, contacts::facet_options, load_contacts};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -11,7 +6,6 @@ use std::path::PathBuf;
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 50;
-/// Fields an assistant needs to address and personalize a message.
 const MAILING_FIELDS: [&str; 17] = [
     "id",
     "email",
@@ -32,7 +26,6 @@ const MAILING_FIELDS: [&str; 17] = [
     "quality_score",
 ];
 const PROTOCOL_VERSION: &str = "2025-06-18";
-/// Must match `identifier` in `tauri.conf.json`: Tauri's `app_data_dir`.
 const APP_IDENTIFIER: &str = "com.mark.database-contatti";
 
 fn database_path() -> Result<PathBuf, String> {
@@ -132,14 +125,11 @@ fn arg_usize(args: &Value, key: &str, default: usize) -> usize {
 fn call_tool(db: &Connection, name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "search_contacts" => {
-            // Unknown keys (limit, offset) are ignored by `ListFilters`.
             let filters: ListFilters = serde_json::from_value(args.clone())
                 .map_err(|error| format!("Argomenti non validi: {error}"))?;
             let limit = arg_usize(args, "limit", DEFAULT_LIMIT).min(MAX_LIMIT);
             let list = load_contacts(db, &filters, limit, arg_usize(args, "offset", 0))?;
             let mut out = serde_json::to_value(list).map_err(|error| error.to_string())?;
-            // Most of the ~60 columns are empty on any given contact, and the
-            // rest (classification evidence, hashes...) is noise for a mailing.
             let full = args["full"].as_bool().unwrap_or(false);
             for contact in out["contacts"].as_array_mut().into_iter().flatten() {
                 if let Some(fields) = contact.as_object_mut() {
@@ -168,7 +158,6 @@ fn call_tool(db: &Connection, name: &str, args: &Value) -> Result<Value, String>
     }
 }
 
-/// Answers one JSON-RPC message; `None` for notifications, which get no reply.
 pub(crate) fn handle(db: &Connection, message: &Value) -> Option<Value> {
     let id = message.get("id")?.clone();
     let params = &message["params"];
@@ -202,7 +191,6 @@ pub(crate) fn handle(db: &Connection, message: &Value) -> Option<Value> {
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
-/// Serves MCP on stdin/stdout until stdin closes. Logs go to stderr only.
 pub fn run_mcp() -> Result<(), String> {
     let path = database_path()?;
     let db = open_read_only(&path)?;

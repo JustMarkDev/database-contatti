@@ -13,9 +13,6 @@ fn present(value: &str) -> Option<&str> {
     }
 }
 
-/// Canonical `(comune, provincia, regione)` for the source's raw geography.
-/// Municipality names resolve through the gazetteer; a name shared by several
-/// municipalities is disambiguated by the source's province or region.
 pub(crate) struct Geography {
     municipalities: HashMap<String, Vec<(String, String, String)>>,
 }
@@ -126,13 +123,11 @@ pub(super) fn canonical_region(value: &str) -> Option<&'static str> {
     if wanted.is_empty() {
         return None;
     }
-    // MIUR abbreviates "FRIULI-VENEZIA G.".
     REGIONS.iter().copied().find(|region| {
         norm(region) == wanted || (wanted.len() > 12 && norm(region).starts_with(&wanted))
     })
 }
 
-/// Full province names only (MIUR). `resolve` expands two-letter codes first.
 pub(super) fn canonical_province(value: &str) -> Option<&'static str> {
     let wanted = norm(value);
     (wanted.len() > 2)

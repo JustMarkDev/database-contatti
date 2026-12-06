@@ -1,15 +1,3 @@
-//! Sites to explore and the parallel crawl behind **Cerca lead**.
-//!
-//! Seeds (`search_seeds`) come from directories, existing contacts' domains,
-//! pasted URLs and web search. Exploring picks pending seeds one per host,
-//! reads hosts in parallel through context.dev (each host sequential, see
-//! `discovery::crawl_host`; the plan's concurrency limit caps the hosts in
-//! flight) and appends each host's leads to a `running` run as soon as the
-//! host finishes, so a stopped crawl keeps what it found. A seed's
-//! organization, taxonomy and geography pass to the addresses of its own site.
-//! A host that could not be read because of credits or capacity stays
-//! `pending`. Nothing here writes `contacts`.
-
 use crate::contextdev::{ContextDev, ContextError};
 use crate::discovery::{
     CrawlSettings, HostCrawl, LeadAccumulator, LeadContext, RunRecord, append_leads, collect_leads,
@@ -28,9 +16,7 @@ use tauri::Emitter;
 
 const MAX_EXPLORE_SITES: usize = 500;
 const MAX_DIRECTORY_PAGES: usize = 200;
-/// A structured public list is small; refuse an unexpectedly huge body.
 const MAX_DIRECTORY_CSV_BYTES: usize = 8 * 1024 * 1024;
-/// A host crawled this recently is not crawled again from another list.
 const RECRAWL_AFTER_DAYS: i64 = 30;
 const MAX_RUN_ERRORS: usize = 300;
 const MAX_AI_DIRECTORY_PAGES: usize = 15;
@@ -46,8 +32,6 @@ pub(crate) fn cancelled() -> bool {
     CANCEL.load(Ordering::Relaxed)
 }
 
-/// One context.dev job at a time (crawl or discovery): they share the plan's
-/// concurrency limit and the credits.
 pub(crate) fn start_job() -> Result<RunningGuard, String> {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err("Un'esplorazione è già in corso: fermala o attendi la fine.".to_owned());
@@ -56,10 +40,6 @@ pub(crate) fn start_job() -> Result<RunningGuard, String> {
     Ok(RunningGuard)
 }
 
-/// A context.dev client for one job, capped at what the balance allows above
-/// the reserve, the per-run cap of the settings and `request_cap` (0: none).
-/// Refuses to start when the key is missing, the balance is at the reserve or
-/// Auto-Topup is on without a monthly budget (`GET /org/usage`, free).
 pub(crate) async fn open_context(
     app: &tauri::AppHandle,
     request_cap: u64,
@@ -86,7 +66,6 @@ pub(crate) async fn open_context(
     ContextDev::new(key, settings.concurrency, Some(budget))
 }
 
-/// One site to explore (or, without `url`, an organization still to be found).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct SeedRow {
     pub(crate) url: Option<String>,
@@ -94,7 +73,6 @@ pub(crate) struct SeedRow {
     pub(crate) context: LeadContext,
 }
 
-/// `https://` plus the host lowercased; path and query kept as written.
 pub(crate) fn normalize_seed_url(value: &str) -> Option<String> {
     let value = value.trim().trim_end_matches(['/', '.', ',', ';']);
     if value.is_empty() || value.contains(' ') || value.contains('@') {
@@ -123,7 +101,6 @@ pub(crate) fn insert_seeds(
     insert_seeds_with_status(db, list_name, seeds, "pending", now)
 }
 
-/// `pending` seeds are read; `verifica` ones wait for a person and never are.
 pub(crate) fn insert_seeds_with_status(
     db: &Connection,
     list_name: &str,
@@ -181,10 +158,7 @@ pub(crate) struct SeedListView {
     pub(crate) pending: i64,
     pub(crate) crawled: i64,
     pub(crate) failed: i64,
-    /// Organizations known only by name: "Trova siti" searches them.
     pub(crate) without_site: i64,
-    /// Classified below the confidence threshold or not confirmed by the
-    /// search: never read until a person checks them.
     pub(crate) to_verify: i64,
 }
 
@@ -216,26 +190,20 @@ pub(crate) fn seed_lists(db: &Connection) -> Result<Vec<SeedListView>, String> {
         .map_err(|error| error.to_string())
 }
 
-/// What is known and read about one subcategory: the page's "how far along" card.
 #[derive(Debug, Serialize, PartialEq)]
 pub(crate) struct SubcategoryCoverage {
     pub(crate) category: String,
     pub(crate) subcategory: String,
-    /// Distinct sites known, those waiting for a person to check them excluded.
     pub(crate) sites: i64,
     pub(crate) pending: i64,
     pub(crate) crawled: i64,
     pub(crate) failed: i64,
     pub(crate) to_verify: i64,
-    /// Addresses found on the sites read.
     pub(crate) leads: i64,
-    /// Of those, the ones no contact holds yet.
     pub(crate) new_leads: i64,
-    /// context.dev credits spent reading these sites.
     pub(crate) credits: i64,
 }
 
-/// One row per askable subcategory (catch-alls left out), optionally within one region.
 pub(crate) fn subcategory_coverage(
     db: &Connection,
     regione: Option<&str>,
@@ -326,7 +294,6 @@ pub(crate) async fn list_subcategory_coverage(
         .await
 }
 
-/// Mail providers and shared hosting: their domain is never an organization's site.
 const PROVIDER_LABELS: [&str; 18] = [
     "pec",
     "legalmail",
@@ -360,7 +327,6 @@ fn registrable(host: &str) -> String {
     labels[labels.len().saturating_sub(2)..].join(".")
 }
 
-/// True when the address belongs to the site: same domain or a subdomain of it.
 pub(crate) fn same_site(email_domain: &str, host: &str) -> bool {
     let site = host.trim_start_matches("www.");
     email_domain == site
@@ -368,9 +334,6 @@ pub(crate) fn same_site(email_domain: &str, host: &str) -> bool {
         || site.ends_with(&format!(".{email_domain}"))
 }
 
-/// One seed per organization domain already in the contacts database, with
-/// the contact's taxonomy and geography. A domain shared by more than three
-/// comuni is a provider or a ministry, not one organization's site.
 pub(crate) fn contact_seeds(
     db: &Connection,
     category: Option<&str>,
@@ -378,8 +341,6 @@ pub(crate) fn contact_seeds(
     regione: Option<&str>,
     limit: usize,
 ) -> Result<Vec<SeedRow>, String> {
-    // ponytail: scans the exportable contacts per call (~1s on 270k rows); a
-    // domain table if this becomes interactive.
     let mut statement = db
         .prepare(
             "SELECT lower(email_domain||email_tld) AS domain, max(website), max(category),
@@ -435,7 +396,6 @@ pub(crate) fn contact_seeds(
         .collect())
 }
 
-/// Which pending seeds to read: every field left empty matches anything.
 #[derive(Debug, Default, Clone, Copy)]
 struct SeedFilter<'a> {
     list_name: Option<&'a str>,
@@ -444,7 +404,6 @@ struct SeedFilter<'a> {
     regione: Option<&'a str>,
 }
 
-/// Pending seeds with a site, one per host, skipping hosts crawled recently.
 fn pending_seeds(
     db: &Connection,
     filter: SeedFilter,
@@ -511,9 +470,6 @@ fn pending_seeds(
         .collect())
 }
 
-/// Status of a host's seeds after its crawl; `None` leaves them pending. Credits,
-/// capacity, the key or a stop (not the site) mean read it again next run; the
-/// addresses found so far are kept either way.
 fn host_status(has_pages: bool, retry_later: bool) -> Option<&'static str> {
     match (has_pages, retry_later) {
         (_, true) => None,
@@ -539,7 +495,6 @@ fn mark_host(
     .map_err(|error| error.to_string())
 }
 
-/// Credits a host's reading cost, on the seeds of that host (any status).
 fn add_host_credits(db: &Connection, host: &str, credits: u64) -> Result<(), String> {
     db.execute(
         "UPDATE search_seeds SET credits_used=credits_used+?2
@@ -550,13 +505,11 @@ fn add_host_credits(db: &Connection, host: &str, credits: u64) -> Result<(), Str
     .map_err(|error| error.to_string())
 }
 
-/// Directory crawl: where its outbound sites go and what they inherit.
 #[derive(Debug, Clone)]
 pub(crate) struct DirectoryInfo {
     pub(crate) list_name: String,
     pub(crate) category: Option<String>,
     pub(crate) subcategory: Option<String>,
-    /// Directory mode follows this path instead of the landing path.
     pub(crate) prefix: Option<String>,
 }
 
@@ -567,9 +520,7 @@ pub(crate) struct CrawlJob {
     pub(crate) max_pages: i64,
     pub(crate) max_pdfs: i64,
     pub(crate) directory: Option<DirectoryInfo>,
-    /// Credits this run may spend at most (0: the settings' per-run cap).
     pub(crate) max_credits: u64,
-    /// OpenCode choice of Settings.
     pub(crate) ai_model: String,
     pub(crate) ai_effort: Option<String>,
 }
@@ -583,9 +534,7 @@ struct CrawlProgress {
     leads: i64,
     host: String,
     finished: bool,
-    /// Credits this run has spent so far.
     credits_used: u64,
-    /// Balance after the last call, when context.dev reported it.
     credits_remaining: Option<i64>,
 }
 
@@ -597,7 +546,6 @@ impl Drop for RunningGuard {
     }
 }
 
-/// Name words, lowercase, without the little words that tell nothing apart.
 fn name_tokens(text: &str) -> HashSet<String> {
     const LITTLE: [&str; 14] = [
         "del", "della", "dello", "dei", "degli", "delle", "per", "con", "gli", "una", "uno",
@@ -610,10 +558,6 @@ fn name_tokens(text: &str) -> HashSet<String> {
         .collect()
 }
 
-/// A site shared by several seeds (a comune with its library, museum and
-/// theatre): an address goes to the seed whose name words, those the other seeds
-/// do not share, appear in the address's organization, office or mailbox name,
-/// and only one seed does. Its taxonomy and place replace the first seed's.
 pub(crate) fn assign_to_seeds(
     leads: &mut BTreeMap<String, LeadAccumulator>,
     siblings: &[SeedRow],
@@ -625,7 +569,6 @@ pub(crate) fn assign_to_seeds(
     let names: Vec<HashSet<String>> = siblings
         .iter()
         .map(|seed| {
-            // The subcategory names the kind of body when its name does not ("Palazzo X").
             name_tokens(&format!(
                 "{} {}",
                 seed.name.as_deref().unwrap_or(""),
@@ -645,7 +588,6 @@ pub(crate) fn assign_to_seeds(
     for lead in leads.values_mut() {
         let local = lead.email().split('@').next().unwrap_or("").to_owned();
         let mut words = name_tokens(&local);
-        // The first seed's own name was only inherited: it says nothing about the address.
         let organization = lead
             .context
             .organization
@@ -689,7 +631,6 @@ pub(crate) fn assign_to_seeds(
     }
 }
 
-/// The pending seeds of each host, to tell apart the organizations sharing a site.
 async fn host_seeds(app: &tauri::AppHandle, hosts: Vec<String>) -> BTreeMap<String, Vec<SeedRow>> {
     let app = app.clone();
     crate::database::blocking(move || {
@@ -732,11 +673,9 @@ async fn host_seeds(app: &tauri::AppHandle, hosts: Vec<String>) -> BTreeMap<Stri
         Ok(found)
     })
     .await
-    // A failed lookup only leaves every address with the first seed's context.
     .unwrap_or_default()
 }
 
-/// Comparison keys among `keys` that already belong to a contact.
 async fn known_keys(app: &tauri::AppHandle, keys: Vec<String>) -> HashSet<String> {
     let app = app.clone();
     crate::database::blocking(move || {
@@ -750,14 +689,9 @@ async fn known_keys(app: &tauri::AppHandle, keys: Vec<String>) -> HashSet<String
             .collect())
     })
     .await
-    // A failed lookup only costs model requests, never leads.
     .unwrap_or_default()
 }
 
-/// Leads of one crawled host. Addresses of the site itself (or a webmail box
-/// published on it) inherit the seed's organization, taxonomy and place; in a
-/// directory every address inherits the directory taxonomy. With the model,
-/// the text around each address fills office, role, person and comune.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn host_leads(
     crawl: &HostCrawl,
@@ -892,7 +826,6 @@ pub(crate) async fn host_leads(
         .await
     {
         Ok(described) => {
-            // An outside vendor's mailbox found on the site is not a lead of the entity.
             leads.retain(|_, lead| {
                 let domain = lead.email().rsplit('@').next().unwrap_or("").to_lowercase();
                 let foreign = !same_site(&domain, host)
@@ -904,19 +837,13 @@ pub(crate) async fn host_leads(
             });
             for lead in leads.values_mut() {
                 let Some(found) = described.get(&lead.email().to_lowercase()) else {
-                    // Not read by the model (already a contact, or unanswered): the page
-                    // parser's guess at a person is mostly page furniture ("Cookie Policy").
                     lead.set_described(None, None);
                     continue;
                 };
-                // The model read the text around the address: where it answers, it
-                // prevails over the seed's context (shared by every address of the site).
                 let context = &mut lead.context;
                 context.organization = found.organization.clone().or(context.organization.take());
                 context.department = found.department.clone().or(context.department.take());
                 if found.category.is_some() {
-                    // Seeds can be wrong too (a provincia seeded as "Comune"): the
-                    // model's pair replaces the seed's, not only its category.
                     context.category = found.category.clone();
                     context.subcategory = found.subcategory.clone();
                 }
@@ -933,7 +860,6 @@ pub(crate) async fn host_leads(
     (leads.into_values().collect(), outbound, errors)
 }
 
-/// Crawl the seeds (grouped by host, hosts in parallel) into a new run.
 pub(crate) async fn crawl_urls(
     app: tauri::AppHandle,
     job: CrawlJob,
@@ -1075,7 +1001,6 @@ pub(crate) async fn crawl_urls(
                 )
                 .await;
                 let site = crawl.site_host.clone().unwrap_or_else(|| host.clone());
-                // Addresses the database already holds are not worth a model request.
                 let keys: Vec<String> = collect_leads(&crawl.pages, now).0.into_keys().collect();
                 let known = known_keys(app, keys).await;
                 let shared = siblings.get(&host).map_or(&[][..], Vec::as_slice);
@@ -1094,7 +1019,6 @@ pub(crate) async fn crawl_urls(
                 (host, crawl, leads, outbound, errors, false)
             }
         })
-        // Hosts waiting for the model do not hold a context.dev slot: a few more may be in flight.
         .buffer_unordered(concurrency + crate::lead_ai::MODEL_CONCURRENCY);
 
     let mut done = 0usize;
@@ -1158,7 +1082,6 @@ pub(crate) async fn crawl_urls(
     }
     drop(stream);
 
-    // Channels 1 and 2: links out of the sites read, or a directory's entries.
     let list_name = job
         .directory
         .as_ref()
@@ -1178,7 +1101,6 @@ pub(crate) async fn crawl_urls(
         .collect();
     if !candidates.is_empty() {
         match crate::lead_candidates::accept_candidates(&app, list_name, candidates).await {
-            // The links cost nothing; the directory pages are counted in this run.
             Ok(report) if job.directory.is_none() => {
                 let recorded = crate::database::blocking({
                     let app = app.clone();
@@ -1249,12 +1171,10 @@ pub(crate) async fn crawl_urls(
         lead_count: lead_total,
         page_count,
         pdf_found,
-        // Page failures of a crawl are routine and stay in the run's own error list.
         errors: Vec::new(),
     })
 }
 
-/// Categories and subcategories for the taxonomy pickers.
 #[tauri::command]
 pub(crate) async fn list_lead_taxonomy(
     app: tauri::AppHandle,
@@ -1262,7 +1182,6 @@ pub(crate) async fn list_lead_taxonomy(
     crate::database::blocking(move || crate::lead_ai::load_taxonomy(&*open_db(&app)?)).await
 }
 
-/// Free-form request -> taxonomy, region, catalog sources and web search.
 #[tauri::command]
 pub(crate) async fn plan_lead_request(
     app: tauri::AppHandle,
@@ -1291,7 +1210,6 @@ pub(crate) async fn plan_lead_request(
     ai.plan_request(&request, &sources).await
 }
 
-/// Clear the saved frontier of one directory source.
 pub(crate) fn reset_directory_cursor(db: &Connection, source_id: &str) -> Result<usize, String> {
     db.execute(
         "DELETE FROM directory_crawl_state WHERE source_id=?1",
@@ -1300,7 +1218,6 @@ pub(crate) fn reset_directory_cursor(db: &Connection, source_id: &str) -> Result
     .map_err(|error| error.to_string())
 }
 
-/// Clear the saved frontier of directory sources so the next run starts over.
 #[tauri::command]
 pub(crate) async fn reset_directory_cursors(
     app: tauri::AppHandle,
@@ -1350,7 +1267,6 @@ fn clean(value: Option<String>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// Seeds from the organization domains already in the contacts database.
 #[tauri::command]
 pub(crate) async fn add_contact_seeds(
     app: tauri::AppHandle,
@@ -1388,7 +1304,6 @@ pub(crate) async fn add_contact_seeds(
     .await
 }
 
-/// Seeds pasted by the user, one URL per line, with an optional taxonomy.
 #[tauri::command]
 pub(crate) async fn add_seed_urls(
     app: tauri::AppHandle,
@@ -1430,16 +1345,13 @@ pub(crate) async fn add_seed_urls(
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct ExploreRequest {
     pub(crate) list_name: Option<String>,
-    /// Only seeds of this taxonomy and region (from a free-form request).
     pub(crate) category: Option<String>,
     pub(crate) subcategory: Option<String>,
     pub(crate) regione: Option<String>,
     pub(crate) limit: usize,
     pub(crate) max_pages: i64,
     pub(crate) max_pdfs: i64,
-    /// Credits the run may spend at most (0: the settings' per-run cap).
     pub(crate) max_credits: u64,
-    /// OpenCode choice of Settings; empty model: the one Settings shows.
     pub(crate) ai_model: Option<String>,
     pub(crate) ai_effort: Option<String>,
 }
@@ -1461,11 +1373,9 @@ impl Default for ExploreRequest {
     }
 }
 
-/// What reading the next pending sites would cost, shown before starting.
 #[derive(Debug, Serialize, PartialEq)]
 pub(crate) struct ExploreEstimate {
     pub(crate) sites: usize,
-    /// Map 1 + pages per site, plus the PDFs of school sites.
     pub(crate) max_credits: u64,
 }
 
@@ -1523,7 +1433,6 @@ pub(crate) async fn estimate_explore(
     .await
 }
 
-/// Crawl the next pending sites of a list (or of every list).
 #[tauri::command]
 pub(crate) async fn explore_seeds(
     app: tauri::AppHandle,
@@ -1587,8 +1496,6 @@ pub(crate) struct DirectoryRequest {
     pub(crate) ai_effort: Option<String>,
 }
 
-/// Crawl a directory (catalog entry or pasted URL): its emails become leads
-/// with the directory taxonomy, its links to other sites become seeds.
 #[tauri::command]
 pub(crate) async fn explore_directory(
     app: tauri::AppHandle,
@@ -1666,9 +1573,6 @@ pub(crate) async fn explore_directory(
     .await
 }
 
-/// A structured public list (CSV) is imported directly: it already has one row
-/// per organization with its email, address and province, so there is no page
-/// to map or scrape and no context.dev credit to spend.
 async fn import_directory_csv(
     app: tauri::AppHandle,
     source: &LeadDirectory,
@@ -1759,10 +1663,6 @@ async fn fetch_directory_csv(url: &str) -> Result<String, String> {
     Ok(text)
 }
 
-/// Map a public CSV (one row per organization) to leads. Columns are matched
-/// by name so the same importer works for other registries; a row without a
-/// valid email is skipped. The province code resolves the comune and region
-/// through the gazetteer, the same vocabulary the contacts use.
 fn directory_leads_from_csv(
     text: &str,
     category: &str,
@@ -1855,10 +1755,6 @@ fn directory_leads_from_csv(
     Ok(leads)
 }
 
-/// Find the website of organizations known only by name, `<name> <comune>`:
-/// Google Maps when enabled (the place's city must be the comune), otherwise
-/// context.dev Search (the result must name the comune or the organization,
-/// §8 of the plan). A site that does not pass waits as `verifica`.
 #[tauri::command]
 pub(crate) async fn find_seed_sites(
     app: tauri::AppHandle,
@@ -2064,7 +1960,6 @@ mod tests {
                 ..LeadContext::default()
             },
         };
-        // Two lists share a host: one site. One site is read, one waits.
         insert_seeds(
             &db,
             "Base: Infanzia",
@@ -2082,7 +1977,6 @@ mod tests {
         .unwrap();
         mark_host(&db, "a.test", "crawled", 7, None, now).unwrap();
         add_host_credits(&db, "a.test", 12).unwrap();
-        // Two addresses found on the sites of the subcategory: one is already a contact.
         let run = create_run(
             &db,
             &RunRecord {
@@ -2187,7 +2081,6 @@ mod tests {
             .unwrap();
         assert_eq!((test_list.pending, test_list.without_site), (1, 1));
 
-        // One seed per host; a host crawled from one list is not crawled again from another.
         assert_eq!(
             pending_seeds(&db, SeedFilter::default(), 10, now)
                 .unwrap()
@@ -2237,7 +2130,6 @@ mod tests {
             seed("Enti religiosi"),
             seed("Associazioni"),
         ];
-        // Map 1 + 3 pages each, plus 2 PDFs for the one school.
         assert_eq!(
             estimate_sites(&seeds, 3, 2),
             ExploreEstimate {
@@ -2345,7 +2237,6 @@ mod tests {
             }],
             ..HostCrawl::default()
         };
-        // The seed is the library of the same comune: it must not label the mayor's address.
         let seed = SeedRow {
             url: Some("https://www.comune.example.test".to_owned()),
             name: Some("Biblioteca civica".to_owned()),
@@ -2493,7 +2384,6 @@ mod tests {
         );
         let tourism = &by_email["ufficio.turistico@comune.example.test"].context;
         assert_eq!(tourism.subcategory.as_deref(), Some("Ufficio turistico"));
-        // Names nothing in particular: it stays with the first seed, the comune.
         let general = &by_email["info@comune.example.test"].context;
         assert_eq!(general.subcategory.as_deref(), Some("Comune"));
         assert_eq!(general.official_code.as_deref(), Some("C1"));

@@ -68,7 +68,6 @@ pub(crate) struct ContactImportCache {
     records: HashMap<String, (ContactRecord, bool)>,
     dirty: HashSet<String>,
     pending_sources: Vec<PendingContactSource>,
-    /// Cached once per import: whether any legacy rows lack email_comparison_key.
     legacy_lookup_needed: Option<bool>,
 }
 
@@ -384,9 +383,6 @@ fn flush_pending_contact_sources(
     Ok(inserted)
 }
 
-/// Bulk imports drop the per-row contact triggers and rebuild their effects once
-/// at the end, inside the same transaction: the FTS index, the exportable flag and
-/// the score of the new contacts.
 pub(crate) fn suspend_contact_triggers(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "DROP TRIGGER IF EXISTS contacts_fts_ai;
@@ -539,10 +535,6 @@ pub(crate) fn update_contact_record(
     Ok(())
 }
 
-/// Persisted id/hash of a string (claim ids, classification hashes). SipHash-1-3
-/// with zero keys over the bytes plus a 0xff terminator: the exact output
-/// `DefaultHasher` gave for `str`, pinned here because std does not promise that
-/// algorithm across Rust releases and stored values must not change.
 pub(crate) fn simple_hash(value: &str) -> String {
     fn round(v: &mut [u64; 4]) {
         v[0] = v[0].wrapping_add(v[1]);
@@ -740,7 +732,6 @@ pub(crate) fn recompute_primary_classification(
     Ok(())
 }
 
-/// A classification claim about a candidate, contact or source row.
 pub(crate) struct ClassificationClaim<'a> {
     pub(crate) candidate_id: Option<&'a str>,
     pub(crate) contact_id: Option<&'a str>,
@@ -815,8 +806,6 @@ pub(crate) fn insert_classification_claim_deferred(
     Ok(())
 }
 
-/// Picks the best source claim for contacts touched by an import. AI and
-/// deterministic results are not claims, so they outrank claims and stay as they are.
 pub(crate) fn recompute_imported_classifications(
     db: &Connection,
     import_id: &str,
@@ -1127,11 +1116,8 @@ pub(crate) fn load_contacts(
     load_contacts_page(db, filters, limit, offset, true)
 }
 
-/// Text sort key: case-insensitive, with empty values mapped to a value above any
-/// text so an ascending index scan lists them last.
 const SORT_EMPTY: &str = "char(1114111)";
 
-/// `column` marks each column with `@`, replaced by the table qualifier.
 pub(crate) fn text_sort_sql(column: &str, qualifier: &str) -> String {
     let column = column.replace('@', qualifier);
     format!("(coalesce(nullif({column},''),{SORT_EMPTY}) COLLATE NOCASE)")
@@ -1142,10 +1128,6 @@ pub(crate) enum ContactSortKind {
     Number(&'static str),
 }
 
-/// Sortable columns of the contacts list, by the key the frontend sends. Migration
-/// 61 builds one partial index per entry from this table (`key`, `lower(email)`,
-/// `id`), so a sorted page reads an index instead of sorting the whole list.
-/// `@` marks a column of `contacts`: the index writes it bare, the query qualifies it.
 pub(crate) const CONTACT_SORT_COLUMNS: [(&str, ContactSortKind); 10] = [
     (
         "organization",
@@ -1162,8 +1144,6 @@ pub(crate) const CONTACT_SORT_COLUMNS: [(&str, ContactSortKind); 10] = [
         ContactSortKind::Number("@independent_source_count"),
     ),
     ("score", ContactSortKind::Number("@quality_score")),
-    // The labels of `formatClassificationMethod` (contactFormat.ts), so the order
-    // matches what the table shows. The stored confidence is fixed per method.
     (
         "classification",
         ContactSortKind::Text(
@@ -1175,12 +1155,8 @@ pub(crate) const CONTACT_SORT_COLUMNS: [(&str, ContactSortKind); 10] = [
     ),
 ];
 
-/// How a page of the contacts list is read. Every tie falls back to the address
-/// and then the id, in the direction of the sort, so pages never reshuffle.
 enum ListPlan {
-    /// One ordered scan.
     Ordered(String),
-    /// Text, descending: the non-empty range backwards, then the empty values by address.
     TextDescending(String),
 }
 
@@ -1291,8 +1267,6 @@ pub(crate) fn load_contacts_page(
                 offset,
             )?;
             if rows.len() < fetch_limit {
-                // Past the non-empty values. Their count is only needed when this
-                // page holds none of them.
                 let non_empty_count = if rows.is_empty() {
                     db.query_row(
                         &format!("SELECT COUNT(*) FROM contacts {where_sql}{non_empty}"),
@@ -1350,8 +1324,6 @@ const GENERIC_LOCAL_PARTS: [&str; 8] = [
     "direzione",
 ];
 
-/// Subcategories that say nothing beyond the category (the taxonomy's catch-alls),
-/// plus any `Altro ente ...`. A contact left in one of them scores as unclassified.
 const GENERIC_SUBCATEGORIES: [&str; 7] = [
     "",
     "varie",
@@ -1362,17 +1334,6 @@ const GENERIC_SUBCATEGORIES: [&str; 7] = [
     "dato misto o da revisionare",
 ];
 
-/// Contact quality score (0-100), stored in `contacts.quality_score`. It is a
-/// function of the contact row alone, with no per-campaign keyword or query
-/// bonus, and it ignores how many sources listed the address and how the contact
-/// was classified (method or confidence). 30 specificity (a named person and
-/// role beat a generic mailbox), 25 data richness (organization, place, website,
-/// address, official code), 15 classification specificity (a real category and
-/// subcategory, not a catch-all like "Altro ente formativo"), 15 freshness (time
-/// since the last confirmation or sighting) and 15 deliverability (routing,
-/// mailbox, PEC, placeholder, typo). `row` is the table alias (`contacts`, or
-/// `new` inside a trigger). Migration 60 materializes it through triggers, so
-/// changing it requires a migration that recreates them and backfills the column.
 pub(crate) fn contact_score_sql(row: &str) -> String {
     let local = format!(
         "lower(trim(CASE WHEN trim(coalesce({row}.email_local_part,''))<>'' \
@@ -1401,7 +1362,6 @@ pub(crate) fn contact_score_sql(row: &str) -> String {
          ELSE 0.45 END"
     );
 
-    // Person, role and office are already in the specificity term.
     let present = |condition: String| format!("(CASE WHEN {condition} THEN 1.0 ELSE 0.0 END)");
     let richness = format!(
         "(({} + {} + {} + {} + {}) / 5.0)",
@@ -1436,7 +1396,6 @@ pub(crate) fn contact_score_sql(row: &str) -> String {
          ELSE 1.0 END"
     );
 
-    // Personal and role mailboxes go stale faster than institutional ones.
     let span = format!("CASE WHEN {role_mailbox} OR {personale} THEN 12.0 ELSE 24.0 END");
     let observed = format!("julianday(COALESCE({row}.last_confirmed_at, {row}.last_seen_at))");
     let freshness = format!(
@@ -1467,7 +1426,6 @@ pub(crate) fn contact_score_sql(row: &str) -> String {
     )
 }
 
-/// The columns `contact_score_sql` reads; the update trigger fires on these only.
 pub(crate) const CONTACT_SCORE_INPUTS: &str = "email, email_local_part, person_name, role, department, \
     contact_kind, is_role_mailbox, organization_name, denomination, comune, website, address, \
     postal_code, official_code, category, subcategory, \
@@ -1681,14 +1639,8 @@ pub(crate) fn contact_fts_match_query(raw: &str) -> Option<String> {
     }
 }
 
-/// SQL predicate for the exportable contact projection: valid, active, not an
-/// automated mailbox, not blacklisted, not suppressed. Migration 54 materializes it
-/// into `contacts.is_exportable` through triggers, so changing it (or
-/// `NON_CONTACT_LOCAL_PREFIXES`) requires a migration that recreates the triggers
-/// and backfills the column.
 pub(crate) fn exportable_contact_sql(row: &str) -> String {
     let local = format!("(lower(substr({row}.email,1,instr({row}.email,'@')-1))||'!')");
-    // Branch on the first letter so most addresses skip the patterns entirely.
     let mut by_initial = std::collections::BTreeMap::<char, Vec<String>>::new();
     for prefix in crate::parsing::NON_CONTACT_LOCAL_PREFIXES {
         by_initial
@@ -1861,7 +1813,6 @@ pub(crate) fn filter_where(filters: &ListFilters) -> (String, Vec<String>) {
         }
     }
     if let Some(minimum) = filters.min_score {
-        // An integer, so it is safe to inline and needs no bind slot.
         clauses.push(format!("contacts.quality_score >= {minimum}"));
     }
     (
@@ -1887,8 +1838,6 @@ const FACET_COLUMNS: [&str; 10] = [
     "classification_confidence",
 ];
 
-/// Filter options for every facet, counted over the exportable contacts in one
-/// table scan: a GROUP BY per facet meant eleven scans of the wide contacts table.
 pub(crate) fn facet_options(db: &Connection) -> Result<crate::FilterOptions, String> {
     let mut raw = vec![HashMap::<String, usize>::new(); FACET_COLUMNS.len()];
     let mut pec = [0usize; 2];

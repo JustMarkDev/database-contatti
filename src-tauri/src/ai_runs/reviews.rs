@@ -1,5 +1,3 @@
-//! Taxonomy-gap reviews awaiting user approval.
-
 use super::*;
 
 #[tauri::command]
@@ -33,7 +31,6 @@ pub(crate) fn count_classification_reviews(db: &Connection, wanted: &str) -> Res
     .map_err(|e| e.to_string())
 }
 
-/// Oldest reviews first, bounded to one page like every other list.
 pub(crate) fn load_classification_reviews(
     db: &Connection,
     wanted: &str,
@@ -74,7 +71,6 @@ pub(crate) fn load_classification_reviews(
         .map_err(|e| e.to_string())
 }
 
-/// The taxonomy assignment a reviewer approved.
 struct ApprovedTaxonomy<'a> {
     category: &'a str,
     subcategory: &'a str,

@@ -17,12 +17,10 @@ import {
 export type SingleSelectOption = {
   value: string;
   label: string;
-  /** Shown at the right of the option, e.g. how many sites it holds. */
   count?: number;
   group?: string;
 };
 
-/** One choice out of many, with search and groups (a native <select> cannot do either). */
 export function SingleSelect({
   label,
   placeholder,

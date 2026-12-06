@@ -1,10 +1,3 @@
-//! Sandboxed web discovery.
-//!
-//! Discovery runs and their leads live in `search_runs` / `search_leads`
-//! (schema migration 47). Crawl and open-data import never touch `contacts`.
-//! Promoting a finished run into the contacts database is an explicit
-//! user action (`promote_search_run_to_contacts`).
-
 use crate::imports::publish_export;
 use crate::parsing::{
     clean_email, decode_html_entities, email_comparison_key, is_pec_email, is_valid_email_syntax,
@@ -34,19 +27,13 @@ mod store;
 pub(crate) use store::*;
 
 pub(crate) const MAX_SEEDS: usize = 10;
-/// Pages read per site, the home included: each one is a context.dev credit.
 pub(crate) const MAX_PAGES_PER_DOMAIN: i64 = 6;
 pub(crate) const DEFAULT_MAX_PAGES_PER_DOMAIN: i64 = 3;
-/// PDFs per site, read only for Istruzione seeds (circolari with roles).
 pub(crate) const MAX_PDF_LINKS: i64 = 2;
 pub(crate) const DEFAULT_MAX_PDFS: i64 = 0;
 const MAX_HOST_ERRORS: usize = 3;
-/// Pages per site once the extra pages keep yielding: after the pages the user
-/// asked for, a site is read on only while its last page gave a new address.
 pub(crate) const EXTEND_UP_TO_PAGES: usize = 10;
-/// Candidates the model may choose from, best local score first.
 const MAX_AI_CANDIDATES: usize = 40;
-/// Links to other sites kept per site read (directories keep them all).
 const MAX_OUTBOUND_PER_SITE: usize = 40;
 const CONTEXT_RADIUS: usize = 160;
 
@@ -64,10 +51,6 @@ static CFEMAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:data-cfemail\s*=\s*["']|/cdn-cgi/l/email-protection#)([0-9a-f]{4,})"#)
         .expect("valid cfemail regex")
 });
-/// Diocesi di Roma and similar annuari split the mailbox into `data-u` and
-/// `data-d` attributes and reassemble it in JavaScript. Require the plugin's
-/// `protected-email` class so unrelated widgets with the same data attributes
-/// are not turned into leads.
 static ANCHOR_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<a\b[^>]*>").expect("valid anchor tag regex"));
 static CLASS_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -111,7 +94,6 @@ const NAME_STOPWORDS: [&str; 41] = [
     "posta",
     "protocollo",
     "italia",
-    // Page furniture that looks like a name: "Cookie Policy", "Facebook Vai", "Credits Area".
     "cookie",
     "policy",
     "privacy",
@@ -139,7 +121,6 @@ const NAME_STOPWORDS: [&str; 41] = [
 pub(crate) struct FetchedPage {
     pub(crate) url: String,
     pub(crate) html: String,
-    /// `contextdev` for pages read through context.dev.
     pub(crate) via: &'static str,
 }
 
@@ -168,13 +149,9 @@ pub(crate) struct LeadAccumulator {
     role: Option<String>,
     person_name: Option<String>,
     pub(crate) context: LeadContext,
-    /// How the address was found: `open_data`, `contextdev` (older runs: `sito`,
-    /// `tinyfish`, `archivio`), with `+ia` when the model filled fields.
     pub(crate) method: String,
 }
 
-/// Taxonomy, organization and geography known up front for a lead. Open-data
-/// sources fill it; web discovery leaves it empty.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct LeadContext {
     pub(crate) category: Option<String>,
@@ -192,7 +169,6 @@ pub(crate) struct LeadContext {
 }
 
 impl LeadContext {
-    /// Fill every empty field from `other`; values already known win.
     pub(crate) fn fill_from(&mut self, other: &LeadContext) {
         for (target, value) in [
             (&mut self.category, &other.category),
@@ -218,8 +194,6 @@ impl LeadContext {
 }
 
 impl LeadAccumulator {
-    /// A lead from a structured public list (open data), with its taxonomy,
-    /// organization and place already known.
     pub(crate) fn from_source(
         email: String,
         is_pec: bool,
@@ -257,8 +231,6 @@ impl LeadAccumulator {
         (self.role.as_deref(), self.person_name.as_deref())
     }
 
-    /// The model read the text around the address: its person replaces the page
-    /// parser's guess (no person is better than a wrong one), its role wins when it has one.
     pub(crate) fn set_described(&mut self, role: Option<String>, person_name: Option<String>) {
         if role.is_some() {
             self.role = role;
@@ -267,9 +239,7 @@ impl LeadAccumulator {
     }
 }
 
-/// Run-level fields of a `search_runs` row.
 pub(crate) struct RunRecord<'a> {
-    /// `web`, `source` (older runs), `directory`, `crawl` or `discovery`.
     pub(crate) kind: &'a str,
     pub(crate) query_text: &'a str,
     pub(crate) source_id: Option<&'a str>,
@@ -277,8 +247,6 @@ pub(crate) struct RunRecord<'a> {
     pub(crate) now: &'a str,
 }
 
-/// Validate the seed list before any network traffic. Returns the trimmed,
-/// non-empty seeds in input order.
 pub(crate) fn validate_seeds(seed_urls: &[String]) -> Result<Vec<String>, String> {
     let seeds: Vec<String> = seed_urls
         .iter()
@@ -299,7 +267,6 @@ pub(crate) fn validate_seeds(seed_urls: &[String]) -> Result<Vec<String>, String
         let Some(host) = url_host(seed) else {
             return Err(format!("URL non valido: {seed}"));
         };
-        // Never sent to context.dev: a rejected request can disable a Free key.
         if is_internal_host(&host) {
             return Err(format!("Indirizzo non pubblico: {seed}"));
         }
@@ -392,8 +359,6 @@ fn is_pdf_url(url: &str) -> bool {
     path.ends_with(".pdf")
 }
 
-/// Pages never worth a credit: news, calendars, notice boards, legal pages,
-/// logins, feeds, archives by tag, author or page, and files.
 static NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)/(?:news|notizi[a-z]*|eventi?|calendari[a-z]*|agenda|albo[a-z-]*|privacy[a-z-]*|cookie[a-z-]*|login|wp-login\.php|wp-admin|wp-content|wp-json|wp-includes|feed|rss|tags?|category|categori[ae]|author|autore|search|cerca|cart|carrello)(?:/|$|[?#.])|\.(?:pdf|jpe?g|png|gif|svg|webp|zip|rar|docx?|xlsx?|pptx?|mp[34]|ics|xml)(?:$|[?#])",
@@ -405,15 +370,13 @@ fn is_noise(url: &str) -> bool {
     NOISE_RE.is_match(&url_path(url)) || is_pagination(url)
 }
 
-/// Words that point at mailboxes on a site of each category. A first proposal:
-/// the spike measures how well each set picks the right pages and corrects it.
 static CATEGORY_KEYWORDS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     [
         ("Istruzione", "contatt|segreteria|dirigen|referen|bullism|cyberbull|organigramma|docenti|uffici|personale"),
         ("Pubblica amministrazione", "uffici|organigramma|urp|protocollo|pec|segreteria|sindaco|giunta|contatt"),
-        ("Enti religiosi", "parrocchi|parroco|sacerdot|segreteria|consiglio|pastorale|vicari|curia|canonica|oratori|contatt"),
-        ("Associazioni", "direttivo|consiglio|president|segreteria|soci|sezion|gruppo|chi.?siamo|contatt"),
-        ("Cultura", "contatt|direzione|uffici|staff|informazioni|chi.?siamo"),
+        ("Enti religiosi", "parrocchi|parroco|sacerdot|segreteria|consiglio|pastorale|vicari|curia|canonica|oratori|unitalsi|sezion|sottosezion|dove.?siamo|pellegrinag|contatt"),
+        ("Associazioni", "direttivo|consiglio|president|segreteria|soci|sezion|gruppo|circol|ricreativ|arci|auser|casa del popolo|chi.?siamo|contatt"),
+        ("Cultura", "contatt|direzion|artistic|programmazion|stagion|rassegn|compagni|uffici|staff|informazioni|chi.?siamo"),
         ("Turismo e promozione territoriale", "ufficio|informazioni|contatt|direttivo|chi.?siamo"),
         ("", "contatt|segreteria|chi.?siamo|organigramma|uffici|direzione|staff|president|consiglio"),
     ]
@@ -422,7 +385,6 @@ static CATEGORY_KEYWORDS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|
     .collect()
 });
 
-/// Keyword set of a category; unknown categories, Varie and Sanità get the generic one.
 fn category_keywords(category: Option<&str>) -> &'static Regex {
     let sets: &'static Vec<(&str, Regex)> = &CATEGORY_KEYWORDS;
     let (_, keywords) = sets
@@ -432,14 +394,9 @@ fn category_keywords(category: Option<&str>) -> &'static Regex {
     keywords
 }
 
-/// Local, free score of a candidate page: category words in the URL count
-/// most, then in the link text or the title and description Map returns.
-/// Deep paths and query strings rank a page lower but never below a page with
-/// no keyword at all: a "Contatti" link to `index.php?id=21` is worth reading.
 fn page_score(url: &str, label: &str, keywords: &Regex) -> i32 {
     let lower = url_path(url).to_lowercase();
     let (path, query) = lower.split_once('?').unwrap_or((&lower, ""));
-    // The query counts too: old CMSs put the page name there (`?page=contatti`).
     let in_path = keywords.find_iter(&lower).count().min(2) as i32;
     let in_label = keywords.find_iter(&label.to_lowercase()).count().min(2) as i32;
     let depth = path.split('/').filter(|part| !part.is_empty()).count();
@@ -452,10 +409,8 @@ fn page_score(url: &str, label: &str, keywords: &Regex) -> i32 {
     }
 }
 
-/// Query parameters that only switch the language of the same page.
 const LANGUAGE_PARAMS: [&str; 5] = ["lang", "language", "locale", "hl", "lng"];
 
-/// Same page whatever the scheme, `www.`, trailing slash or language switch.
 fn page_key(url: &str) -> String {
     let host = url_host(url).unwrap_or_default();
     let path = url_path(url);
@@ -484,8 +439,6 @@ fn same_host(left: &str, right: &str) -> bool {
     left.trim_start_matches("www.") == right.trim_start_matches("www.")
 }
 
-/// Home links and Map URLs on the site's own host, noise removed, best score
-/// first (ties keep home links before Map URLs). `(url, label, score)`.
 fn rank_candidates(
     host: &str,
     read: &HashSet<String>,
@@ -518,8 +471,6 @@ fn rank_candidates(
     ranked
 }
 
-/// The pages to read: the model's choices first, then every page with a
-/// positive local score, at most `count`.
 fn pick_pages(ranked: &[(String, String, i32)], chosen: &[String], count: usize) -> Vec<String> {
     let mut picked: Vec<String> = Vec::new();
     let positive = ranked
@@ -537,17 +488,11 @@ fn pick_pages(ranked: &[(String, String, i32)], chosen: &[String], count: usize)
     picked
 }
 
-/// PDF links worth a credit on a school site: roles, staff lists, circolari.
 static PDF_ROLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)referen|bullism|organigramma|funzionigramma|incarich|ruoli|staff|circolar|nomin|commission")
         .expect("valid pdf role regex")
 });
 
-/// Order-independent digest of a parsed page's visible text plus its email
-/// hits. Some school CMSs answer unknown paths with HTTP 200 serving the
-/// homepage again; without this, every such soft-404 would inflate the page
-/// count while yielding zero new leads. The digest includes the emails so two
-/// pages that differ only in `mailto:`-only addresses are never conflated.
 fn content_digest(text: &str, emails: &[String]) -> u64 {
     let mut ordered = emails.to_vec();
     ordered.sort();
@@ -563,8 +508,6 @@ fn context_from_html(html: &str, start: usize, end: usize) -> String {
     html_to_text(safe_slice(html, from, to))
 }
 
-/// Parse a fetched HTML page into visible text, de-duplicated email hits with a
-/// local context window, linked PDF URLs, and candidate follow-up links.
 pub(crate) fn parse_page(base_url: &str, html: &str) -> ParsedPage {
     let text = html_to_text(html);
     let normalized = normalize_obfuscated_email_text_with_method(&text).0;
@@ -581,8 +524,6 @@ pub(crate) fn parse_page(base_url: &str, html: &str) -> ParsedPage {
         if !seen.insert(key) {
             continue;
         }
-        // Keep the window between neighbouring addresses so a role or name that
-        // belongs to one mailbox is never attributed to the next one.
         let previous_end = if index == 0 {
             0
         } else {
@@ -604,8 +545,6 @@ pub(crate) fn parse_page(base_url: &str, html: &str) -> ParsedPage {
         });
     }
 
-    // Addresses that only live inside `mailto:` attributes never reach the
-    // visible text, so capture them from the raw markup with an HTML context.
     for captures in MAILTO_RE.captures_iter(html) {
         let Some(full) = captures.get(0) else {
             continue;
@@ -624,7 +563,6 @@ pub(crate) fn parse_page(base_url: &str, html: &str) -> ParsedPage {
         });
     }
 
-    // Cloudflare hides addresses behind `data-cfemail` and `email-protection#`.
     for captures in CFEMAIL_RE.captures_iter(html) {
         let (Some(full), Some(cleaned)) = (captures.get(0), decode_cfemail(&captures[1])) else {
             continue;
@@ -637,7 +575,6 @@ pub(crate) fn parse_page(base_url: &str, html: &str) -> ParsedPage {
         }
     }
 
-    // Diocesi di Roma annuario: `data-u` + `data-d` are joined by JavaScript.
     for tag in ANCHOR_TAG_RE.find_iter(html) {
         let text = tag.as_str();
         let Some(class) = CLASS_ATTR_RE.captures(text) else {
@@ -685,7 +622,6 @@ pub(crate) fn parse_page(base_url: &str, html: &str) -> ParsedPage {
     }
 }
 
-/// Cloudflare email obfuscation: the first byte is the XOR key of the rest.
 fn decode_cfemail(hex: &str) -> Option<String> {
     let bytes: Vec<u8> = (0..hex.len() / 2)
         .map(|index| u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok())
@@ -697,8 +633,6 @@ fn decode_cfemail(hex: &str) -> Option<String> {
         .map(|text| clean_email(&text))
 }
 
-/// Join a JavaScript-protected mailbox (`data-u` + `data-d`) and keep the
-/// visible context around its anchor.
 fn push_protected_email(
     emails: &mut Vec<EmailHit>,
     seen: &mut HashSet<String>,
@@ -721,11 +655,6 @@ fn push_protected_email(
     }
 }
 
-/// Decode URL-bearing attributes to a fixpoint (bounded): school CMSs emit
-/// `&amp;` (sometimes doubly-escaped) inside `href`s, and fetching the raw
-/// attribute value sends a literal `&amp;` to the server, which rejects it.
-/// NOTE: this is intentionally separate from `parsing::decode_html_entities`,
-/// which only decodes email-obfuscation entities and must stay untouched.
 fn decode_href_entities(raw: &str) -> String {
     raw.replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -765,7 +694,6 @@ pub(crate) fn context_person_name(context: &str) -> Option<String> {
     None
 }
 
-/// Loopback, private, link-local and unspecified addresses: never a public site or mail server.
 pub(crate) fn is_internal_ip(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip {
@@ -799,7 +727,6 @@ pub(crate) fn is_internal_host(host: &str) -> bool {
         || host.parse().is_ok_and(is_internal_ip)
 }
 
-/// Crawl state of one host.
 struct HostState {
     host: String,
     cap: usize,
@@ -808,46 +735,29 @@ struct HostState {
     queue: VecDeque<String>,
     visited: HashSet<String>,
     seen_content: HashSet<u64>,
-    /// Addresses found so far on this host, and whether the last page added any.
     seen_emails: HashSet<String>,
     last_page_new: bool,
-    /// Directory mode: only links under this path (plus pagination) are followed.
     prefix: Option<String>,
     crawl: HostCrawl,
 }
 
-/// Resume state of a directory crawl: the pages still queued and those already
-/// read. Persisted per source/host so a rerun continues instead of re-reading
-/// the first `max_pages` of the list.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DirectoryCursor {
     pub(crate) prefix: String,
-    /// The saved frontier had finished the list; an in-progress empty queue is
-    /// not exhausted and must still run Map.
     pub(crate) completed: bool,
     pub(crate) queue: Vec<String>,
     pub(crate) visited: Vec<String>,
 }
 
-/// Result of crawling one host.
 #[derive(Debug, Default)]
 pub(crate) struct HostCrawl {
     pub(crate) pages: Vec<FetchedPage>,
     pub(crate) errors: Vec<String>,
     pub(crate) pdf_found: usize,
-    /// `(url, anchor text)` of links to other sites: candidate new seeds.
     pub(crate) outbound: Vec<(String, String)>,
-    /// The host the site answered from after redirects, when it differs.
     pub(crate) site_host: Option<String>,
-    /// Directory mode only: frontier to persist for the next run.
     pub(crate) cursor: Option<DirectoryCursor>,
-    /// Stopped or refused by context.dev (credits, capacity, key), not the
-    /// site, before the host was read through: the seed stays pending for the
-    /// next run, the addresses found so far are kept.
     pub(crate) retry_later: bool,
-    /// Calls sent for this host, one credit each by the price list.
-    // shortcut: retries and Maps surcharges are not counted per host (the run's
-    // total is exact); count `key_metadata` per call if per-seed figures matter.
     pub(crate) credits: u64,
 }
 
@@ -860,7 +770,6 @@ fn is_pagination(url: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// Sites whose links are navigation, not organizations of a directory.
 const OUTBOUND_NOISE: [&str; 24] = [
     "facebook.",
     "instagram.",
@@ -888,10 +797,6 @@ const OUTBOUND_NOISE: [&str; 24] = [
     "tiktok.",
 ];
 
-/// Parse a fetched page, skip it when its content duplicates an already
-/// collected page on the same host, otherwise queue its follow-up links
-/// (priority links first, in document order) and store it. Returns the newly
-/// discovered PDF URLs so the caller can fetch them under its own budget.
 fn ingest_page(state: &mut HostState, url: String, html: String, via: &'static str) -> Vec<String> {
     let parsed = parse_page(&url, &html);
     let addresses: Vec<String> = parsed.emails.iter().map(|hit| hit.email.clone()).collect();
@@ -904,7 +809,6 @@ fn ingest_page(state: &mut HostState, url: String, html: String, via: &'static s
     for hit in &parsed.emails {
         state.last_page_new |= state.seen_emails.insert(email_comparison_key(&hit.email));
     }
-    // Directory mode follows the list; a site's pages are chosen up front.
     if let Some(prefix) = &state.prefix {
         for link in parsed.links {
             if state.queue.len() < state.cap * 3
@@ -917,8 +821,6 @@ fn ingest_page(state: &mut HostState, url: String, html: String, via: &'static s
             }
         }
     }
-    // Links to other sites (a diocese's parishes, a comune's associations, a
-    // directory's members): discovery candidates, at no extra credit.
     let cap = if state.prefix.is_some() {
         usize::MAX
     } else {
@@ -954,7 +856,6 @@ static ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid anchor regex")
 });
 
-/// `(absolute url, visible text)` of every link on the page, first occurrence only.
 pub(crate) fn page_anchors(base_url: &str, html: &str) -> Vec<(String, String)> {
     let mut seen = HashSet::new();
     ANCHOR_RE
@@ -972,22 +873,13 @@ pub(crate) fn page_anchors(base_url: &str, html: &str) -> Vec<(String, String)> 
         .collect()
 }
 
-/// Settings shared by every host of a crawl.
 pub(crate) struct CrawlSettings<'a> {
     pub(crate) context: &'a crate::contextdev::ContextDev,
-    /// Pages per site, the home included (directory mode: pages of the list).
     pub(crate) max_pages: usize,
-    /// Ceiling once a site keeps yielding new addresses past `max_pages`
-    /// (ignored in directory mode).
     pub(crate) extend_to: usize,
-    /// Map every site, even one whose home links already offer good pages.
     pub(crate) map_always: bool,
-    /// PDFs per site; only Istruzione seeds use them.
     pub(crate) max_pdfs: usize,
-    /// Directory mode: follow links under the start path and keep links to
-    /// other sites (`HostCrawl::outbound`).
     pub(crate) directory: bool,
-    /// Directory mode: follow this path instead of the landing path.
     pub(crate) directory_prefix: Option<String>,
     pub(crate) ai: Option<&'a crate::lead_ai::LeadAi>,
     pub(crate) cancel: &'a std::sync::atomic::AtomicBool,
@@ -1002,8 +894,6 @@ impl CrawlSettings<'_> {
     }
 }
 
-/// Whether a call reached context.dev and was charged: refusals, credit, key
-/// and capacity errors cost nothing.
 fn sent<T>(result: &Result<T, crate::contextdev::ContextError>) -> bool {
     use crate::contextdev::ContextError;
     !matches!(
@@ -1023,11 +913,6 @@ enum PageFailure {
     Stop,
 }
 
-/// Site/permanent errors keep the page visited and let the host continue;
-/// transient, rate-limit, credit, budget and unauthorized errors end the host
-/// for this run. A stopped client ends it too; in the non-directory page path
-/// the URL was already marked visited before the request, while directory
-/// mode removes it again when requeueing the failed page.
 fn page_failure_action(error: &crate::contextdev::ContextError, stopped: bool) -> PageFailure {
     if stopped {
         return PageFailure::Stop;
@@ -1041,13 +926,10 @@ fn page_failure_action(error: &crate::contextdev::ContextError, stopped: bool) -
         | crate::contextdev::ContextError::RateLimited(_)
         | crate::contextdev::ContextError::UsageExceeded
         | crate::contextdev::ContextError::BudgetReached => PageFailure::RetryLater,
-        // A per-URL 400 or malformed body is not worth retrying forever: keep
-        // the page visited and count it toward MAX_HOST_ERRORS.
         _ => PageFailure::Continue,
     }
 }
 
-/// Record a failed page. Returns whether to go on with the host.
 fn page_failed(
     settings: &CrawlSettings<'_>,
     state: &mut HostState,
@@ -1064,8 +946,6 @@ fn page_failed(
     }
 }
 
-/// Map of the site, limited to the seed's path when it has one
-/// (`wixsite.com/nome`), otherwise Map would list the whole platform.
 async fn map_site(
     settings: &CrawlSettings<'_>,
     state: &mut HostState,
@@ -1107,7 +987,6 @@ async fn map_site(
     }
 }
 
-/// Read one page and ingest it. `None` when the host should stop.
 async fn read_page(settings: &CrawlSettings<'_>, state: &mut HostState, url: &str) -> Option<()> {
     if settings.stopped() {
         return None;
@@ -1126,7 +1005,6 @@ async fn read_page(settings: &CrawlSettings<'_>, state: &mut HostState, url: &st
     }
 }
 
-/// Up to `pdf_cap` PDFs whose link names a role, staff list or circolare.
 async fn read_role_pdfs(settings: &CrawlSettings<'_>, state: &mut HostState) {
     if state.pdf_cap == 0 {
         return;
@@ -1169,7 +1047,6 @@ async fn read_role_pdfs(settings: &CrawlSettings<'_>, state: &mut HostState) {
     }
 }
 
-/// Social networks and portals: a site that redirects there is not the organization's own.
 pub(crate) fn is_portal(host: &str) -> bool {
     OUTBOUND_NOISE.iter().any(|noise| host.contains(noise))
         || crate::contextdev::EXCLUDED_DOMAINS
@@ -1177,13 +1054,6 @@ pub(crate) fn is_portal(host: &str) -> bool {
             .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
 }
 
-/// Read one site through context.dev: the home, then Map of the site, then the
-/// best pages by the local score for the seed's category (the model's picks
-/// first when enabled), then role PDFs for schools. At most `max_pages`
-/// Scrape credits plus one for Map. Directory mode reads the list instead.
-/// Directory mode follows links under the seed's own path. `normalize_seed_url`
-/// strips the trailing slash, so rebuild it instead of taking the parent folder:
-/// `/wd-annuario-enti` must stay scoped to the annuario, not the whole host.
 fn directory_prefix(seed: &str) -> String {
     let path = url_path(seed);
     let path = path
@@ -1198,22 +1068,16 @@ fn directory_prefix(seed: &str) -> String {
     }
 }
 
-/// A saved frontier with nothing left to read: the list was completed, so the
-/// next run only reads the landing page for new links and skips Map.
 fn resume_is_exhausted(resume: Option<&DirectoryCursor>) -> bool {
     resume.is_some_and(|cursor| {
         cursor.completed && cursor.queue.is_empty() && !cursor.visited.is_empty()
     })
 }
 
-/// A resumed frontier with pending pages does not need a Map call to find more
-/// work, and a completed one has already covered the list. Only an in-progress
-/// empty queue (a failed Map/stop) still maps.
 fn skip_map_for_resume(resume: Option<&DirectoryCursor>) -> bool {
     resume_is_exhausted(resume) || resume.is_some_and(|cursor| !cursor.queue.is_empty())
 }
 
-/// A saved cursor only applies while the catalog prefix is unchanged.
 fn usable_resume(
     resume: Option<DirectoryCursor>,
     expected_prefix: &str,
@@ -1221,8 +1085,6 @@ fn usable_resume(
     resume.filter(|cursor| cursor.prefix == expected_prefix)
 }
 
-/// Resume queue/visited for a directory host; the seed is always visited so a
-/// saved frontier cannot re-read the landing page.
 fn resume_directory_state(
     resume: Option<DirectoryCursor>,
     seed: &str,
@@ -1285,8 +1147,6 @@ pub(crate) async fn crawl_host(
     }
     let mut home = settings.context.scrape_html(&seed).await;
     state.crawl.credits += u64::from(sent(&home));
-    // Seeds are stored as https://, but some small sites only answer over plain
-    // http (or redirect from it to their real domain): try that once.
     if let (Err(error), Some(rest)) = (&home, seed.strip_prefix("https://"))
         && error.is_access_error()
         && !settings.stopped()
@@ -1324,9 +1184,6 @@ pub(crate) async fn crawl_host(
     let pdfs = ingest_page(&mut state, home.final_url, home.content, VIA);
     state.crawl.pdf_found += pdfs.len();
 
-    // Map costs a credit and its pages rarely hold a mailbox (measured: 0.2 new
-    // addresses a page against 1.5 for the home's own links), so a site is only
-    // mapped when the home links offer nothing the local score likes.
     let anchors = page_anchors(&home_url, &home_html);
     let directory = state.prefix.is_some();
     let mut ranked = rank_candidates(&state.host, &state.visited, &anchors, &[], category);
@@ -1357,9 +1214,6 @@ pub(crate) async fn crawl_host(
         ranked = rank_candidates(&state.host, &state.visited, &anchors, &mapped, category);
     }
     let mut chosen: Vec<String> = seeds[1..].to_vec();
-    // Choosing links costs model time and, on sites with no page the local score
-    // likes, extra pages that rarely hold a mailbox: the model only steps in when no
-    // candidate scores above zero.
     if let Some(ai) = settings
         .ai
         .filter(|_| !ranked.iter().any(|(_, _, score)| *score > 0))
@@ -1380,7 +1234,6 @@ pub(crate) async fn crawl_host(
         .into_iter()
         .enumerate()
     {
-        // Past the pages asked for, only a site whose last page gave a new address goes on.
         if index >= state.cap - 1 && !state.last_page_new {
             break;
         }
@@ -1406,8 +1259,6 @@ pub(crate) async fn crawl_host(
     state.crawl
 }
 
-/// Take the next directory URL only when the page budget still allows a read;
-/// otherwise the queue stays untouched for the persisted cursor.
 fn take_directory_url(state: &mut HostState) -> Option<String> {
     if state.crawl.pages.len() >= state.cap {
         return None;
@@ -1415,15 +1266,11 @@ fn take_directory_url(state: &mut HostState) -> Option<String> {
     state.queue.pop_front()
 }
 
-/// A page that could not be read is not visited: put it back at the front so
-/// the next run retries it instead of silently skipping it.
 fn requeue_failed_page(state: &mut HostState, url: String) {
     state.visited.remove(&url);
     state.queue.push_front(url);
 }
 
-/// Directory mode: the list's own pages (from Map and from its links, plus
-/// pagination) up to `max_pages`, the start page included.
 async fn crawl_directory(
     settings: &CrawlSettings<'_>,
     state: &mut HostState,
@@ -1446,7 +1293,6 @@ async fn crawl_directory(
     }
     let mut streak = 0usize;
     while let Some(url) = take_directory_url(state) {
-        // A saved frontier can predate a redirect to another host.
         if url_host(&url).is_none_or(|link| !same_host(&link, &state.host)) {
             continue;
         }
@@ -1470,7 +1316,6 @@ async fn crawl_directory(
     }
 }
 
-/// Resolve the optional per-run limits to the clamped values the crawl uses.
 pub(crate) fn clamp_run_limits(
     max_pages_per_domain: Option<i64>,
     max_pdfs: Option<i64>,
@@ -1482,7 +1327,6 @@ pub(crate) fn clamp_run_limits(
     (max_pages, max_pdfs)
 }
 
-/// Web search run: the seed URLs found by search are crawled like any other seeds.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_search_run(
@@ -1640,9 +1484,6 @@ mod tests {
         }
     }
 
-    /// Locks the discovery result contract: the frontend consumes serde's
-    /// default snake_case field names (same as `ContactList`, `LeadList` and
-    /// `ExportReport`). If this test changes, `src/types.ts` must change too.
     #[test]
     fn discovery_result_structs_serialize_snake_case() {
         let summary = SearchRunSummary {
@@ -1761,15 +1602,12 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
-        // Same content under another URL: the crawl must treat it as duplicate.
         assert_eq!(digest_of(&first), digest_of(&second));
-        // Genuinely different content (or different mailto-only addresses) must not conflate.
         let other = parse_page(
             "https://example.test/contatti",
             r#"<html><body><p>Segreteria <a href="mailto:urp@example.test">urp@example.test</a></p></body></html>"#,
         );
         assert_ne!(digest_of(&first), digest_of(&other));
-        // Email order must not matter.
         let reordered = vec!["b@example.test".to_owned(), "a@example.test".to_owned()];
         let ordered = vec!["a@example.test".to_owned(), "b@example.test".to_owned()];
         assert_eq!(
@@ -1876,7 +1714,6 @@ mod tests {
     #[test]
     fn discovery_a_keyword_is_never_cancelled_by_depth_or_query_penalties() {
         let keywords = category_keywords(Some("Cultura"));
-        // The label alone says "contatti": the query penalty used to bring it to zero.
         assert!(
             page_score(
                 "https://x.example.test/index.php?id=21&Itemid=115",
@@ -1884,7 +1721,6 @@ mod tests {
                 keywords
             ) > 0
         );
-        // The page name lives in the query string.
         assert!(
             page_score(
                 "https://x.example.test/index.php?page=contatti",
@@ -1892,11 +1728,9 @@ mod tests {
                 keywords
             ) > 0
         );
-        // A deep path with a keyword stays readable, below the shallow one.
         let deep = page_score("https://x.example.test/a/b/c/d/e/contatti", "", keywords);
         let shallow = page_score("https://x.example.test/contatti", "", keywords);
         assert!(deep > 0 && deep < shallow);
-        // No keyword anywhere: still not worth a credit.
         assert!(
             page_score(
                 "https://x.example.test/eventi-2026/foto",
@@ -1963,7 +1797,6 @@ mod tests {
                 "https://www.scuola.example.test/contatti"
             ]
         );
-        // The model's choice goes first; zero-score pages are never read on their own.
         assert_eq!(
             pick_pages(
                 &ranked,
@@ -1976,7 +1809,6 @@ mod tests {
                 "https://www.scuola.example.test/contatti"
             ]
         );
-        // A parish site scores its own words, unknown categories the generic set.
         let parish = page_score(
             "https://p.example.test/parroco",
             "",
@@ -2270,7 +2102,6 @@ mod tests {
             "/",
             "<p>Segreteria segreteria@comune.example.test</p>"
         ));
-        // Another page with the same address, and one without any: nothing new.
         assert!(!read(
             &mut state,
             "/contatti",

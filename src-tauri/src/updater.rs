@@ -1,7 +1,3 @@
-//! Windows-only automatic update. At launch of a release build the app asks GitHub
-//! Releases for `latest.json`, verifies the installer against the minisign key in
-//! `tauri.conf.json`, installs it and restarts. macOS builds do not include it.
-
 use tauri_plugin_updater::UpdaterExt;
 
 pub fn start(app: tauri::AppHandle) {

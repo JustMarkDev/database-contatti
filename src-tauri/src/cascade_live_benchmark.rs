@@ -1,8 +1,3 @@
-//! Live cascade benchmark that mirrors production enrichment:
-//! seed DB contacts + contact_sources, build `classification_source_context`,
-//! run `call_cascade_batch_unified`, apply taxonomy/geography with the real
-//! commit path, then score fill vs replace (and geo fill) against gold labels.
-
 use crate::ai_batch::BatchContactItem;
 use crate::ai_cascade::call_cascade_batch_unified;
 use crate::ai_opencode::OpenCodeProvider;
@@ -30,8 +25,6 @@ const DEFAULT_OPENCODE_ESCALATION_MODEL: &str = "opencode-go/muse-spark-1.3-cont
 const DEFAULT_OPENCODE_ESCALATION_EFFORT: &str = "xhigh";
 
 fn bench_selection() -> ProviderSelection {
-    // CASCADE_BENCH_ESCALATION_MODEL=opencode-go/muse-spark-1.3-contributor
-    // CASCADE_BENCH_ESCALATION_EFFORT=low|medium|high|xhigh
     let escalation_model = std::env::var("CASCADE_BENCH_ESCALATION_MODEL")
         .unwrap_or_else(|_| DEFAULT_OPENCODE_ESCALATION_MODEL.to_owned());
     let escalation_effort = std::env::var("CASCADE_BENCH_ESCALATION_EFFORT")
@@ -63,9 +56,7 @@ fn bench_generative(selection: &ProviderSelection) -> Arc<dyn InferenceProvider>
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeedMode {
-    /// Empty/placeholder taxonomy + empty geo → measure fills.
     Fill,
-    /// Wrong taxonomy + empty geo → measure replaces + geo fill.
     Replace,
 }
 
@@ -491,7 +482,6 @@ async fn cascade_jev_luna_live_benchmark() {
                     }
                 }
                 if let Some(gold_geo) = case.geography {
-                    // Geography apply only fills empty comune; seed always starts empty.
                     let geo_ok = after_comune
                         .as_deref()
                         .is_some_and(|value| value.eq_ignore_ascii_case(gold_geo));

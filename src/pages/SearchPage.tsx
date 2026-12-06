@@ -54,20 +54,8 @@ import type {
   SubcategoryCoverage,
 } from "../types";
 
-/**
- * Cerca lead: a sandbox that mirrors the contacts database.
- *
- * Directories, web search, Google Maps and site reads (all through
- * context.dev) land here first; **Aggiungi al database** promotes the
- * filtered leads into contacts. Sites to read are "seeds". A person picks one
- * subcategory (Infanzia, CAI, Alpini...) and the page reads every known site of
- * it that was not read yet; only when those run out does it look for more.
- */
-
 const PAGE_SIZE = 100;
-/** Most sites one run reads (the backend's own ceiling); the credit cap lowers it. */
 const MAX_SITES_PER_RUN = 500;
-/** Organizations known only by name searched per batch (one credit each); the backend's ceiling. */
 const MAX_SITES_TO_FIND = 200;
 const REGIONI = [
   "Abruzzo",
@@ -92,7 +80,6 @@ const REGIONI = [
   "Veneto",
 ];
 
-/** Working columns of the lead table; everything else is in the detail sheet. */
 export const LEAD_COLUMNS = [
   "email",
   "ente",
@@ -130,7 +117,6 @@ const emptyOptions = (): LeadFilterOptions => ({
   stato: [],
 });
 
-/** `open_data`, `contextdev` (older runs: `sito`, `tinyfish`, `archivio`) (+`ia`) in words. */
 export function formatMethod(method: string | null | undefined): string {
   if (!method) return "—";
   const [base, ...extra] = method.split("+");
@@ -208,7 +194,6 @@ function leadSections(lead: SearchLeadView): DetailSection[] {
   ];
 }
 
-/** A page section with its own heading, divided from the others by the island hairlines. */
 function Step({
   title,
   description,
@@ -310,6 +295,7 @@ export function SearchPage({
   const [query, setQuery] = useState("");
   const [target, setTarget] = useState<{ category: string; subcategory: string } | null>(null);
   const [regione, setRegione] = useState("");
+  const [webQuery, setWebQuery] = useState("");
   const [coverage, setCoverage] = useState<SubcategoryCoverage[]>([]);
   const mapsEnabled = settings?.maps_enabled ?? false;
 
@@ -409,7 +395,6 @@ export function SearchPage({
       });
   }, [active, filters, offset, refreshKey]);
 
-  /** Run one long action at a time; the sandbox reloads when it ends. */
   async function perform(label: string, action: () => Promise<string | null>) {
     setBusy(label);
     try {
@@ -453,7 +438,6 @@ export function SearchPage({
     [directories, target, regione],
   );
 
-  /** The IA reads a free-form request into a type of ente and a region; nothing is spent. */
   async function understand() {
     const trimmed = query.trim();
     if (!trimmed) {
@@ -468,6 +452,7 @@ export function SearchPage({
       }
       setTarget({ category: plan.category, subcategory: plan.subcategory });
       setRegione(plan.regione ?? "");
+      setWebQuery(plan.web_query.trim());
       return null;
     });
   }
@@ -475,9 +460,9 @@ export function SearchPage({
   function pickTarget(value: string) {
     const [category, subcategory] = value.split("|");
     setTarget(value ? { category, subcategory } : null);
+    setWebQuery("");
   }
 
-  /** Web search for the site of every organization of the list known only by name, batch after batch. */
   async function findSites(list: SeedListView) {
     const cap = settings?.max_credits_per_run ?? 0;
     const batch = cap > 0 ? Math.min(MAX_SITES_TO_FIND, cap) : MAX_SITES_TO_FIND;
@@ -500,7 +485,6 @@ export function SearchPage({
         }
         const rows = await listSeedLists();
         const now = rows.find((row) => row.list_name === list.list_name)?.without_site ?? 0;
-        // A batch that settled no organization would repeat forever: stop and say so.
         const progressed = now < left;
         left = now;
         if (!left || !progressed) break;
@@ -510,7 +494,6 @@ export function SearchPage({
     });
   }
 
-  /** The next batch of unread sites of the picked subcategory; nothing left is not an error here. */
   async function readBatch(limit: number) {
     if (!target) return null;
     const { pagesPerSite, schoolPdfs } = loadExplorePrefs();
@@ -530,7 +513,6 @@ export function SearchPage({
     }
   }
 
-  /** Reads every unread site of the subcategory, batch after batch, until none is left. */
   async function readSites() {
     if (!target || !current) return;
     const { pagesPerSite, schoolPdfs } = loadExplorePrefs();
@@ -561,7 +543,6 @@ export function SearchPage({
         const now = rows.find(
           (row) => row.category === target.category && row.subcategory === target.subcategory,
         )?.pending;
-        // A batch that read nothing new would repeat forever: stop and say so.
         if (now === undefined || now >= left) break;
         left = now;
       }
@@ -570,7 +551,6 @@ export function SearchPage({
     });
   }
 
-  /** When the known sites are read: public lists of the subcategory, then a web search in the region. */
   async function findMoreSites() {
     if (!target || !regione) return;
     const entries = (directories ?? []).filter(
@@ -608,7 +588,11 @@ export function SearchPage({
         });
       }
       const scope = { category: target.category, subcategory: target.subcategory, regione };
-      await attempt("Ricerca sul web", async () => (await discoverBySearch(scope)).accepted);
+      const searchScope = {
+        ...scope,
+        ...(webQuery.trim() ? { query: webQuery.trim() } : {}),
+      };
+      await attempt("Ricerca sul web", async () => (await discoverBySearch(searchScope)).accepted);
       if (mapsEnabled) {
         await attempt("Google Maps", async () => (await discoverByMaps(scope)).accepted);
       }
@@ -617,7 +601,6 @@ export function SearchPage({
     });
   }
 
-  /** A national CSV already holds one row per organization: import it directly. */
   async function importDirectory(entry: LeadDirectory) {
     const confirmed = await confirmDialog({
       title: `Importare ${entry.name}?`,
@@ -631,7 +614,6 @@ export function SearchPage({
     });
   }
 
-  /** Forget the saved frontier so the next run rereads the list from page one. */
   async function resetCursors() {
     if (!target) return;
     const entries = resetTargets;
@@ -788,7 +770,7 @@ export function SearchPage({
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && !working) void understand();
                 }}
-                placeholder="Scrivi cosa cerchi, per esempio tutte le scuole dell'infanzia della Lombardia"
+                placeholder="Scrivi cosa cerchi, per esempio i direttori artistici dei teatri della Lombardia"
                 aria-label="Descrizione della ricerca lead"
               />
             </div>
@@ -824,7 +806,10 @@ export function SearchPage({
                 placeholder="Tutta Italia"
                 searchPlaceholder="Cerca una regione…"
                 value={regione}
-                onChange={setRegione}
+                onChange={(value) => {
+                  setRegione(value);
+                  setWebQuery("");
+                }}
                 disabled={working}
                 options={[
                   { value: "", label: "Tutta Italia" },
@@ -997,7 +982,11 @@ export function SearchPage({
       <div className="island-section search-section">
         <header className="search-section-head">
           <h2>Lead trovati</h2>
-          <p>Filtra, controlla ed esporta i lead prima di aggiungerli al database.</p>
+          <p>
+            Filtra, controlla ed esporta i lead prima di aggiungerli al database. Il testo cerca
+            anche nel ruolo: per esempio «artistico» trova «direttore artistico» e «direzione
+            artistica».
+          </p>
         </header>
         <div className="filter-bar-row">
           <div className="search-field" role="search">
@@ -1006,12 +995,17 @@ export function SearchPage({
               className="search-wide pl-9"
               value={searchText}
               onChange={(event) => onSearchChange(event.currentTarget.value)}
-              placeholder="Cerca email, ente, persona, località…"
+              placeholder="Cerca email, ente, persona, ruolo, località…"
               aria-label="Cerca nei lead"
             />
           </div>
           <div className="actions-row">
-            <Button variant="outline" disabled={!total} onClick={() => void exportEmails()}>
+            <Button
+              variant="outline"
+              disabled={!total}
+              title="Esporta solo mail ordinarie: PEC e indirizzi in blacklist restano fuori"
+              onClick={() => void exportEmails()}
+            >
               <Icon name="download" size={16} className="size-4 text-faint" />
               Esporta email
             </Button>
@@ -1153,7 +1147,6 @@ export function SearchPage({
   );
 }
 
-/** Memoized so typing in the filters does not re-render every cell of the page. */
 const LeadRow = memo(function LeadRow({
   lead,
   onOpen,

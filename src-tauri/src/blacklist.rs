@@ -79,9 +79,6 @@ pub(crate) fn suppress_blacklisted_email(
     .map_err(|err| err.to_string())
 }
 
-/// Candidates suppressed because of the blacklist, not for another reason such as
-/// an automated sender mailbox. The disposition row covers rows written before
-/// `disposition_reason` was set on blacklist suppression.
 const BLACKLIST_SUPPRESSED_SQL: &str = "ec.current_disposition IN ('suppressed','blacklisted')
      AND (ec.disposition_reason='blacklist'
           OR EXISTS (SELECT 1 FROM candidate_dispositions cd

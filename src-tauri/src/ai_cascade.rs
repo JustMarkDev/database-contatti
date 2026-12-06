@@ -15,11 +15,8 @@ use futures::{StreamExt, stream};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
-/// Parallel System One contact-batches (each batch is up to JEV_CONTACT_BATCH contacts).
 const TYPESAFE_BATCH_CONCURRENCY: usize = 3;
-/// Muse Spark at `high` can truncate large unified batches; keep generative chunks small.
 const GENERATIVE_BATCH_SIZE: usize = 4;
-/// Concurrent OpenCode Muse Spark chunks (each chunk is its own CLI invoke).
 #[allow(dead_code)]
 const GENERATIVE_PARALLEL: usize = 2;
 
@@ -194,7 +191,6 @@ async fn run_jev_contact_batch(
 
     let pass1 = match typesafe.system_one(state.clone(), questions).await {
         Ok(response) => response,
-        // Never dump a Jev outage onto Muse Spark: wait and retry Jev instead.
         Err(error) => {
             return (
                 chunk
@@ -237,7 +233,6 @@ async fn run_jev_contact_batch(
         .collect::<Vec<_>>();
 
     if !gap_indices.is_empty() {
-        // Follow-ups carry only the contacts they ask about, re-indexed from 0.
         let gap_items = gap_indices
             .iter()
             .map(|index| draft[*index].0.clone())
@@ -281,7 +276,6 @@ async fn run_jev_contact_batch(
         }
     }
 
-    // Paid subcategory only for high-value segments in the medium-confidence band.
     let mut sub_slots = Vec::new();
     for (index, (_, _, parsed)) in draft.iter().enumerate() {
         if let Ok(judgment) = parsed
@@ -362,7 +356,6 @@ async fn run_jev_contact_batch(
                         display_names,
                     )
                 {
-                    // Category-only confirmation: keep the existing subcategory.
                     judgment.subcategory = crate::ai_typesafe::ChoiceAnswer {
                         choice: "none_fit".to_owned(),
                         confidence: 0.0,
@@ -415,7 +408,6 @@ async fn run_jev_contact_batch(
     (outcomes, usage_total)
 }
 
-/// The taxonomy vocabulary a cascade batch classifies against.
 pub(crate) struct CascadeTaxonomy<'a> {
     pub(crate) taxonomy: &'a [(String, Vec<String>)],
     pub(crate) display_names: &'a HashMap<(String, Option<String>, String), String>,
@@ -546,7 +538,6 @@ pub(crate) async fn call_cascade_batch_unified(
         .map(|item| item.id.clone())
         .collect::<Vec<_>>();
 
-    // Muse Spark/pi escalation: small chunks; ai_runs owns the high-effort retry ladder.
     for chunk in escalate_items.chunks(GENERATIVE_BATCH_SIZE) {
         let (_raw, items) = call_provider_batch_unified(
             generative,
@@ -582,9 +573,6 @@ pub(crate) async fn call_cascade_batch_unified(
     Ok((envelope.to_string(), results))
 }
 
-/// Jev alone, no generative escalation: the `Apply` judgments (at or above
-/// the policy's confidence) as `id -> (category key, subcategory key)`. Items
-/// Jev is unsure about are left out; the caller decides what to do with them.
 pub(crate) async fn jev_classify(
     typesafe: &TypeSafeClient,
     items: Vec<BatchContactItem>,

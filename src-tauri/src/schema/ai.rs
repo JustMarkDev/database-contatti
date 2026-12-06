@@ -1,5 +1,3 @@
-//! AI run, deterministic catalog, lead discovery, and settings migrations.
-
 use super::*;
 use std::collections::BTreeSet;
 
@@ -271,13 +269,6 @@ pub(crate) fn migrate_deterministic_catalog_v12(db: &Connection) -> Result<(), S
     Ok(())
 }
 
-/// Migration 47: sandboxed web-discovery tables.
-///
-/// These tables back the isolated web-search experiment. They never reference
-/// the contact or blacklist stores: `search_leads.run_id` cascades only to
-/// `search_runs`. The statement is idempotent so a fresh database and an
-/// upgrade from v46 converge on the same schema without touching existing
-/// tables.
 pub(crate) fn migrate_sandboxed_web_discovery(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS search_runs (
@@ -309,7 +300,6 @@ pub(crate) fn migrate_sandboxed_web_discovery(db: &Connection) -> Result<(), Str
         );",
     )
     .map_err(|error| error.to_string())?;
-    // Migration 60 drops `score`; replaying this migration on a newer database must not fail.
     if table_columns(db, "search_leads")?
         .iter()
         .any(|column| column == "score")
@@ -323,10 +313,6 @@ pub(crate) fn migrate_sandboxed_web_discovery(db: &Connection) -> Result<(), Str
     Ok(())
 }
 
-/// Migration 48: open-data source imports share the discovery sandbox. Runs
-/// remember which catalog source produced them and leads carry the taxonomy,
-/// organization and geography the source already knows. Still no reference to
-/// `contacts` or `blacklist`.
 pub(crate) fn migrate_lead_source_catalog(db: &Connection) -> Result<(), String> {
     let run_columns = table_columns(db, "search_runs")?;
     if !run_columns.iter().any(|column| column == "source_id") {
@@ -354,8 +340,6 @@ pub(crate) fn migrate_lead_source_catalog(db: &Connection) -> Result<(), String>
     Ok(())
 }
 
-/// Sandbox copies of the contacts fields `official_code` and `department`, so
-/// a future promotion maps source columns one to one.
 pub(crate) fn migrate_lead_source_codes(db: &Connection) -> Result<(), String> {
     let lead_columns = table_columns(db, "search_leads")?;
     for column in ["official_code", "department"] {
@@ -370,8 +354,6 @@ pub(crate) fn migrate_lead_source_codes(db: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// Migrations 15 and 19 still create these never-written columns, so replaying
-/// the chain on an old database ends here without them.
 pub(crate) fn migrate_drop_compliance_columns(db: &Connection) -> Result<(), String> {
     for table in ["email_candidates", "contacts"] {
         let columns = table_columns(db, table)?;
@@ -400,19 +382,10 @@ pub(crate) fn migrate_ai_run_batch_retries(db: &Connection) -> Result<(), String
     .map_err(|e| e.to_string())
 }
 
-/// Migration 56: built-in catalog 1.3.0. Fire brigade, armed forces and the
-/// health ministry are state bodies, not law enforcement or health providers,
-/// and long tokens no longer match inside other words (`laboratorio`). The
-/// deterministic hash only names the catalog id, so a later pass would skip the
-/// contacts it already classified: they are re-evaluated here instead. A contact
-/// that no longer matches any rule goes back to the queue as unclassified.
 pub(crate) fn migrate_deterministic_catalog_v13(db: &Connection) -> Result<(), String> {
     refresh_builtin_deterministic_catalog(db, "1.3.0")
 }
 
-/// Replace the built-in catalog and re-evaluate the contacts the deterministic
-/// pass had classified, so a changed rule (AVIS, for example) takes effect on
-/// existing data instead of only on future runs.
 pub(crate) fn refresh_builtin_deterministic_catalog(
     db: &Connection,
     semantic_version: &str,
@@ -503,17 +476,6 @@ pub(crate) fn refresh_builtin_deterministic_catalog(
     Ok(())
 }
 
-/// Migration 57: repairs from the 2026-09 classification audit.
-/// - `taxonomy_change_candidate_contacts` was added to migration 40 after some
-///   databases had already applied it; runs failed on the first taxonomy gap.
-/// - Built-in deterministic catalog 1.4.0 (universities, health authorities,
-///   chambers of commerce, ministry mailboxes, library and local-part tokens).
-/// - Places read from email text through GeoNames alternates or mail-provider
-///   labels (`.com` → Como, `virgilio.it` → Borgo Virgilio) are cleared, with the
-///   province and region derived from them. Every cleared value is logged in
-///   `classification_system_changes`.
-/// - Contacts Jev marked insufficient while agreeing with their category
-///   (confidence ≥ 0.6) go back to `classified`.
 pub(crate) fn migrate_classification_audit_repairs(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS taxonomy_change_candidate_contacts (
@@ -580,8 +542,6 @@ fn log_system_change(
     .map_err(|error| error.to_string())
 }
 
-/// Places the pre-1.4 free-text scan could read from email/denomination/URL text:
-/// every token phrase against every spelling, TLD and provider labels included.
 fn legacy_free_text_places(
     email: &str,
     denomination: Option<&str>,
@@ -624,9 +584,6 @@ fn legacy_free_text_places(
     (towns, provinces)
 }
 
-/// Comparable key for a province however it was spelled: stored values, curated
-/// aliases and raw GeoNames names disagree ("Trento", "Provincia autonoma di
-/// Trento", "Roma Capitale", "Provincia Verbano-Cusio-Ossola").
 fn canonical_province(value: &str) -> Option<String> {
     fn strip(key: &str) -> &str {
         for prefix in [
@@ -736,7 +693,6 @@ fn repair_free_text_geography(db: &Connection) -> Result<(), String> {
             ),
             "Italia",
         );
-        // Source rows (Comune/Indirizzo columns) and the address are real evidence.
         let mut evidence_text = address.clone().unwrap_or_default();
         let raws = sources
             .query_map(params![id], |row| row.get::<_, String>(0))
@@ -759,7 +715,6 @@ fn repair_free_text_geography(db: &Connection) -> Result<(), String> {
         let evidence = format!(" {} ", crate::gazetteer::norm(&evidence_text));
         let mentioned =
             |name: &str| evidence.contains(&format!(" {} ", crate::gazetteer::norm(name)));
-        // Places the current rules still derive (municipal domains, strict scan).
         let rule_geo = crate::deterministic_rules::evaluate_compiled(
             &compiled,
             crate::deterministic_rules::DeterministicEvidence {
@@ -933,15 +888,6 @@ fn restore_jev_agreements(db: &Connection) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// Migration 58: the Cerca lead sandbox mirrors the contact record and keeps a
-/// list of sites to explore.
-///
-/// Leads gain the address, postal code, country and extraction method a
-/// contact carries. Runs gain a kind (`web`, `source`, `directory`, `crawl`)
-/// so a crawl can be recorded as `running` and finished later. `search_seeds`
-/// holds the websites (or organization names still without a site) that open
-/// lists, directories and existing contacts point at; one row per host (or per
-/// name and comune) inside each list. Still no reference to `contacts`.
 pub(crate) fn migrate_lead_sandbox_mirror(db: &Connection) -> Result<(), String> {
     let lead_columns = table_columns(db, "search_leads")?;
     for column in ["address", "postal_code", "paese", "method"] {
@@ -990,11 +936,6 @@ pub(crate) fn migrate_lead_sandbox_mirror(db: &Connection) -> Result<(), String>
     .map_err(|error| error.to_string())
 }
 
-/// Migration 66: context.dev reads the sites and charges credits. Runs and
-/// seeds record what they spent, so a run can stop at its cap and each
-/// discovery channel can be measured. The TinyFish key leaves the database:
-/// TinyFish is gone, and the key, no longer listed among the secrets kept out
-/// of backups, would otherwise travel with them.
 pub(crate) fn migrate_contextdev_credits(db: &Connection) -> Result<(), String> {
     for table in ["search_runs", "search_seeds"] {
         if !table_columns(db, table)?
@@ -1015,10 +956,6 @@ pub(crate) fn migrate_contextdev_credits(db: &Connection) -> Result<(), String> 
     Ok(())
 }
 
-/// Migration 73: the subcategory coverage card filters by
-/// `(category, subcategory, regione)` and counts distinct comparison keys.
-/// Measured on 28,000 sandbox leads/contacts: ~76–103 ms before the index,
-/// ~8–13 ms after it. Keep the index additive and idempotent.
 pub(crate) fn migrate_coverage_indexes(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_search_leads_coverage
@@ -1027,10 +964,6 @@ pub(crate) fn migrate_coverage_indexes(db: &Connection) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// Migration 74: persist the frontier of a directory crawl, so rerunning a
-/// catalog source continues from the queue instead of re-reading the first
-/// `max_pages` pages. Keyed by catalog source and host; the queue/visited lists
-/// are JSON arrays of URLs.
 pub(crate) fn migrate_directory_crawl_state(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS directory_crawl_state (
@@ -1047,10 +980,6 @@ pub(crate) fn migrate_directory_crawl_state(db: &Connection) -> Result<(), Strin
     .map_err(|error| error.to_string())
 }
 
-/// Migration 75: a completed frontier gets its own timestamp. `updated_at`
-/// refreshes on every run, so it cannot measure how long a *completed* list has
-/// been frozen; `completed_at` is set only when the queue empties and is kept
-/// across reruns until the TTL expires.
 pub(crate) fn migrate_directory_cursor_completed_at(db: &Connection) -> Result<(), String> {
     if !table_columns(db, "directory_crawl_state")?
         .iter()

@@ -4,8 +4,6 @@ use rusqlite::{Connection, params};
 
 const AI_CONTACT_COLUMNS: &str = "id,email,email_local_part,email_domain,email_tld,status,validation_notes,source_file,category,subcategory,contact_kind,paese,is_pec,comune,provincia,regione,website,source_url,category_id,subcategory_id,classification_method,classification_confidence,classification_evidence,needs_review,classification_hash,macroarea,taxonomy_version_id,(SELECT semantic_version FROM taxonomy_versions WHERE id=contacts.taxonomy_version_id),classification_state,classification_state_reason";
 
-/// Contact ids queued by an enrichment mode. Only exportable contacts: paying for
-/// suppressed, blacklisted-pending or unroutable addresses buys nothing.
 pub(crate) fn load_ai_candidate_ids(db: &Connection, mode: &str) -> Result<Vec<String>, String> {
     let (join, filter) = match mode {
         "geography" => (

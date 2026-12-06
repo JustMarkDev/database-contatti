@@ -122,7 +122,6 @@ pub(crate) fn parse_odt(file: &ImportFile) -> Result<ParsedFile, String> {
                 display_name(file)
             )
         })?
-        // A small zip can expand a thousandfold: cap what is read into memory.
         .take(MAX_ODT_XML_BYTES)
         .read_to_string(&mut content)
         .map_err(|err| {
@@ -847,8 +846,6 @@ pub(crate) fn deterministic_classification(
     }
     let file_label = display_name(file);
     let mixed_file = file.name.contains('&') || file.name.contains(',');
-    // Same text as `"{file_label} {values joined by ' '}"`, lowercased, without
-    // cloning every value first.
     let mut context = if mixed_file {
         String::new()
     } else {
@@ -1720,8 +1717,6 @@ pub(crate) fn address_risk_notes(email: &str) -> Vec<String> {
     notes
 }
 
-/// Automated sender/bounce local parts. `contacts::exportable_contact_sql` mirrors
-/// the same rule in SQL: a prefix followed by nothing or a non-letter.
 pub(crate) const NON_CONTACT_LOCAL_PREFIXES: &[&str] = &[
     "noreply",
     "no-reply",
@@ -1776,7 +1771,6 @@ pub(crate) fn apply_domain_results(
             contacts[*index].status = result.status;
             contacts[*index].validation_notes = result.notes.clone();
             contacts[*index].validation_notes.extend(risk_notes);
-            // Keep a PEC flag set by the source column (`tipo_mail`).
             contacts[*index].is_pec = contacts[*index].is_pec
                 || is_pec(&contacts[*index].normalized_email, &result.mx_hosts);
         }
@@ -2295,13 +2289,9 @@ pub(crate) fn category_hints(file: &ImportFile) -> Vec<String> {
     hints
 }
 
-/// How a header matches one `infer_field` key set; it depends only on the header
-/// name, so it is computed once per header instead of once per row.
 #[derive(Clone, Copy, PartialEq)]
 enum FieldMatch {
-    /// A `__role_<role>_` column for one of the requested roles: preferred.
     Role,
-    /// A plain column whose normalized name contains a candidate key.
     Name,
     None,
 }
@@ -2358,8 +2348,6 @@ impl InferKeys {
 }
 
 thread_local! {
-    // ponytail: grows with distinct key sets and header names seen by this thread,
-    // which stay in the hundreds even for the full compatibility corpus.
     static INFER_KEYS: std::cell::RefCell<HashMap<String, std::rc::Rc<InferKeys>>> =
         Default::default();
 }
@@ -2420,8 +2408,6 @@ fn infer_website(raw_fields: &BTreeMap<String, String>) -> Option<String> {
         .filter(|value| looks_like_website_value(value))
 }
 
-/// Whole DNS labels used by PEC domains and hosts (`pec.`, `cert.`, `postacert.`, …).
-/// Labels are compared exactly so `concert.it` or `certaldo` never count.
 fn is_pec_label(label: &str) -> bool {
     matches!(
         label,
@@ -2438,14 +2424,12 @@ fn has_pec_label(host: &str) -> bool {
         .any(is_pec_label)
 }
 
-/// Address domain looks like PEC (`@pec.`, `.cert.`, legalmail, postacert, …).
 pub(crate) fn is_pec_email(email: &str) -> bool {
     email
         .rsplit_once('@')
         .is_some_and(|(_, domain)| has_pec_label(domain))
 }
 
-/// Source column (IndicePA `tipo_mail`, MIUR PEC header) or the address itself.
 pub(crate) fn is_pec_from_kind(raw_kind: Option<&str>, email: &str) -> bool {
     let raw = raw_kind.unwrap_or_default().trim().to_ascii_lowercase();
     raw.contains("pec")
@@ -2455,8 +2439,6 @@ pub(crate) fn is_pec_from_kind(raw_kind: Option<&str>, email: &str) -> bool {
         || is_pec_email(email)
 }
 
-/// MX hosts of Italian PEC providers. Plain `mx.aruba.it` is ordinary mail;
-/// only `mx.pec.aruba.it` (and the other hosts below) are PEC.
 const PEC_MX_SUFFIXES: &[&str] = &[
     "pec.aruba.it",
     "pec.actalis.it",
@@ -2495,7 +2477,6 @@ pub(crate) fn is_pec_mx_hosts(hosts: &[String]) -> bool {
     hosts.iter().any(|host| is_pec_mx_host(host))
 }
 
-/// True when the address pattern matches or any MX host is a known PEC provider.
 pub(crate) fn is_pec(email: &str, mx_hosts: &[String]) -> bool {
     is_pec_email(email) || is_pec_mx_hosts(mx_hosts)
 }

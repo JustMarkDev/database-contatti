@@ -61,8 +61,6 @@ fn spawn_ai_run(app: tauri::AppHandle, run_id: String, mut request: AiClassifica
                         params![model, run_id],
                     );
                 }
-                // A busy pool or a locked database is transient: resume from the
-                // persisted queue instead of failing a run that may be hours old.
                 let mut busy_retries = 0;
                 loop {
                     match process_ai_run(
@@ -163,8 +161,6 @@ pub(crate) async fn start_geographic_enrichment(
     start_ai_classification(app, request).await
 }
 
-/// Creates the run row and its persisted queue. Blocking: call through
-/// `database::blocking`.
 fn create_ai_run(
     app: &tauri::AppHandle,
     run_id: &str,
@@ -257,8 +253,6 @@ pub(crate) async fn start_ai_classification(
 ) -> Result<AiEnrichmentReport, String> {
     request.thinking = true;
     request.timeout_seconds = request.timeout_seconds.max(600);
-    // Normalize only: OpenCode/Pi probes run inside the spawned worker so this invoke returns
-    // as soon as the run row exists and the UI can show progress.
     request.selection = request.selection.normalize()?;
     let provider = request.selection.provider.clone();
     let model = request.selection.run_model_label();

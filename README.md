@@ -129,8 +129,7 @@ bun run test:performance
 ```
 
 I tempi dipendono dalla macchina e vanno confrontati sulla stessa build e sullo
-stesso hardware; la metodologia e i campi da compilare dopo una run sono in
-[`docs/performance.md`](docs/performance.md). Il benchmark live della cascade
+stesso hardware. Il benchmark live della cascade
 Jev→Muse Spark (API TypeSafe + OpenCode autenticato) si esegue con:
 
 ```sh

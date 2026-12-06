@@ -5,13 +5,10 @@ pub const PROVIDER_CASCADE: &str = "cascade";
 pub const TYPESAFE_DEFAULT_MODEL: &str = "jev-latest";
 pub const DEFAULT_CASCADE_CONFIDENCE: f64 = 0.8;
 pub const DEFAULT_GAP_NOUL_THRESHOLD: f64 = 0.55;
-/// Paid subcategory floor for high-value segments (schools, PA, orgs, …).
 pub const DEFAULT_SUBCATEGORY_FLOOR: f64 = 0.70;
-/// Above this, skip subcategory even on high-value (category-only apply).
 pub const DEFAULT_CHEAP_SKIP_SUB_ABOVE: f64 = 0.88;
 pub const DEFAULT_OPENCODE_ESCALATION_MODEL: &str = "opencode-go/muse-spark-1.3-contributor";
 pub const DEFAULT_OPENCODE_ESCALATION_EFFORT: &str = "xhigh";
-/// Third cascade rung after Jev → Muse Spark: retry only on Muse Spark at `xhigh`.
 pub const DEFAULT_OPENCODE_RETRY_EFFORT: &str = "xhigh";
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -181,7 +178,6 @@ impl ProviderSelection {
         }
     }
 
-    /// Effort for cascade structural retry (Muse Spark xhigh). Non-cascade keeps generative effort.
     pub fn generative_retry_effort(&self) -> Option<&str> {
         if self.provider == PROVIDER_CASCADE && self.generative_provider_id() == PROVIDER_OPENCODE {
             Some(DEFAULT_OPENCODE_RETRY_EFFORT)
@@ -203,12 +199,6 @@ impl ProviderSelection {
     }
 }
 
-/// Compose the `provider/model` segment of a cascade run label without doubling
-/// the provider namespace.
-///
-/// The generative model may already carry its own catalog namespace: OpenCode stores ids such as
-/// `opencode-go/muse-spark-1.3-contributor`. That namespace is part of the CLI model id,
-/// so it is kept as-is; only a bare model gets the app provider prefix.
 fn cascade_generative_label(provider: &str, model: &str) -> String {
     let model = model.trim();
     if model.contains('/') {
@@ -218,13 +208,6 @@ fn cascade_generative_label(provider: &str, model: &str) -> String {
     }
 }
 
-/// Strip the app provider prefix from a model id.
-///
-/// The fallbacks intentionally cover the app provider ids (`opencode`), not
-/// CLI catalog namespaces: `opencode-go/muse-spark-1.3-contributor` is a model namespace
-/// owned by the catalog, and stripping it would make `OpenCodeProvider` re-qualify
-/// the bare id as `opencode/muse-spark-1.3-contributor` (the wrong provider). Pass
-/// `"opencode-go"` as `provider` explicitly when the namespace really must go.
 pub(crate) fn strip_provider_prefix(provider: &str, model: &str) -> String {
     let prefixes = [format!("{provider}/"), format!("{PROVIDER_OPENCODE}/")];
     for prefix in prefixes {
@@ -271,8 +254,6 @@ mod tests {
             selection.generative_retry_effort(),
             Some(DEFAULT_OPENCODE_RETRY_EFFORT)
         );
-        // Both rungs resolve to `high` now: the retry is a fresh single-contact
-        // call, not an effort bump. `minimal` is not a valid Muse Spark variant.
         assert_eq!(selection.generative_effort(), Some("xhigh"));
         assert_eq!(selection.generative_retry_effort(), Some("xhigh"));
         let label = selection.run_model_label();
@@ -303,13 +284,10 @@ mod tests {
 
     #[test]
     fn strip_provider_prefix_preserves_model_namespace() {
-        // `opencode-go/` is the CLI catalog namespace of the Muse Spark model, not
-        // the app provider id: keeping it lets OpenCode invoke the right model.
         assert_eq!(
             strip_provider_prefix(PROVIDER_OPENCODE, "opencode-go/muse-spark-1.3-contributor"),
             "opencode-go/muse-spark-1.3-contributor"
         );
-        // An explicit namespace still strips down to the bare model id.
         assert_eq!(
             strip_provider_prefix("opencode-go", "opencode-go/muse-spark-1.3-contributor"),
             "muse-spark-1.3-contributor"

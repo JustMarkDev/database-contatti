@@ -1,17 +1,3 @@
-//! Live check of the reading phase on a list of pending seeds, under a hard
-//! credit cap. The sites go through the same pipeline as a real run (hosts in
-//! parallel, the model on a 2-slot queue, addresses already in the database kept
-//! from it). The pages read are then extracted again at other model efforts, for
-//! no credit, to compare time and answers. The database is opened read-only;
-//! nothing is written. The leads go to `CHECK_LEADS_OUT` (tab-separated);
-//! stdout only gets counts.
-//!
-//! Run: `CONTEXT_DEV_API_KEY=… CONTEXT_DEV_SPIKE_DB=/path/contatti.sqlite3
-//! CHECK_SITES=sites.txt CHECK_LEADS_OUT=/tmp/leads.tsv CHECK_CAP=100
-//! CHECK_AI_MODEL=… CHECK_AI_EFFORT=high CHECK_COMPARE_EFFORTS=medium,low
-//! cargo test --manifest-path src-tauri/Cargo.toml contextdev_live_crawl_check -- --ignored --nocapture`
-//! `CHECK_AI_MODEL`/`CHECK_AI_EFFORT` are the choice of Settings.
-
 use super::*;
 use crate::ai_opencode::OpenCodeProvider;
 use crate::ai_provider::{InferenceProvider, InferenceRequest, ProviderError};
@@ -25,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-/// The real provider, counting the requests and the time spent in them.
 struct Counting {
     inner: OpenCodeProvider,
     calls: Arc<AtomicUsize>,
@@ -87,7 +72,6 @@ fn known_emails(db: &Connection, host: &str) -> HashSet<String> {
         .expect("known values")
 }
 
-/// Comparison keys among `keys` that a contact already holds (a fresh read-only connection).
 fn known_keys(path: &str, keys: &[String]) -> HashSet<String> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .expect("database opens read-only");
@@ -224,7 +208,6 @@ async fn contextdev_live_crawl_check() {
         })
         .collect();
 
-    // The pipeline of a real run.
     let wall = Instant::now();
     let mut sites: Vec<Site> = futures::stream::iter(seeds)
         .map(|(url, seed, known_in_db)| {
@@ -388,7 +371,6 @@ async fn contextdev_live_crawl_check() {
         average(&scrapes),
     );
 
-    // Same pages, other efforts: time and agreement with the Settings effort.
     for other in &compare {
         let alt = model(&taxonomy, &name, Some(other));
         let started = Instant::now();
@@ -482,7 +464,6 @@ const ROLE_WORDS: [&str; 30] = [
     "assessor",
 ];
 
-/// `role` for a function mailbox, `personal` for `nome.cognome`, `other` otherwise.
 fn mailbox_kind(email: &str) -> &'static str {
     let local = email.split('@').next().unwrap_or("").to_lowercase();
     if ROLE_WORDS.iter().any(|word| local.contains(word)) {
@@ -501,9 +482,6 @@ fn is_pec(email: &str) -> bool {
         .any(|word| domain.contains(word))
 }
 
-/// What reading 5 pages per site buys over the 3 of today (the pages are read in
-/// ranked order, so the first 3 are exactly a 3-page read), and which pages
-/// only the Map found (the home's own links cannot lead to them).
 #[tokio::test]
 #[ignore = "live context.dev check, spends context.dev credits; see the module docs"]
 async fn contextdev_live_page_depth() {
@@ -560,7 +538,6 @@ async fn contextdev_live_page_depth() {
     let probes_per_site: usize = std::env::var("CHECK_PROBES")
         .map(|value| value.parse().expect("number"))
         .unwrap_or(0);
-    /// A page the local score rejected (score of zero or below), read to see what it held.
     struct Probe {
         url: String,
         label: String,
@@ -632,7 +609,6 @@ async fn contextdev_live_page_depth() {
         .await;
     println!("CHECK DEPTH wall {:.0}s", started.elapsed().as_secs_f64());
 
-    // depth -> (credits, leads, new leads, role mailboxes new to the db, pec new)
     #[derive(Default, Clone, Copy, Debug)]
     struct Tally {
         credits: u64,
@@ -713,7 +689,6 @@ async fn contextdev_live_page_depth() {
                 }
                 cell.new_pec += usize::from(is_pec(lead.email()));
             }
-            // home, Map, then one credit per page read so far.
             cell.credits += crawl.credits - (crawl.pages.len() - prefix.len()) as u64;
         }
         let home_links: Vec<_> = crawl
@@ -802,15 +777,12 @@ async fn contextdev_live_page_depth() {
     assert!(context.credits_used() <= cap + 2, "cap respected");
 }
 
-/// Does an address named after a seed's subcategory reach that seed on a real
-/// shared site? Reads the seeds of the database (read-only), spends nothing.
 #[test]
 #[ignore = "reads the real database; see the module docs"]
 fn shared_sites_send_a_named_address_to_its_own_seed() {
     let path = std::env::var("CONTEXT_DEV_SPIKE_DB").expect("CONTEXT_DEV_SPIKE_DB");
     let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .expect("database opens read-only");
-    // Mailbox word a site would use for each subcategory.
     let word = |subcategory: &str| -> Option<&'static str> {
         Some(match subcategory {
             "Biblioteca" => "biblioteca",
@@ -869,7 +841,6 @@ fn shared_sites_send_a_named_address_to_its_own_seed() {
             let Some(mailbox) = seed.context.subcategory.as_deref().and_then(word) else {
                 continue;
             };
-            // Only when exactly one seed of the site has that subcategory.
             let same = siblings
                 .iter()
                 .filter(|other| other.context.subcategory == seed.context.subcategory)

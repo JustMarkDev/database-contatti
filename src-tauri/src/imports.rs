@@ -30,8 +30,6 @@ pub(crate) fn import_running() -> bool {
     IMPORT_RUNNING.load(Ordering::SeqCst)
 }
 
-/// Pause and cancel flags are process-wide, so imports must not overlap: a second
-/// import would reset the first one's cancel request.
 struct ImportSlot;
 
 impl ImportSlot {
@@ -1281,9 +1279,6 @@ pub(crate) async fn list_contacts(
     .map_err(|error| format!("Caricamento contatti interrotto: {error}"))?
 }
 
-/// Post-import derivation for the given imports: source counts, PEC flags, DNS
-/// and suppression evidence of the touched contacts. Their quality score follows
-/// from the `contacts` score triggers as these statements update them.
 pub(crate) fn derive_imported_contacts(
     tx: &Connection,
     import_ids: &[String],
@@ -1372,9 +1367,6 @@ pub(crate) fn derive_imported_contacts(
     .map_err(|error| error.to_string())
 }
 
-/// Spreadsheets run cells that start with these characters as formulas. Imported
-/// text comes from third parties, so descriptive CSV columns are neutralized with a
-/// leading apostrophe. Email columns stay untouched for mailing tools.
 pub(crate) fn spreadsheet_safe(value: String) -> String {
     if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
         format!("'{value}")
@@ -1411,10 +1403,6 @@ where
         writer.get_ref().sync_all().map_err(|e| e.to_string())?;
         drop(writer);
 
-        // A hard link publishes without ever replacing an existing file. exFAT/FAT
-        // drives and some network shares have no hard links: fall back to a rename
-        // after re-checking the target.
-        // ponytail: rename fallback can race a file created in the same instant.
         if std::fs::hard_link(&temporary, target).is_ok() {
             let _ = std::fs::remove_file(&temporary);
         } else if target.exists() {
@@ -1942,8 +1930,6 @@ pub(crate) fn clear_database_connection(db: &mut Connection) -> Result<usize, St
              DELETE FROM suppressions WHERE reason<>'blacklist';",
         )
         .map_err(|err| err.to_string())?;
-        // Checked before commit: a table missing from the list above rolls the
-        // whole clear back instead of leaving orphans behind.
         let violations: i64 = tx
             .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
                 row.get(0)

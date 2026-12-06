@@ -1,5 +1,3 @@
-//! Run lifecycle commands: status, pause, cancel, rollback, history.
-
 use super::*;
 
 #[tauri::command]
@@ -183,8 +181,6 @@ pub(crate) async fn reset_ai_classification(
     .await
 }
 
-/// Waits until the worker releases a cancelled run. A lease that expired means the
-/// worker is gone, so waiting stops there too; the deadline bounds a stuck worker.
 pub(crate) fn wait_for_ai_run_release(db: &Connection, run_id: &str) -> Result<(), String> {
     let deadline =
         std::time::Instant::now() + Duration::from_secs(2 * crate::AI_LEASE_SECONDS.unsigned_abs());
@@ -335,7 +331,6 @@ pub(crate) fn rollback_ai_scope_conn(
                 | "classification_state"
                 | "classification_state_reason"
                 | "classification_hash" => Some(field_name.as_str()),
-                // Generated from regione: restoring regione restores it.
                 "macroarea" => None,
                 _ => continue,
             };

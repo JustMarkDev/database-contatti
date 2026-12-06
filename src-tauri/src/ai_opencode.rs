@@ -35,8 +35,6 @@ fn binary_path() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    // The official installer's copy (`opencode upgrade` updates it) is the one a
-    // shell finds first; Homebrew's, often older, comes after.
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     let user_bin = home.map(|home| PathBuf::from(home).join(".opencode/bin"));
     for path in user_bin.iter().map(|dir| dir.join("opencode")).chain(
@@ -51,8 +49,6 @@ fn binary_path() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    // A GUI app on macOS has a minimal PATH, hence the fixed locations above; this also
-    // covers Windows (`.exe`, `.cmd`) where `which` does not exist.
     let search =
         std::env::var_os("PATH").map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>());
     user_bin
@@ -120,7 +116,6 @@ pub(crate) fn auth_output_authenticated(stdout: &str) -> bool {
 }
 
 fn list_models(binary: &PathBuf) -> Result<Vec<OpenCodeModelInfo>, String> {
-    // OpenCode 2.0.x prints nothing for `models --standalone` (exit 0), so retry without it.
     let mut last_error = None;
     for args in [&["models", "--standalone"][..], &["models"][..]] {
         let output = Command::new(binary)
@@ -219,9 +214,6 @@ pub(crate) struct OpenCodeProvider {
     last_usage: Arc<Mutex<Option<Value>>>,
 }
 
-/// OpenCode agent for every request. Every permission is denied and every tool
-/// disabled, so text scraped from a site or imported from a file cannot make the
-/// model read files, run commands or fetch URLs.
 const SANDBOX_AGENT: &str = "lead-extract";
 const SANDBOX_CONFIG: &str = r#"{"agent":{"lead-extract":{"mode":"primary","description":"Extract contacts from untrusted page text","permission":{"*":"deny"},"tools":{"*":false}}}}"#;
 
@@ -237,7 +229,6 @@ pub(crate) fn resolve_model_cli(model_input: &str) -> String {
     }
 }
 
-/// Build the `-m` value for `opencode run`: effort is folded into `provider/model#effort`.
 pub(crate) fn model_run_arg(model: &str, effort: Option<&str>) -> String {
     let base = resolve_model_cli(model);
     match effort.map(str::trim).filter(|value| !value.is_empty()) {
@@ -246,9 +237,6 @@ pub(crate) fn model_run_arg(model: &str, effort: Option<&str>) -> String {
     }
 }
 
-/// OpenCode publishes one default variant per model, not the whole set. Any
-/// level from the known list is accepted (the CLI validates it on use); the
-/// variant list only tells us which one the CLI prints as the default.
 pub(crate) const KNOWN_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 pub(crate) fn is_effort_allowed(_variants: &[String], effort: &str) -> bool {
@@ -267,7 +255,6 @@ impl OpenCodeProvider {
                 .error
                 .unwrap_or_else(|| "OpenCode non disponibile".to_owned()));
         }
-        // No model chosen: the one Settings shows as selected.
         let model_input = Some(model.trim())
             .filter(|model| !model.is_empty())
             .unwrap_or(status.selected_model.as_str());
@@ -329,7 +316,6 @@ impl OpenCodeProvider {
             .args(["--agent", SANDBOX_AGENT])
             .env("OPENCODE_CONFIG_CONTENT", SANDBOX_CONFIG)
             .current_dir(std::env::temp_dir());
-        // `opencode run` waits for the end of an open stdin before answering.
         command
             .arg(&message)
             .stdin(Stdio::null())
@@ -342,8 +328,6 @@ impl OpenCodeProvider {
             .stdout
             .take()
             .ok_or_else(|| ProviderError::unavailable("OpenCode stdout non disponibile"))?;
-        // Both pipes are drained on their own threads: a silent hang must still hit the
-        // deadline, and a chatty stderr must not fill its pipe and block the child.
         let (lines_tx, lines_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -357,7 +341,6 @@ impl OpenCodeProvider {
                 use std::io::Read;
                 let mut kept = Vec::new();
                 let _ = pipe.by_ref().take(STDERR_LIMIT).read_to_end(&mut kept);
-                // Keep draining so the child never blocks on a full pipe.
                 let _ = std::io::copy(&mut pipe, &mut std::io::sink());
                 String::from_utf8_lossy(&kept).into_owned()
             })
@@ -433,8 +416,6 @@ impl OpenCodeProvider {
 
 const STDERR_LIMIT: u64 = 64 * 1024;
 
-/// Only the step's own reason and error count: the token counts in the same event
-/// can contain "429" or "limit" as plain digits or key names.
 fn step_hit_limit(step: &Value) -> bool {
     let text = [
         step.pointer("/part/reason"),

@@ -61,7 +61,6 @@ struct ImportFile {
     name: String,
     relative_path: String,
     bytes: Vec<u8>,
-    /// Set for files found on disk: bytes stay unread until the file's turn.
     path: Option<std::path::PathBuf>,
 }
 
@@ -82,7 +81,6 @@ struct FieldFilter {
     exclude: Vec<String>,
 }
 
-/// Column sort of the contacts list. `column` is one of `contact_order_sql`'s keys.
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 struct ListSort {
@@ -106,7 +104,6 @@ struct ListFilters {
     classification_method: FieldFilter,
     classification_confidence: FieldFilter,
     min_score: Option<i64>,
-    /// Order of the list only; exports keep their own order.
     sort: Option<ListSort>,
 }
 
@@ -325,8 +322,6 @@ struct SearchRunSummary {
     lead_count: i64,
     page_count: i64,
     pdf_found: i64,
-    /// Parts of an import that failed (a table that would not load); the
-    /// rest of the import still went through. Shown to the user as a warning.
     errors: Vec<String>,
 }
 
@@ -359,10 +354,8 @@ struct SearchLeadView {
     postal_code: Option<String>,
     paese: Option<String>,
     method: Option<String>,
-    /// Runs that found this address.
     source_count: i64,
     in_database: bool,
-    /// `nuovo`, `completa` (promotion fills empty contact fields) or `nel_database`.
     stato: String,
 }
 
@@ -667,7 +660,6 @@ struct BlacklistImportReport {
     duplicates: usize,
     invalid: usize,
     removed_contacts: usize,
-    /// `path: error` for files that could not be read or saved; the others are kept.
     failed_files: Vec<String>,
 }
 

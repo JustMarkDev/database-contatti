@@ -1,33 +1,14 @@
-/// <reference types="node" />
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
 
-/**
- * Regression guards for the single-island layout, the sidebar header toggle,
- * and the overlay paint order.
- *
- * The island flattening rules must stay UNLAYERED. Tailwind's utilities layer
- * (emitted by `@import "tailwindcss"`) always beats `@layer components`, so a
- * flatten rule moved back inside a layer would be silently overridden by Card's
- * `border`/`rounded-xl` utilities and the island would grow inner card chrome
- * again. These checks parse the CSS source directly (brace balance) so they hold
- * without a browser cascade.
- */
-
-/** `import.meta.dirname` is Node 20.11+; Vitest's SSR transform may omit it. */
 const importMetaRecord = import.meta as unknown as Record<string, unknown>;
 const importMetaDirname =
   typeof importMetaRecord.dirname === "string" ? importMetaRecord.dirname : undefined;
 const moduleDir = importMetaDirname ?? dirname(fileURLToPath(import.meta.url));
 
-/**
- * Resolve App.css relative to THIS module first, so the parser behaves the same
- * whether Vitest runs from the repo root or from a workspace directory, and
- * fall back to `<cwd>/src/App.css` only when the module-relative path is gone.
- */
 function resolveAppCssPath(): string {
   const candidates = [join(moduleDir, "App.css"), join(process.cwd(), "src", "App.css")];
   for (const candidate of candidates) {
@@ -39,19 +20,10 @@ function resolveAppCssPath(): string {
 const appCssPath = resolveAppCssPath();
 const appCssSource = readFileSync(appCssPath, "utf8");
 
-/** Replace every non-newline character with a space, preserving offsets. */
 function blank(text: string): string {
   return text.replace(/[^\n]/g, " ");
 }
 
-/**
- * Single-pass CSS scanner. Block comments are always blanked. When
- * `maskStrings` is set, string literals are blanked too so brace counting is not
- * fooled by `content: "{"` or `content: "/*"`. Blanking (rather than deleting)
- * keeps every offset aligned with the raw source, so selector lookup runs
- * against the string-preserving variant while brace walking runs against the
- * masked one.
- */
 function sanitize(source: string, maskStrings: boolean): string {
   let result = "";
   let i = 0;
@@ -87,12 +59,10 @@ function sanitize(source: string, maskStrings: boolean): string {
   return result;
 }
 
-/** Comment-free source; string literals survive for attribute selectors. */
 function stripComments(source: string): string {
   return sanitize(source, false);
 }
 
-/** Comment- and string-free source used for brace/at-rule walking. */
 function stripCommentsAndStrings(source: string): string {
   return sanitize(source, true);
 }
@@ -108,11 +78,6 @@ interface BlockFrame {
   prelude: string;
 }
 
-/**
- * Brace-balance walk. Returns the frames enclosing `offset` (the rule opened at
- * `offset` itself is not included). Pass the masked source so string/comment
- * content cannot unbalance the walk.
- */
 function framesAt(source: string, offset: number): BlockFrame[] {
   const stack: BlockFrame[] = [];
   let preludeStart = 0;
@@ -132,7 +97,6 @@ function framesAt(source: string, offset: number): BlockFrame[] {
   return stack;
 }
 
-/** Ranges of every `@layer name { ... }` block; `end` is the closing brace. */
 function layerBlockRanges(source: string): Array<{ start: number; end: number }> {
   const stack: Array<{ isLayer: boolean; start: number }> = [];
   const ranges: Array<{ start: number; end: number }> = [];
@@ -158,12 +122,6 @@ function layerBlockRanges(source: string): Array<{ start: number; end: number }>
   return ranges;
 }
 
-/**
- * Indices where `selector` appears as a complete selector inside a rule prelude
- * (bounded by `{`/`}`/`;`/`,` before and `{`/`,` after). Exact selector bounds
- * stop a prefix like `.content-island > .ai-panel` from matching
- * `.content-island > .ai-panel > [data-slot="card-header"]`.
- */
 function ruleSelectorIndices(source: string, selector: string): number[] {
   const indices: number[] = [];
   let from = 0;
@@ -192,7 +150,6 @@ function ruleSelectorIndex(source: string, selector: string): number {
   return first;
 }
 
-/** Index of the opening brace of the `occurrence`-th rule for `selector`. */
 function openingBraceAt(source: string, selector: string, occurrence = 0): number {
   const indices = ruleSelectorIndices(source, selector);
   const selectorIndex = indices[occurrence];
@@ -206,12 +163,6 @@ function openingBraceAt(source: string, selector: string, occurrence = 0): numbe
   return braceIndex;
 }
 
-/**
- * Declaration body of the `occurrence`-th rule for `selector`. `lookupSource`
- * keeps string literals (attribute selectors) while `scanSource` is masked so a
- * brace inside `content: "{"` cannot truncate or overrun the body; both share
- * offsets.
- */
 function ruleBody(
   lookupSource: string,
   scanSource: string,
@@ -246,7 +197,6 @@ const FLATTEN_DETAILS_SELECTORS = [
   ".content-island > .settings-panel > details > summary",
   '.content-island > .settings-panel > details > [data-slot="card-content"]',
 ];
-/** Every rule the divider must be declared after so `border: 0` cannot win. */
 const ALL_FLATTEN_SELECTORS = [
   ...FLATTEN_SELECTORS,
   ...FLATTEN_CARD_SELECTORS,
@@ -380,7 +330,6 @@ describe("overlay paint order", () => {
     if (!chromeMatch) throw new Error("missing z-index on .window-chrome-layer");
     const chromeZIndex = Number(chromeMatch[1]);
 
-    // Popover/Select/Tooltip/Sheet/AlertDialog/Toast all render at Tailwind z-50.
     const popoverSource = readFileSync(
       join(dirname(appCssPath), "components", "ui", "popover.tsx"),
       "utf8",
@@ -391,7 +340,6 @@ describe("overlay paint order", () => {
     const overlayZIndex = Number(overlayMatch[1]);
 
     expect(chromeZIndex).toBeLessThan(overlayZIndex);
-    // Still above the fixed sidebar island (Tailwind z-10).
     expect(chromeZIndex).toBeGreaterThan(10);
   });
 });
@@ -412,12 +360,6 @@ describe("dead selectors and undefined variables", () => {
   });
 });
 
-// jsdom's CSSOM does not implement cascade layers (`@layer`) and Vitest runs with
-// CSS processing disabled, so `getComputedStyle` cannot prove that the unlayered
-// flatten rules beat Card's Tailwind utilities. The brace-order checks above are
-// the reliable guard; a computed-style assertion would need a real CSS engine.
 describe.skip("computed island flattening (needs a real CSS engine)", () => {
-  it("renders a nested island panel Card without its own border", () => {
-    // Intentionally not implemented in jsdom; see comment above.
-  });
+  it("renders a nested island panel Card without its own border", () => {});
 });

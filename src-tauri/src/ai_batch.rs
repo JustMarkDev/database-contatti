@@ -9,7 +9,6 @@ pub struct BatchContactItem {
     pub country: String,
     pub source_context: String,
     pub previous_errors: Vec<String>,
-    /// Category already on the contact; Jev agreeing with it confirms instead of demoting.
     pub current_category: Option<String>,
 }
 
@@ -18,8 +17,6 @@ pub struct BatchItemResult<T> {
     pub contact_id: String,
     pub result: Result<T, Vec<String>>,
     pub raw_item_json: Option<String>,
-    /// Cascade provenance: `jev`, `muse-minimal` (Muse Spark), or `muse-high` (Muse Spark retry).
-    /// The `muse-*` values are legacy wire tags kept for backward compatibility.
     pub source: Option<String>,
 }
 

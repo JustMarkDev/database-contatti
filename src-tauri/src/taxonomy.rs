@@ -31,6 +31,48 @@ pub(crate) const SUBCATEGORY_ALIASES: &[(&str, &str, &str)] = &[
         "Volontariato / solidarietà",
     ),
     ("Enti religiosi", "Diocesi", "Diocesi / curia"),
+    ("Enti religiosi", "UNITALSI", "Unitalsi"),
+    ("Enti religiosi", "Unitalsi sezione", "Unitalsi"),
+    ("Enti religiosi", "Unitalsi sottosezione", "Unitalsi"),
+    ("Enti religiosi", "Unitalsi gruppo", "Unitalsi"),
+    ("Cultura", "Teatro stabile", "Teatro"),
+    ("Cultura", "Teatro comunale", "Teatro"),
+    ("Cultura", "Sala teatrale", "Teatro"),
+    ("Cultura", "Compagnia teatrale", "Teatro"),
+    ("Cultura", "Teatro ragazzi", "Teatro"),
+    ("Cultura", "Teatro amatoriale", "Teatro"),
+    ("Cultura", "Teatro lirico", "Teatro"),
+    (
+        "Associazioni",
+        "Circolo ricreativo",
+        "Circolo ricreativo / ARCI",
+    ),
+    ("Associazioni", "Circolo ARCI", "Circolo ricreativo / ARCI"),
+    (
+        "Associazioni",
+        "Casa del popolo",
+        "Circolo ricreativo / ARCI",
+    ),
+    (
+        "Associazioni",
+        "Circolo anziani",
+        "Circolo ricreativo / ARCI",
+    ),
+    (
+        "Associazioni",
+        "Centro sociale",
+        "Circolo ricreativo / ARCI",
+    ),
+    (
+        "Associazioni",
+        "Associazione ricreativa",
+        "Circolo ricreativo / ARCI",
+    ),
+    (
+        "Associazioni",
+        "Circolo culturale e ricreativo",
+        "Circolo ricreativo / ARCI",
+    ),
     (
         "Turismo e promozione territoriale",
         "APT",
@@ -425,6 +467,26 @@ pub(crate) fn approve_change_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn campaign_aliases_keep_theatres_and_clubs_filterable() {
+        assert_eq!(
+            canonical_subcategory_label("Cultura", "Teatro stabile"),
+            Some("Teatro")
+        );
+        assert_eq!(
+            canonical_subcategory_label("Cultura", "Compagnia teatrale"),
+            Some("Teatro")
+        );
+        assert_eq!(
+            canonical_subcategory_label("Associazioni", "Casa del popolo"),
+            Some("Circolo ricreativo / ARCI")
+        );
+        assert_eq!(
+            canonical_subcategory_label("Enti religiosi", "UNITALSI"),
+            Some("Unitalsi")
+        );
+    }
 
     #[test]
     fn generic_fallbacks_are_category_specific() {

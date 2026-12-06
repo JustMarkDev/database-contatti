@@ -1,5 +1,3 @@
-// Prints the Tauri updater manifest (latest.json) for the Windows installers in a directory.
-// Usage: node .github/scripts/updater-manifest.mjs <tag> <owner/repo> <assets-dir>
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -25,8 +23,6 @@ const platform = (suffix) => {
 const nsis = platform("-setup.exe");
 const msi = platform(".msi");
 
-// The updater picks the key for the installer type the app was installed with and
-// falls back to the plain target key.
 console.log(
   JSON.stringify(
     {

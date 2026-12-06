@@ -13,11 +13,8 @@ use std::time::Duration;
 pub const TYPESAFE_PROVIDER_ID: &str = "typesafe";
 pub const TYPESAFE_SETTINGS_KEY: &str = "typesafe_api_key";
 const TYPESAFE_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
-/// Contacts per System One request. Taxonomy lives once in shared state.
-/// Matches the runner batch (32) so each batch is one pass-1 call, not 24 + 8.
 pub const JEV_CONTACT_BATCH: usize = 32;
 
-/// Gates for “spend only where it matters”: cheap category-only vs paid subcategory.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpendPolicy {
     pub apply_confidence: f64,
@@ -39,9 +36,7 @@ impl Default for SpendPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldProfile {
-    /// Pass 1: email identity + denom + geo.
     Slim,
-    /// Paid subcategory / rich retry: add address, site, phone, name.
     Full,
 }
 const MAX_FIELD_CHARS: usize = 120;
@@ -115,8 +110,6 @@ impl TypeSafeClient {
     pub fn new(api_key: impl Into<String>, model: impl Into<String>, timeout: Duration) -> Self {
         let http = reqwest::Client::builder()
             .timeout(timeout)
-            // One pooled connection so concurrent calls multiplex on HTTP/2 instead of
-            // each paying a fresh TLS handshake (~400ms from EU to TypeSafe's US edge).
             .pool_max_idle_per_host(1)
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(30))
@@ -134,7 +127,7 @@ impl TypeSafeClient {
         }
     }
 
-    #[allow(dead_code)] // retained for diagnostics / future UI metering
+    #[allow(dead_code)]
     pub fn take_last_usage(&self) -> Option<Value> {
         self.last_usage.lock().ok()?.take()
     }
@@ -161,8 +154,6 @@ impl TypeSafeClient {
         state: Value,
         questions: Map<String, Value>,
     ) -> Result<Value, ProviderError> {
-        // TypeSafe docs: 429/529 need exponential backoff. Keep short local
-        // retries here so a brief Jev overload does not escalate to OpenCode.
         const MAX_ATTEMPTS: u32 = 5;
         let mut attempt = 0_u32;
         loop {
@@ -199,8 +190,6 @@ impl TypeSafeClient {
             .send()
             .await
             .map_err(|error| {
-                // Timeouts and transport blips are usually Jev overload. Treat them
-                // as wait-and-retry so the cascade does not fall through to Muse Spark.
                 if error.is_timeout() {
                     ProviderError::rate_limited(format!(
                         "TypeSafe: timeout o servizio sovraccarico: {error}"
@@ -232,8 +221,6 @@ impl TypeSafeClient {
     }
 }
 
-/// Credit exhaustion (402/403) pauses for a manual Riprendi. Rate/overload
-/// (429/529) is retryable so the run waits instead of dumping work on OpenCode.
 fn status_error(status: u16, text: &str) -> Option<ProviderError> {
     match status {
         200..=299 => None,
@@ -310,7 +297,6 @@ fn record_usage(slot: &Arc<Mutex<Option<Value>>>, response: &Value) {
     }
 }
 
-/// Flatten import rows into the few fields Jev needs. Drops paths, duplicates, and junk columns.
 pub fn compact_jev_fields(source_context: &str) -> Map<String, Value> {
     compact_jev_fields_with_profile(source_context, FieldProfile::Slim)
 }
@@ -479,8 +465,6 @@ fn truncate_chars(value: &str, max: usize) -> String {
     out
 }
 
-/// Shared taxonomy state. Pass `subcategory_categories = Some(&[])` to omit every
-/// subcategory tree (pass 1). Pass `Some(&[cat])` to include only those trees.
 pub fn taxonomy_state_blob_filtered(
     taxonomy: &[(String, Vec<String>)],
     display_names: &HashMap<(String, Option<String>, String), String>,
@@ -540,8 +524,6 @@ fn category_labeled_criteria(
     criteria
 }
 
-/// Pass-1: category + ambiguous geography only. Disposition/gap are synthesized in code
-/// or asked in a rare follow-up, which is what makes the hot path cheap.
 pub fn build_batched_pass1_questions(
     batch_len: usize,
     taxonomy: &[(String, Vec<String>)],
@@ -593,7 +575,6 @@ pub fn build_batched_gap_questions(indices: &[usize]) -> Map<String, Value> {
     questions
 }
 
-/// Keep only place levels that need a model Choice (2+ candidates). Unique hits resolve locally.
 pub fn ambiguous_places_for_jev(places: &PlaceCandidates) -> PlaceCandidates {
     PlaceCandidates {
         municipalities: if places.municipalities.len() > 1 {
@@ -627,7 +608,6 @@ pub fn apply_unique_place_answers(judgment: &mut CascadeJudgment, places: &Place
     }
 }
 
-/// Free geo when the gazetteer leaves exactly one candidate per level.
 pub fn unique_geo_values(
     places: &PlaceCandidates,
 ) -> (Option<String>, Option<String>, Option<String>) {
@@ -638,7 +618,6 @@ pub fn unique_geo_values(
     )
 }
 
-/// Minimal evidence blob for unique gazetteer fill outside a full source_context.
 pub fn place_evidence_context(
     email: &str,
     denomination: Option<&str>,
@@ -708,13 +687,10 @@ fn inferred_disposition(judgment: &CascadeJudgment, policy: SpendPolicy) -> Choi
     }
 }
 
-/// Gap answers only matter when no closed category fits: a weak but real category
-/// stays Insufficient regardless, so asking about a gap there only burns credits.
 pub fn category_needs_gap_followup(judgment: &CascadeJudgment, _policy: SpendPolicy) -> bool {
     judgment.category.choice == "none_fit"
 }
 
-/// Institutional / org-shaped contacts are worth a paid subcategory pass.
 pub fn is_high_value_contact(email: &str, source_context: &str) -> bool {
     let email = email.trim().to_ascii_lowercase();
     let Some((_, domain)) = email.split_once('@') else {
@@ -822,8 +798,6 @@ pub fn category_needs_subcategory_followup(
         return false;
     }
     let cat = judgment.category.confidence;
-    // High-value: always buy subcategory once the category is strong enough to write.
-    // Cheap-skip only applies to low-value contacts (which never buy a second call anyway).
     if high_value {
         return cat >= policy.subcategory_floor;
     }
@@ -831,7 +805,6 @@ pub fn category_needs_subcategory_followup(
     false
 }
 
-/// Apply bar: high-value with a strong subcategory may write at the subcategory floor.
 pub fn effective_apply_confidence(
     judgment: &CascadeJudgment,
     high_value: bool,
@@ -897,7 +870,6 @@ pub fn build_batched_subcategory_questions(
     questions
 }
 
-/// Map batched answers for one contact index onto the single-contact answer keys.
 pub fn project_contact_answers(batch_answers: &Value, index: usize) -> Value {
     let Some(object) = batch_answers.as_object() else {
         return json!({});
@@ -928,8 +900,6 @@ pub fn category_needs_subcategory_pass(category: &str, taxonomy: &[(String, Vec<
         .any(|(key, subs)| key == category && !subs.is_empty())
 }
 
-/// Legacy single-contact question set (speculative subcategories). Kept for size
-/// regression tests against the batched pass-1 builder.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn build_cascade_questions(
     taxonomy: &[(String, Vec<String>)],
@@ -971,8 +941,6 @@ pub fn build_cascade_questions(
         }),
     );
 
-    // Speculative hierarchical subcategories: one Choice per category. Extra questions
-    // add almost no latency; code keeps only the branch for the chosen category.
     for (category, subcategories) in taxonomy {
         if subcategories.is_empty() {
             continue;
@@ -1106,7 +1074,6 @@ pub struct PlaceCandidates {
 }
 
 const MAX_PLACE_OPTIONS: usize = 8;
-/// Overwriting a stored country is riskier than filling an empty place, so the bar is higher.
 const COUNTRY_MIN_CONFIDENCE: f64 = 0.9;
 
 pub fn extract_place_candidates(source_context: &str, country: &str) -> PlaceCandidates {
@@ -1127,8 +1094,6 @@ pub fn extract_place_candidates(source_context: &str, country: &str) -> PlaceCan
     };
 
     let mut corpus = String::new();
-    // Town names are scanned without Provincia/Regione text: "Provincia: Bari"
-    // must not offer the city of Bari for a contact in Monopoli.
     let mut town_corpus = String::new();
     for record in &records {
         let Some(fields) = record.get("fields").and_then(Value::as_object) else {
@@ -1181,8 +1146,6 @@ pub fn extract_place_candidates(source_context: &str, country: &str) -> PlaceCan
     }
 
     let mentions = scan_gazetteer_mentions(&corpus);
-    // An explicit Comune field is authoritative; free-text mentions only help
-    // when the source has none.
     if municipalities.is_empty() {
         for name in scan_gazetteer_mentions(&town_corpus).municipalities {
             push_unique(&mut municipalities, &name);
@@ -1213,8 +1176,6 @@ pub fn extract_place_candidates(source_context: &str, country: &str) -> PlaceCan
     }
 }
 
-/// Mail-provider and technical DNS labels are never places: `.com` is not Como,
-/// `virgilio.it` is not Borgo Virgilio, `anci.it` is not Anzi.
 const NON_PLACE_DOMAIN_LABELS: &[&str] = &[
     "aol",
     "alice",
@@ -1255,9 +1216,6 @@ const NON_PLACE_DOMAIN_LABELS: &[&str] = &[
     "yahoo",
 ];
 
-/// Official town names that are everyday words in addresses, paths and local parts
-/// (`lettere@`, `poli-e-biblioteche`, `fondi-e-raccolte`, "Istituto dello …").
-/// ponytail: hand-picked from the 2026-09 audit; extend when a new false town shows up.
 const COMMON_WORD_TOWNS: &[&str] = &[
     "ala", "anzi", "arena", "asso", "bono", "cento", "dello", "fondi", "lettere", "nove", "pero",
     "poli", "postal", "sale", "segni", "trenta", "virgilio", "vita", "zone",
@@ -1272,9 +1230,6 @@ fn domain_place_labels(domain: &str) -> impl Iterator<Item = &str> {
         .filter(|label| !NON_PLACE_DOMAIN_LABELS.contains(&label.to_ascii_lowercase().as_str()))
 }
 
-/// Appends a field value as place evidence. Emails contribute their local part and
-/// non-provider domain labels, never the TLD. URLs contribute the same host labels
-/// plus their path: listing pages are often per town (`comune.chieri.to.it/…`).
 fn push_place_text(corpus: &mut String, text: &str) {
     let trimmed = text.trim();
     if let Some((local, domain)) = trimmed
@@ -1333,8 +1288,6 @@ fn scan_gazetteer_mentions(text: &str) -> GazetteerMentions {
         let max_end = tokens.len().min(start + 6);
         for end in (start + 1..=max_end).rev() {
             let phrase = tokens[start..end].join(" ");
-            // Siglas are two letters; GeoNames stubs (`com`, `per`, `del`) are not in
-            // the official-name map. Explicit fields resolve through their own path.
             if phrase.chars().count() < 3 || COMMON_WORD_TOWNS.contains(&phrase.as_str()) {
                 continue;
             }
@@ -1496,7 +1449,6 @@ pub fn optional_gap_answer(answers: &Value) -> Result<Option<NoulAnswer>, Provid
 }
 
 pub fn subcategory_confidence_threshold(confidence_threshold: f64) -> f64 {
-    // Subcategory Choices are narrower; allow a slightly lower gate than category.
     (confidence_threshold - 0.05).clamp(0.0, confidence_threshold)
 }
 
@@ -1506,29 +1458,22 @@ pub fn decide_cascade_action(
     policy: SpendPolicy,
     high_value: bool,
 ) -> CascadeAction {
-    // Disposition is a 4-way policy Choice. Mild probability spread there is normal and
-    // should not veto a usable closed-set category read.
     let apply_bar = effective_apply_confidence(judgment, high_value, policy);
     let subcategory_threshold = subcategory_confidence_threshold(apply_bar);
 
     if strong_closed_set_apply(judgment, taxonomy, apply_bar, subcategory_threshold)
         && judgment.needs_taxonomy_gap.noul < policy.gap_noul_threshold
-    {
-        // Prefer writing clear closed-set labels even when disposition leans escalate.
-        if matches!(
+        && matches!(
             judgment.disposition.choice.as_str(),
             "apply" | "escalate_generative"
-        ) {
-            return CascadeAction::Apply;
-        }
+        )
+    {
+        return CascadeAction::Apply;
     }
 
     match judgment.disposition.choice.as_str() {
         "insufficient" => CascadeAction::Insufficient,
         "conflict" => CascadeAction::Conflict,
-        // Jev owns closed-set classification. Muse runs only for real taxonomy gaps
-        // (freeform labels outside the active catalog). Low confidence without a gap
-        // stays on Jev as category-only Apply, or Insufficient when nothing fits.
         "escalate_generative" | "apply" => {
             if judgment.needs_taxonomy_gap.noul >= policy.gap_noul_threshold {
                 return CascadeAction::Escalate;
@@ -1549,8 +1494,6 @@ pub fn decide_cascade_action(
     }
 }
 
-/// Jev's top category below the apply bar still confirms the category already on
-/// the contact: agreement is corroboration, so the contact stays `classified`.
 pub const AGREEMENT_CONFIDENCE: f64 = 0.6;
 
 pub fn confirms_current_category(
@@ -1576,7 +1519,6 @@ pub fn confirms_current_category(
     slug(label) == slug(current) || slug(key) == slug(current)
 }
 
-/// Drop a subcategory that is too weak to write, so Apply stays category-only.
 pub fn clear_weak_subcategory(judgment: &mut CascadeJudgment, confidence_threshold: f64) {
     let threshold = subcategory_confidence_threshold(confidence_threshold);
     if judgment.subcategory.choice != "none_fit" && judgment.subcategory.confidence < threshold {
@@ -1609,7 +1551,6 @@ fn strong_closed_set_apply(
     })
 }
 
-/// Drop a subcategory that does not belong under the chosen category so Apply can keep category-only.
 pub fn sanitize_subcategory_for_category(
     judgment: &mut CascadeJudgment,
     taxonomy: &[(String, Vec<String>)],
@@ -1712,7 +1653,6 @@ fn geography_from_judgment(
             });
         }
     }
-    // A country answer is a proposal on its own, even without place claims.
     let country = judgment
         .country
         .as_ref()
@@ -2453,17 +2393,14 @@ mod tests {
             )
             .municipalities
         };
-        // `.com` is not Como (GeoNames alias `Com`), `virgilio.it` is not Borgo Virgilio.
         assert!(towns(serde_json::json!({ "Email": "utente@gmail.com" })).is_empty());
         assert!(towns(serde_json::json!({ "Email": "utente@example.com" })).is_empty());
         assert!(towns(serde_json::json!({ "Email": "utente@virgilio.it" })).is_empty());
         assert!(towns(serde_json::json!({ "Email": "campi@anci.it" })).is_empty());
-        // Everyday words that are also towns stay out of free text.
         assert_eq!(
             towns(serde_json::json!({ "Email": "lettere@tribunatreviso.it" })),
             Vec::<String>::new()
         );
-        // Path words that are also towns stay out; the TLD of a URL host too.
         assert!(
             towns(serde_json::json!({
                 "Email": "biblioteca@example.test",
@@ -2478,7 +2415,6 @@ mod tests {
             }))
             .is_empty()
         );
-        // Real evidence still resolves: local part, own domain labels, own site.
         assert_eq!(
             towns(serde_json::json!({ "Email": "anagrafe.aprigliano@libero.it" })),
             vec!["Aprigliano".to_owned()]
@@ -2487,7 +2423,6 @@ mod tests {
             towns(serde_json::json!({ "Email": "utente@comune.laterina.ar.it" })),
             vec!["Laterina Pergine Valdarno".to_owned()]
         );
-        // A municipal listing page names the town in its host.
         assert_eq!(
             towns(serde_json::json!({
                 "Email": "utente@libero.it",

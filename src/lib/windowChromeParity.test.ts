@@ -1,21 +1,10 @@
-/// <reference types="node" />
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 
-/**
- * The pre-paint script in `index.html` runs before the React bundle loads, so
- * it cannot import `windowChrome.ts`. It duplicates the platform/user-agent
- * regexes, the Tauri detector, and the dataset values by hand. These tests pin
- * that duplication so the two copies cannot silently drift.
- *
- * Resolution is relative to this file (not `process.cwd()`) so the test also
- * passes when the runner is invoked from a different directory.
- */
 const windowChromeSource = readFileSync(join(import.meta.dirname, "windowChrome.ts"), "utf8");
 const indexHtmlSource = readFileSync(join(import.meta.dirname, "..", "..", "index.html"), "utf8");
 
-/** Pull a `const NAME = /regex/;` literal straight out of the TS source. */
 function extractRegexLiteral(source: string, name: string): string {
   const match = source.match(new RegExp(`const ${name} = (\\/[^\\n]*?\\/);`));
   const literal = match?.[1];

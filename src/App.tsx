@@ -63,12 +63,6 @@ function TitlebarSidebarTrigger({ className }: { className?: string }) {
   );
 }
 
-/**
- * Fixed chrome for the transparent macOS title bar only: the native traffic
- * lights overlay the webview, so the top strip stays draggable. Windows keeps
- * its native frame and renders no fixed layer, which keeps app controls away
- * from the caption buttons.
- */
 function WindowChrome({ overlay }: { overlay: boolean }) {
   if (!overlay || typeof document === "undefined") return null;
   return createPortal(
@@ -137,8 +131,6 @@ export default function App() {
   useEffect(() => {
     const overlay = usesMacOverlayTitlebar();
     setOverlayChrome(overlay);
-    // Fallback for the value set in main.tsx before first paint; assignment is
-    // idempotent so React's double-invoked StrictMode effect causes no flicker.
     document.documentElement.dataset.windowChrome = resolveWindowChrome();
   }, []);
 

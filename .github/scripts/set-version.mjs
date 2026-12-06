@@ -1,5 +1,3 @@
-// Writes one semver into every file that carries the app version.
-// Usage: bun .github/scripts/set-version.mjs <version | vversion>
 import { readFileSync, writeFileSync } from "node:fs";
 
 const version = (process.argv[2] ?? "").replace(/^v/, "");

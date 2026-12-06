@@ -1,5 +1,3 @@
-//! AI run processing: batch dispatch, provider calls, and the run loop.
-
 use super::*;
 
 struct BatchDispatch<'a> {
@@ -74,7 +72,6 @@ fn finish_batch_dispatch(
     Ok(())
 }
 
-/// Prefer per-batch Jev usage from the cascade envelope; attach Muse Spark usage when present.
 fn cascade_or_provider_usage(
     call_res: &Result<
         (String, Vec<crate::ai_batch::BatchItemResult<UnifiedResult>>),
@@ -90,7 +87,6 @@ fn cascade_or_provider_usage(
         usage.insert("jev".to_owned(), jev.clone());
     }
     if let Some(generative) = provider.take_last_usage() {
-        // Legacy wire key: persisted run batches still read `muse`.
         usage.insert("muse".to_owned(), generative);
     }
     if usage.is_empty() {
@@ -100,7 +96,6 @@ fn cascade_or_provider_usage(
     }
 }
 
-/// What a batched provider run is classifying.
 struct BatchedRun<'a> {
     model: &'a str,
     request: &'a AiClassificationRequest,
@@ -123,11 +118,9 @@ async fn process_ai_run_provider_batched(
         run_id,
         total,
     } = run;
-    // One Jev pass-1 call per batch: keep equal to the System One contact batch.
     const BATCH_SIZE: usize = crate::ai_typesafe::JEV_CONTACT_BATCH;
     const WORKERS: usize = 1;
     const MAX_BATCH_INPUT_BYTES: usize = 512 * 1024;
-    /// After this many auto-waits without a successful batch, pause for Riprendi.
     const MAX_AUTO_LIMIT_WAITS: u32 = 24;
     let limit = (WORKERS * BATCH_SIZE) as i64;
     let mut consecutive_limit_waits = 0_u32;
@@ -139,7 +132,6 @@ async fn process_ai_run_provider_batched(
         (it, ch)
     };
 
-    // Cascade ladder: Jev → Muse Spark (first pass) → Muse Spark (retry, single-contact xhigh).
     let cascade_high = if selection.provider == crate::ai_selection::PROVIDER_CASCADE
         && selection.generative_provider_id() == crate::ai_selection::PROVIDER_OPENCODE
     {
@@ -306,8 +298,6 @@ async fn process_ai_run_provider_batched(
                     {
                         report.processed += 1;
                         report.skipped += 1;
-                        // Reuse the prep connection: a second checkout here used to
-                        // hold 2/3 pool slots and starve the AI page refreshes.
                         let tx = db
                             .transaction_with_behavior(TransactionBehavior::Immediate)
                             .map_err(|e| e.to_string())?;
@@ -592,8 +582,6 @@ async fn process_ai_run_provider_batched(
                                 ).map_err(|e| e.to_string())?;
 
                                 tx.commit().map_err(|e| e.to_string())?;
-                                // Counters only for routine apply/skip: detailed field rows
-                                // feed the UI. Per-contact messages freeze the live log.
                                 let _ = app.emit(
                                     "ai-progress",
                                     AiProgress {
@@ -667,8 +655,6 @@ async fn process_ai_run_provider_batched(
                             ProviderLimitAction::Paused => return Ok(report.clone()),
                         }
                     }
-                    // Cascade returns Err only when Jev itself failed. Do not park
-                    // those contacts on the Muse Spark retry queue.
                     if typesafe.is_some() {
                         return Err(err.message.clone());
                     }
@@ -878,7 +864,6 @@ async fn process_ai_run_provider_batched(
                         current_category: Some(item.contact.category.clone()),
                     })
                     .collect();
-                // Cascade third rung: Muse Spark xhigh only (skip Jev). Other providers keep prior path.
                 let call_res = if let Some(high) = cascade_high.as_ref() {
                     call_provider_batch_unified(
                         high.as_ref(),
@@ -1370,9 +1355,6 @@ pub(crate) async fn process_ai_run(
             |row| row.get(0),
         )
         .map_err(|error| error.to_string())?;
-    // Geography-only runs skip the catalog. Cascade still runs deterministic first
-    // (school codes, forze dell'ordine, comuni, …) then Jev on the rest. Resumed
-    // runs repeat it over pending contacts so newer rules spare Jev calls.
     let skip_deterministic = run_mode == "geography";
     if skip_deterministic {
         db.execute(
@@ -1478,8 +1460,6 @@ async fn handle_provider_limit(
     Ok(ProviderLimitAction::Continue)
 }
 
-/// Sleeps up to `wait`, renewing the AI lease and honouring Ferma / Annulla.
-/// Returns false when the run was paused or cancelled during the wait.
 async fn wait_while_holding_ai_lease(
     app: &tauri::AppHandle,
     run_id: &str,
@@ -1502,8 +1482,6 @@ async fn wait_while_holding_ai_lease(
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|error| error.to_string())?;
-        // Stopped states first: shutdown/Ferma clear ownership before the
-        // worker wakes, and that must not become "Arricchimento fallito".
         if status == "cancelled" {
             let _ = db.execute(
                 "UPDATE ai_classification_runs SET owner_session=NULL,lease_expires_at=NULL
@@ -1536,8 +1514,6 @@ async fn wait_while_holding_ai_lease(
             run_id,
             APP_SESSION_ID.as_str(),
             chrono::Utc::now().timestamp(),
-            // Keep waits on the short session lease so a quit mid-wait does not
-            // leave pausing stuck for hours behind a future expiry.
             crate::AI_LEASE_SECONDS,
         )? {
             return Err("Controllo dell'esecuzione IA perso; elaborazione arrestata".to_owned());

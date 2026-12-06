@@ -47,7 +47,6 @@ pub(crate) fn collect_leads(
     (leads, pdfs)
 }
 
-/// Insert one run and all of its leads in a single transaction (offline tests).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn persist_search_run(
@@ -81,7 +80,6 @@ pub(crate) fn persist_search_run(
     )
 }
 
-/// Insert the leads with their run in a single transaction (offline tests).
 #[cfg(test)]
 pub(crate) fn insert_run(
     db: &Connection,
@@ -111,8 +109,6 @@ pub(crate) fn insert_run(
     })
 }
 
-/// Insert the `search_runs` row. A crawl starts `running` and appends leads
-/// host by host, so a cancelled or crashed crawl keeps what it found.
 pub(crate) fn create_run(db: &Connection, run: &RunRecord, status: &str) -> Result<String, String> {
     let run_id = uuid::Uuid::new_v4().to_string();
     db.execute(
@@ -134,8 +130,6 @@ pub(crate) fn create_run(db: &Connection, run: &RunRecord, status: &str) -> Resu
     Ok(run_id)
 }
 
-/// Insert leads into an existing run. An address already in the run
-/// is skipped, so appending the same host twice cannot duplicate it.
 pub(crate) fn append_leads(
     db: &Connection,
     run_id: &str,
@@ -144,8 +138,6 @@ pub(crate) fn append_leads(
     let mut leads: Vec<LeadAccumulator> = leads.into_iter().collect();
     leads.sort_by(|left, right| left.comparison_key.cmp(&right.comparison_key));
 
-    // Own transaction when called alone; inside `insert_run` the caller's
-    // transaction already covers the batch.
     let owned = db
         .is_autocommit()
         .then(|| db.unchecked_transaction())
@@ -209,17 +201,12 @@ pub(crate) fn append_leads(
     Ok(inserted)
 }
 
-/// Saved frontier of a directory crawl, keyed by source and host. A completed
-/// cursor older than 30 days is ignored so the list is refreshed from scratch;
-/// an in-progress cursor never expires.
 pub(crate) fn load_directory_cursors(
     db: &Connection,
     source_id: &str,
 ) -> Result<BTreeMap<String, super::DirectoryCursor>, String> {
     const TTL_DAYS: i64 = 30;
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(TTL_DAYS)).to_rfc3339();
-    // Remove expired completed rows so the next save starts a fresh completion
-    // stamp instead of preserving the old one with COALESCE.
     db.execute(
         "DELETE FROM directory_crawl_state
          WHERE source_id=?1 AND completed_at IS NOT NULL AND completed_at<?2",
@@ -261,9 +248,6 @@ pub(crate) fn load_directory_cursors(
     Ok(cursors)
 }
 
-/// Persist the remaining queue and visited URLs after a directory host. The
-/// state is keyed by source and host, so a rerun of the same catalog entry
-/// continues from the frontier instead of re-reading the first `max_pages`.
 pub(crate) fn save_directory_cursor(
     db: &Connection,
     source_id: &str,
@@ -275,8 +259,6 @@ pub(crate) fn save_directory_cursor(
     const MAX_CURSOR_VISITED: usize = 20_000;
     let mut visited_list = cursor.visited.clone();
     if visited_list.len() > MAX_CURSOR_VISITED {
-        // Keep state bounded. Dropping the lexicographically last entries can
-        // only cause a re-read, never a skipped page.
         visited_list.sort();
         visited_list.truncate(MAX_CURSOR_VISITED);
     }
@@ -307,7 +289,6 @@ pub(crate) fn save_directory_cursor(
     Ok(())
 }
 
-/// Close a run with its final status, counters and non-fatal errors.
 pub(crate) fn finish_run(
     db: &Connection,
     run_id: &str,
@@ -327,8 +308,6 @@ pub(crate) fn finish_run(
     Ok(())
 }
 
-/// Runs still `running` when the app starts were cut off (crash, quit while
-/// reading): close them as failed. Their leads and unread sites are kept.
 pub(crate) fn close_orphaned_runs(db: &Connection) -> Result<usize, String> {
     db.execute(
         "UPDATE search_runs SET status='failed',
@@ -340,15 +319,10 @@ pub(crate) fn close_orphaned_runs(db: &Connection) -> Result<usize, String> {
     .map_err(|error| error.to_string())
 }
 
-/// Filters of the Cerca lead table: the contacts filters that make sense for
-/// leads, plus the run, the extraction method and whether the address is
-/// already in the contacts database.
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct LeadFilters {
     pub(crate) query: String,
-    /// Run kinds: `source` (open data) or `web`, `directory`, `crawl`. The page
-    /// keeps the two families in separate tabs.
     pub(crate) kind: FieldFilter,
     pub(crate) run: FieldFilter,
     pub(crate) category: FieldFilter,
@@ -356,16 +330,10 @@ pub(crate) struct LeadFilters {
     pub(crate) regione: FieldFilter,
     pub(crate) provincia: FieldFilter,
     pub(crate) method: FieldFilter,
-    /// `pec` or `standard`, like the contacts PEC filter.
     pub(crate) pec: FieldFilter,
-    /// `nuovo`, `completa` (in contacts with empty fields the lead fills) or
-    /// `nel_database`.
     pub(crate) stato: FieldFilter,
 }
 
-/// `nuovo` (not in contacts), `completa` (in contacts, and promotion changes
-/// it: the lead fills an empty field, or an official registry replaces the
-/// ente, code or place) or `nel_database` (nothing to change).
 pub(super) const STATO_SQL: &str = "CASE
     WHEN NOT EXISTS(SELECT 1 FROM contacts c WHERE c.email_comparison_key = l.email_comparison_key COLLATE NOCASE)
         THEN 'nuovo'
@@ -387,9 +355,6 @@ pub(super) const STATO_SQL: &str = "CASE
     )) THEN 'completa'
     ELSE 'nel_database' END";
 
-/// Public registries whose ente, code and place replace the contact's values
-/// on promotion; every other source only fills empty fields. Keep in sync
-/// with the list inside `STATO_SQL`.
 pub(super) const OFFICIAL_SOURCES: [&str; 4] = [
     "miur-statali",
     "miur-paritarie",
@@ -419,7 +384,6 @@ pub(super) fn push_in(
     }
 }
 
-/// `pec`/`standard` or `nuovo`/`nel_database`: one side kept, one side dropped.
 pub(super) fn push_flag(
     clauses: &mut Vec<String>,
     filter: &FieldFilter,
@@ -493,8 +457,6 @@ pub(crate) fn lead_filter_where(filters: &LeadFilters) -> (String, Vec<Value>) {
     (where_sql, values)
 }
 
-/// One row per address across every matching run: the most recent lead wins
-/// and `source_count` tells how many runs found it, like the contacts `fonti`.
 pub(crate) fn list_sandbox_leads(
     db: &Connection,
     filters: &LeadFilters,
@@ -585,7 +547,6 @@ pub(crate) fn list_sandbox_leads(
     })
 }
 
-/// Leads of a single run, for the offline tests.
 #[cfg(test)]
 pub(crate) fn list_search_leads_page(
     db: &Connection,
@@ -615,8 +576,6 @@ pub(crate) struct LeadFilterOptions {
     pub(crate) stato: Vec<crate::FilterOption>,
 }
 
-/// Distinct addresses per value of each facet, over the runs of the given kinds
-/// (every run when empty).
 pub(crate) fn lead_filter_options(
     db: &Connection,
     kinds: &[String],
@@ -715,10 +674,13 @@ pub(crate) fn export_leads_txt_to_path(
     } else {
         " AND l.is_pec=0"
     };
+    let not_blacklisted = " AND NOT EXISTS(
+        SELECT 1 FROM blacklist b
+        WHERE b.normalized_email=lower(l.email_comparison_key))";
     publish_export(target, |output| {
         let mut statement = db
             .prepare(&format!(
-                "SELECT min(l.email) FROM search_leads l {where_sql}{peo}
+                "SELECT min(l.email) FROM search_leads l {where_sql}{peo}{not_blacklisted}
                  GROUP BY lower(l.email) ORDER BY lower(l.email)"
             ))
             .map_err(|error| error.to_string())?;
@@ -743,24 +705,15 @@ pub(crate) struct PromoteSearchReport {
     pub(crate) added: usize,
     pub(crate) updated: usize,
     pub(crate) skipped_blacklist: usize,
-    /// New contacts whose domain has no DNS result yet: hidden from Contatti
-    /// until the mailbox verification checks it.
     pub(crate) unverified: usize,
 }
 
-/// Copy the filtered sandbox leads into `contacts`, merging on the comparison
-/// key. Every run that found an address contributes its fields (the contact
-/// merge keeps known values), PEC included with `is_pec`. Blacklisted
-/// addresses are skipped. The leads that were copied (or skipped) leave the
-/// sandbox; the whole promotion is one transaction.
 pub(crate) fn promote_leads_inner(
     db: &Connection,
     filters: &LeadFilters,
 ) -> Result<PromoteSearchReport, String> {
     let blacklist = crate::blacklist::load_blacklist_set_from_db(db)?;
     let (where_sql, values) = lead_filter_where(filters);
-    // The `stato` filter reads `contacts`, so the leaves are fixed before the
-    // contacts change.
     let mut leaving = db
         .prepare(&format!("SELECT l.id FROM search_leads l {where_sql}"))
         .map_err(|error| error.to_string())?;
@@ -772,8 +725,6 @@ pub(crate) fn promote_leads_inner(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
     drop(leaving);
-    // Re-importing a source adds the same leads again: identical ones collapse
-    // so each address is saved once per distinct content.
     let mut statement = db
         .prepare(&format!(
             "SELECT l.email, l.email_comparison_key, l.source_url, l.person_name, l.role,
@@ -836,9 +787,6 @@ pub(crate) fn promote_leads_inner(
             }
             continue;
         }
-        // The contact before this lead: [subcategory, ente, code, comune,
-        // provincia, regione, status]. The import merge would join different
-        // values with " | "; promotion never does, except for the website.
         let existing: Option<[Option<String>; 7]> = transaction
             .query_row(
                 "SELECT subcategory, organization_name, official_code, comune, provincia, regione,
@@ -868,9 +816,6 @@ pub(crate) fn promote_leads_inner(
         };
         let fill_place = blank(3) && blank(4) && blank(5);
         let (local, domain, tld) = crate::parsing::email_parts(&lead.email);
-        // `merge_status` lets an unverified state win over a known one, so a
-        // known contact keeps its own. A new one takes the last DNS result of
-        // its domain, even an expired one: Contatti lists valid contacts only.
         let status = match existing.as_ref().and_then(|values| values[6].as_deref()) {
             Some(known) => crate::EmailStatus::from_db(known),
             None => match transaction
@@ -949,11 +894,6 @@ pub(crate) fn promote_leads_inner(
             .map(|values| values[1..6].to_vec());
         let (result, _) =
             crate::contacts::save_contact(&transaction, &contact, "", None, None, &now)?;
-        // AVIS is more specific than the generic volunteering label. The contact
-        // merge keeps known values, so promoting the national AVIS CSV would
-        // otherwise leave an existing AVIS contact under "Volontariato /
-        // solidarietà". Replace only that generic label; a manual, more specific
-        // classification is never overwritten.
         if lead.subcategory.as_deref() == Some("AVIS") {
             transaction
                 .execute(
@@ -975,9 +915,6 @@ pub(crate) fn promote_leads_inner(
         }
         transaction
             .execute(
-                // Empty fields of an existing contact take the lead's values;
-                // known values are never overwritten here. Address and CAP only
-                // serve to resolve the place and stay in the sandbox.
                 "UPDATE contacts SET
                     person_name=COALESCE(NULLIF(trim(person_name),''), ?1),
                     role=COALESCE(NULLIF(trim(role),''), ?2),
@@ -999,8 +936,6 @@ pub(crate) fn promote_leads_inner(
                 ],
             )
             .map_err(|error| error.to_string())?;
-        // Official registries replace ente, code and place; the replaced
-        // values stay readable in the contact's evidence.
         if let Some(before) = before {
             let after = [
                 lead.organization.clone(),
@@ -1124,7 +1059,6 @@ pub(super) struct PromotedLead {
     source_id: Option<String>,
 }
 
-/// Remove a run with its leads (cascade). Seeds and contacts stay.
 pub(crate) fn delete_run(db: &Connection, run_id: &str) -> Result<(), String> {
     db.execute("DELETE FROM search_runs WHERE id=?1", params![run_id])
         .map_err(|error| error.to_string())?;

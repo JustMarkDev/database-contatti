@@ -31,7 +31,6 @@ type Props = {
   setBusy: (value: boolean) => void;
   count: number;
   onCount: (value: number) => void;
-  /** Blacklisting deletes matching contacts: the contacts view must reload. */
   onContactsChanged: () => void;
   onExport: (report: ExportReport) => void;
 };
@@ -78,7 +77,6 @@ export function BlacklistPage({
           setEntries(result.entries);
           setTotal(result.total);
           setHasLoaded(true);
-          // A search total is not the blacklist size.
           if (!query.trim()) onCount(result.total);
         })
         .catch((error) => {
@@ -146,7 +144,6 @@ export function BlacklistPage({
           setEntries(result.entries);
           setTotal(result.total);
           setHasLoaded(true);
-          // A search total is not the blacklist size.
           if (!query.trim()) onCount(result.total);
         })
         .catch((error) => {

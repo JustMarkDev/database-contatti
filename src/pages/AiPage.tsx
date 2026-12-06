@@ -68,15 +68,10 @@ type ActivityEntry = {
   tone?: "ok" | "warn" | "error";
 };
 
-/**
- * Per-contact status lines. Field-change rows carry the real detail; these only
- * flood the feed and freeze the UI when Jev runs fast.
- */
 function isCoarseProgress(text: string) {
   return / · (aggiornato|nessuna modifica|gap tassonomia proposto)\b/u.test(text);
 }
 
-/** Notable operational lines worth keeping in the live feed. */
 function isNotableProgress(text: string) {
   if (!text.trim() || isCoarseProgress(text)) return false;
   if (/^(ai|deterministic) · \d+\/\d+$/u.test(text)) return false;
@@ -85,7 +80,6 @@ function isNotableProgress(text: string) {
 
 type Props = {
   active: boolean;
-  /** Enrichment and review decisions rewrite contacts: the contacts view must reload. */
   onContactsChanged: () => void;
   onReviewCount: (value: number) => void;
   sharedDatabaseTotal: number;
@@ -255,9 +249,7 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
         pushActivity(
           fresh.map(changeToActivity).filter((entry): entry is ActivityEntry => entry !== null),
         );
-      } catch {
-        // Live feed stays best-effort; progress messages still arrive.
-      }
+      } catch {}
     },
     [listAiFieldChanges, pushActivity],
   );

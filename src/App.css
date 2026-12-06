@@ -38,11 +38,6 @@
   --color-sidebar-ring: var(--brand);
 }
 
-/* Design tokens. One neutral ramp, monochrome primary actions, one accent (mint,
-   carried over from the original brand) for focus, selection and progress, plus
-   amber/red for warning and danger. No glows, no gradients.
-   Surfaces step up in lightness: bg (window) < field < panel < surface < surface-2 < surface-3.
-   Radius rule: controls 8px, containers 12px, badges 6px. */
 :root {
   color-scheme: dark;
   color: #ededf0;
@@ -89,7 +84,6 @@
   --shadow-panel: 0 0 0 1px rgb(0 0 0 / 0.4), 0 12px 40px -12px rgb(0 0 0 / 0.6);
 }
 
-/* The island has to start below the native traffic lights, which overlay the webview. */
 :root[data-window-chrome="mac-overlay"] {
   --sidebar-island-inset-top: var(--titlebar-height);
 }
@@ -107,7 +101,6 @@
   ::selection {
     background: rgb(127 212 175 / 0.3);
   }
-  /* App shell: the document never scrolls, so fixed chrome cannot rubber-band. */
   html,
   body {
     height: 100%;
@@ -116,9 +109,6 @@
     overscroll-behavior: none;
     background: var(--bg);
   }
-  /* Desktop app: labels, buttons and chrome are not selectable, so a click
-     that moves a pixel while the page switches cannot select the whole new
-     page. Data stays copyable: fields, table cells, details, messages. */
   body {
     margin: 0;
     font-size: 14px;
@@ -147,8 +137,6 @@
   select {
     font: inherit;
   }
-  /* Keep native select chrome (color-scheme: dark handles the closed control),
-     but make sure the text and the option list stay legible on Windows. */
   select {
     color: inherit;
   }
@@ -207,7 +195,6 @@
     width: min(240px, 100%);
   }
 
-  /* ---------------------------------------------------------------- sidebar */
   .brand {
     position: relative;
     display: flex;
@@ -216,7 +203,6 @@
     padding: 6px 8px 14px;
     color: var(--text);
   }
-  /* The island already starts below the titlebar, so the brand only needs breathing room. */
   .brand-overlay {
     padding-top: 2px;
   }
@@ -265,10 +251,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Stay below the app's z-50 overlay layer (popover/select/tooltip/sheet/
-     alert-dialog/toast) so an open popover paints over the fixed toggle instead
-     of the toggle intercepting clicks inside it. Still above the fixed z-10
-     sidebar island and unpositioned page content. */
   .window-chrome-layer {
     position: fixed;
     inset: 0;
@@ -285,9 +267,6 @@
     -webkit-app-region: drag;
     app-region: drag;
   }
-  /* The sidebar toggle lives in the sidebar header, next to the brand, so it
-     stays anchored to the panel it controls and never floats under the Windows
-     caption buttons or over the page header. */
   .sidebar-header-row {
     display: flex;
     gap: 8px;
@@ -298,7 +277,6 @@
     flex: 0 0 auto;
     margin-left: auto;
   }
-  /* Icon rail (3.5rem): the mark and the toggle stack, both centered. */
   [data-slot="sidebar"][data-collapsible="icon"] .sidebar-header-row {
     flex-direction: column;
     gap: 6px;
@@ -312,8 +290,6 @@
   [data-slot="sidebar"][data-collapsible="icon"] .sidebar-header-toggle {
     margin-left: 0;
   }
-  /* Mobile uses the fixed app-bar trigger; the sheet header's copy would be a
-     second toggle for the same state. */
   @media (max-width: 767px) {
     .sidebar-header-toggle {
       display: none;
@@ -342,7 +318,6 @@
   .mobile-app-bar {
     display: none;
   }
-  /* The only vertical scroller in the app. Gutters match the sidebar island insets. */
   .workspace {
     display: flex;
     flex: 1 1 auto;
@@ -356,8 +331,6 @@
       var(--sidebar-island-gap);
     background: var(--bg);
   }
-  /* Keep the scroll viewport clear of the overlay titlebar and its drag region.
-     Sidebar island already starts at --titlebar-height, so workspace top padding is 0 here. */
   :root[data-window-chrome="mac-overlay"] [data-slot="sidebar-inset"] {
     padding-top: var(--titlebar-height);
   }
@@ -375,7 +348,6 @@
     font-size: 0.8125rem;
   }
 
-  /* ----------------------------------------------------------- page chrome */
   .topbar {
     display: flex;
     flex-wrap: wrap;
@@ -427,12 +399,6 @@
   .ai-log-panel {
     margin-bottom: var(--space-4);
   }
-  /* Island section flattening lives outside @layer components, after this block,
-     so it can beat Card's Tailwind utilities. See the unlayered block at the end. */
-  /* One floating island holding the page, matching the sidebar island language.
-     flex: 0 0 auto + min-height fills short pages, but the island must grow with
-     content so .workspace (the only app scroller) can scroll tall pages.
-     flex-grow + overflow:clip would size the island to the viewport and clip. */
   .content-island {
     display: flex;
     flex: 0 0 auto;
@@ -532,9 +498,6 @@
     font-weight: 500;
   }
 
-  /* ---------------------------------------------------------- stat strips
-     Numbers sit in one bordered strip; 1px gaps over a border-coloured
-     background draw the dividers, so wrapped rows keep clean hairlines. */
   .stat-strip,
   .ai-run-metrics {
     display: grid;
@@ -567,7 +530,6 @@
     line-height: 1.15;
   }
 
-  /* -------------------------------------------------------- search + filters */
   .filter-bar-row {
     display: flex;
     flex-wrap: wrap;
@@ -683,7 +645,6 @@
     font-weight: 400;
   }
 
-  /* ------------------------------------------------------------- tables */
   .contacts-table-shell {
     position: relative;
   }
@@ -748,7 +709,6 @@
   .sort-header[data-direction] {
     color: var(--text);
   }
-  /* The arrow always takes its space, so sorting never resizes the header. */
   .sort-header::after {
     content: " ↑";
     visibility: hidden;
@@ -781,7 +741,6 @@
   .contacts-table tbody tr:hover td {
     background: rgb(255 255 255 / 0.022);
   }
-  /* Row actions stay reachable at the right edge of wide tables. */
   .contacts-table .col-actions {
     position: sticky;
     right: 0;
@@ -889,7 +848,6 @@
     gap: 10px;
   }
 
-  /* -------------------------------------------------------- detail sheet */
   .contact-details-section {
     margin: 0 20px;
     border-top: 1px solid var(--border-soft);
@@ -921,7 +879,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* ------------------------------------------------------- import progress */
   .import-progress,
   .progress-card {
     border: 1px solid var(--border);
@@ -953,7 +910,6 @@
     gap: 6px;
   }
 
-  /* ------------------------------------------------------------- callouts */
   .callout,
   .danger-warning {
     display: grid;
@@ -990,7 +946,6 @@
     font-weight: 500;
   }
 
-  /* ------------------------------------------------------------------- AI */
   .ai-panel .section-heading p {
     overflow-wrap: anywhere;
   }
@@ -1153,7 +1108,6 @@
     color: var(--brand);
   }
 
-  /* --------------------------------------------------------------- search */
   .search-query-block {
     display: grid;
     gap: 10px;
@@ -1436,15 +1390,6 @@
   }
 }
 
-/* ---------------------------------------------------------------------------
-   Island section flattening.
-   These rules intentionally live outside @layer components. Card base utilities
-   (rounded-xl border bg-card py-4 gap-4 in src/components/ui/card.tsx) are
-   emitted in Tailwind's utilities layer, which always beats component-layer
-   rules, so the flattening has to be unlayered to win. Only Card wrappers that
-   also carry a panel class are flattened; inner cards (.import-progress) keep
-   their chrome.
-   --------------------------------------------------------------------------- */
 .content-island > .ai-panel,
 .content-island > .blacklist-panel,
 .content-island > .settings-panel,
@@ -1457,8 +1402,6 @@
   padding: var(--space-4) 20px;
   gap: 14px;
 }
-/* CardHeader/CardContent ship px-4; the section owns the horizontal inset so
-   header text and card text line up at the same 20px inset (no double inset). */
 .content-island > .ai-panel > [data-slot="card-header"],
 .content-island > .blacklist-panel > [data-slot="card-header"],
 .content-island > .settings-panel > [data-slot="card-header"],
@@ -1470,15 +1413,11 @@
   padding-left: 0;
   padding-right: 0;
 }
-/* SettingsPage nests its second section in <details>, so its summary and content
-   are grandchildren of the panel Card; keep them at the same text inset. */
 .content-island > .settings-panel > details > summary,
 .content-island > .settings-panel > details > [data-slot="card-content"] {
   padding-left: 0;
   padding-right: 0;
 }
-/* Hairline dividers between stacked sections. Declared after the flatten rules
-   above so `border: 0` does not erase them (equal specificity, later wins). */
 .island-section + .island-section {
   border-top: 1px solid var(--border-soft);
 }

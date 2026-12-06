@@ -92,6 +92,7 @@ const MIGRATION_NAMES: [&str; LATEST_SCHEMA_VERSION as usize] = [
     "coverage-indexes",
     "directory-crawl-state",
     "directory-cursor-completed-at",
+    "contact-campaign-taxonomy",
 ];
 
 pub(crate) fn run_ordered_migrations(db: &Connection, fail_at: Option<i64>) -> Result<(), String> {
@@ -138,9 +139,6 @@ pub(crate) fn run_ordered_migrations(db: &Connection, fail_at: Option<i64>) -> R
                 params![version, name, chrono::Utc::now().to_rfc3339()],
             )
             .map_err(|e| e.to_string())?;
-            // Each migration commits on its own, so the envelope version moves with
-            // its marker. Otherwise a later failure leaves user_version behind the
-            // committed markers and migrate_database would re-run them.
             let envelope: i64 = db
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .map_err(|e| e.to_string())?;
@@ -264,6 +262,7 @@ fn apply_migration(db: &Connection, version: i64) -> Result<(), String> {
         73 => migrate_coverage_indexes(db),
         74 => migrate_directory_crawl_state(db),
         75 => migrate_directory_cursor_completed_at(db),
+        76 => migrate_contact_campaign_taxonomy(db),
         _ => Err(format!("unknown migration {version}")),
     }
 }
@@ -293,12 +292,11 @@ pub(crate) fn setup_schema(db: &Connection) -> Result<(), String> {
     run_ordered_migrations(db, None)
 }
 
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 75;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 76;
 
 pub(crate) const ACTIVE_TAXONOMY_VERSION: &str = "taxonomy-v1";
 
 pub(crate) fn table_columns(db: &Connection, table: &str) -> Result<Vec<String>, String> {
-    // table_xinfo, unlike table_info, lists generated columns (contacts.macroarea).
     db.prepare(&format!("PRAGMA table_xinfo({table})"))
         .and_then(|mut stmt| {
             stmt.query_map([], |row| row.get::<_, String>(1))?

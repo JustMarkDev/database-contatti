@@ -1,5 +1,3 @@
-//! Applying validated taxonomy and geography results to contacts.
-
 use super::*;
 
 pub(crate) fn taxonomy_boundary(
@@ -213,10 +211,6 @@ pub(crate) fn normalized_history_value(value: Option<&str>) -> Option<String> {
         .map(|value| value.to_lowercase())
 }
 
-/// Human-facing label for the provenance tags persisted in `via:<tag>` evidence.
-///
-/// The wire tags stay `muse-minimal` / `muse-high` for backward compatibility with
-/// existing databases; only the display label changed to the current provider.
 pub(super) fn inference_source_label(source: Option<&str>) -> &'static str {
     match source {
         Some("jev") => "Jev",
@@ -264,7 +258,6 @@ pub(super) fn tag_contact_field_changes_with_source(
     Ok(())
 }
 
-/// One proposed or applied change to a contact field, as recorded in the field-change history.
 pub(crate) struct FieldChange<'a> {
     pub(crate) review_id: Option<&'a str>,
     pub(crate) field_name: &'a str,
@@ -394,7 +387,6 @@ pub(crate) fn apply_geography_result(
                 pending_review: false,
             },
         )?;
-        // shortcut: place claims were picked from the old country's gazetteer, skip them until the next run.
         return Ok("updated");
     }
     if result.outcome == "insufficient" {
@@ -613,8 +605,6 @@ pub(crate) fn apply_taxonomy_result(
     catalog_version: &str,
     run_id: &str,
 ) -> Result<&'static str, String> {
-    // Policy: closed-set proposals apply automatically (fill or replace). Only
-    // TaxonomyGap creates a pending review for the user to accept or reject.
     db.execute(
         "DELETE FROM classification_follow_up_queue WHERE contact_id=?1",
         params![contact.id],
@@ -1114,7 +1104,6 @@ fn geography_from_known_contacts(
     Ok((valid.len() == 1).then(|| valid.remove(0)))
 }
 
-/// Reconciled `(comune, provincia, regione)`.
 #[cfg(test)]
 type ReconciledGeography = (Option<String>, Option<String>, Option<String>);
 

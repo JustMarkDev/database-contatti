@@ -3,13 +3,9 @@ name = "database-contatti"
 version = "1.0.0"
 description = "Local desktop app for importing, classifying, and exporting email contacts"
 edition = "2024"
-# `src/bin/database-contatti-mcp.rs` is a second binary: keep `tauri dev` on the app.
 default-run = "database-contatti"
 
 [lib]
-# The `_lib` suffix may seem redundant but it is necessary
-# to make the lib name unique and wouldn't conflict with the bin name.
-# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "database_contatti_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
@@ -39,16 +35,12 @@ zip = { version = "9.0", default-features = false, features = ["deflate"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
 tokio = { version = "1", features = ["sync", "time"] }
 
-# Automatic update ships on Windows only; see src/updater.rs.
 [target.'cfg(windows)'.dependencies]
 tauri-plugin-updater = "2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
-# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
-# The test suite is CPU-bound (gazetteer and schema fixtures): in an unoptimized build the 342 tests
-# take ~105 s locally and 6-10 min on CI runners; at opt-level 1 the same run takes ~25 s.
 [profile.test]
 opt-level = 1
 

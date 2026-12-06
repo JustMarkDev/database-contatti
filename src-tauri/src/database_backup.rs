@@ -9,7 +9,6 @@ use tauri::Manager;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-/// A real database is far below this; it only stops a zip bomb from filling the disk.
 const MAX_RESTORE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,10 +55,8 @@ pub(crate) async fn import_database_backup(
                 ));
             }
         }
-        // Drop the pool so no connection keeps the file being replaced open.
         reset_database_runtime();
         let result = import_database_backup_impl(&dir, &source_path);
-        // Reopen either way: on failure the previous database is still in place.
         let reopened = open_db(&app);
         let report = result?;
         reopened?;
@@ -75,7 +72,6 @@ fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .map_err(|err| format!("Cartella dati non disponibile: {err}"))
 }
 
-/// Names the first long-running job that would write into the file a restore replaces.
 fn operation_in_progress(db: &Connection) -> Result<Option<&'static str>, String> {
     if crate::imports::import_running() {
         return Ok(Some("un'importazione"));
@@ -95,8 +91,6 @@ fn operation_in_progress(db: &Connection) -> Result<Option<&'static str>, String
     Ok(None)
 }
 
-/// API keys live in `app_settings`. A backup is a file people copy and send around, so
-/// it never carries them; a restore keeps the keys of the database it replaces.
 const SECRET_SETTINGS: [&str; 2] = [
     crate::ai_typesafe::TYPESAFE_SETTINGS_KEY,
     crate::contextdev::SETTINGS_KEY,
@@ -146,7 +140,6 @@ fn count(db: &Connection, sql: &str) -> usize {
         .map_or(0, |value| value as usize)
 }
 
-/// Writes next to `dest` and renames, so a failed export never destroys the previous backup.
 pub(crate) fn export_database_backup_impl(
     db: &Connection,
     dir: &Path,
@@ -248,7 +241,6 @@ fn extract_database(source_path: &Path, target: &Path) -> Result<(), String> {
     let mut target_index = 0;
     for i in 0..archive.len() {
         if let Ok(file) = archive.by_index(i) {
-            // zip 9: names that are not valid UTF-8 are errors; such entries cannot be the database.
             let Ok(name) = file.name() else { continue };
             let name = name.to_lowercase();
             if name == "contatti.sqlite3" || name.ends_with("/contatti.sqlite3") {
@@ -296,8 +288,6 @@ fn verify_database(path: &Path) -> Result<RestoreReport, String> {
     })
 }
 
-/// The live file and its WAL/SHM. The WAL must move with it: a stale one next to a
-/// different database file would corrupt it.
 const LIVE_SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
 
 fn live_path(dir: &Path, suffix: &str, previous: bool) -> PathBuf {
@@ -305,8 +295,6 @@ fn live_path(dir: &Path, suffix: &str, previous: bool) -> PathBuf {
     dir.join(format!("contatti.sqlite3{tag}{suffix}"))
 }
 
-/// Replaces the live database with the verified copy, keeping the old one as
-/// `contatti.sqlite3.pre-restore` (and puts it back if the swap fails).
 fn swap_live_database(dir: &Path, verified: &Path) -> Result<(), String> {
     for suffix in LIVE_SUFFIXES {
         let _ = std::fs::remove_file(live_path(dir, suffix, true));
@@ -332,7 +320,6 @@ fn swap_live_database(dir: &Path, verified: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The caller must have closed every connection to the live database.
 pub(crate) fn import_database_backup_impl(
     dir: &Path,
     source_path_str: &str,

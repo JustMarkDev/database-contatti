@@ -1,11 +1,3 @@
-//! Phase 0 spike: the plan's measurements on the real database with a Free
-//! context.dev key, under a hard cap of 500 credits (the client refuses every
-//! call past it). The database is opened read-only; nothing is written.
-//!
-//! Run: `CONTEXT_DEV_API_KEY=… CONTEXT_DEV_SPIKE_DB=/path/contatti.sqlite3
-//! cargo test --manifest-path src-tauri/Cargo.toml contextdev_live_spike -- --ignored --nocapture`
-//! Prints counts and domains only, never an address.
-
 use super::*;
 use crate::contextdev::ContextDev;
 use crate::lead_candidates::{KnownSites, SiteMatch, choose_maps_site, is_unwanted};
@@ -19,7 +11,6 @@ const POOR_CATEGORIES: [&str; 4] = [
     "Turismo e promozione territoriale",
     "Cultura",
 ];
-/// Map `search` phrases tried against the local score, per category.
 const MAP_SEARCH: [(&str, &str); 4] = [
     ("Enti religiosi", "contatti parroco segreteria parrocchiale"),
     ("Associazioni", "consiglio direttivo contatti"),
@@ -87,7 +78,6 @@ async fn contextdev_live_spike() {
         cancel: &cancel,
     };
 
-    // Reading: ~10 pending seeds with a site per poor category.
     let mut read = Vec::new();
     for category in POOR_CATEGORIES {
         let seeds = rows(
@@ -139,7 +129,6 @@ async fn contextdev_live_spike() {
         new_emails as f64 / total.max(1) as f64
     );
 
-    // Map with and without `search` on the first 20 sites, against the local score.
     for (category, host, crawl, _, _) in read.iter().take(20) {
         if context.stop_reason().is_some() {
             break;
@@ -184,7 +173,6 @@ async fn contextdev_live_spike() {
         );
     }
 
-    // Price of html vs markdown and of a cached repeat on one page.
     if let Some((_, _, crawl, _, _)) = read
         .iter()
         .find(|(_, _, crawl, _, _)| !crawl.pages.is_empty())
@@ -205,7 +193,6 @@ async fn contextdev_live_spike() {
         }
     }
 
-    // Discovery, channel 4: ten searches, filtered against the known sites.
     let known = KnownSites::load(&db).expect("known sites");
     let provinces = ["Bergamo", "Brescia", "Como", "Varese", "Verona"];
     for (index, query) in provinces
@@ -233,7 +220,6 @@ async fn contextdev_live_spike() {
         );
     }
 
-    // Discovery, channel 3: five Maps searches, and five organizations whose site is known.
     for provincia in provinces {
         let before = context.credits_used();
         let places = context
@@ -283,7 +269,6 @@ async fn contextdev_live_spike() {
     }
     println!("SPIKE maps precision: {exact}/{}", entities.len());
 
-    // Channel 1: hub pages (comuni and diocesi) and their links to other sites.
     let hubs = rows(
         &db,
         "SELECT url FROM search_seeds WHERE url IS NOT NULL AND (host LIKE 'comune.%' OR host LIKE '%diocesi%')

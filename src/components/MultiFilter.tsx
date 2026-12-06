@@ -29,8 +29,6 @@ export function MultiFilter({
   formatValue?: (value: string) => string;
 }) {
   const [open, setOpen] = useState(false);
-  // Edits stay local while the menu is open and are committed once on close, so
-  // toggling options is instant and triggers a single contacts query.
   const [draft, setDraft] = useState<FieldFilter | null>(null);
   const current = draft ?? value;
   const scrollActivity = useScrollActivity();

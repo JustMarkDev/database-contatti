@@ -59,7 +59,6 @@ export type Contact = {
   is_disposable: boolean;
   is_placeholder: boolean;
   is_typo_suspected: boolean;
-  /** 0-100, kept up to date by the database; see the README. */
   quality_score: number | null;
 };
 export type ImportReport = {
@@ -107,7 +106,6 @@ export type SearchRunSummary = {
   lead_count: number;
   page_count: number;
   pdf_found: number;
-  /** Parts of an import that failed (tables that would not load) while the rest went through. */
   errors: string[];
 };
 export type PromoteSearchReport = {
@@ -142,12 +140,9 @@ export type SearchLeadView = {
   address: string | null;
   postal_code: string | null;
   paese: string | null;
-  /** `open_data`, `sito`, `tinyfish`, `archivio`, with `+ia` when the model filled fields. */
   method: string | null;
-  /** Runs that found this address. */
   source_count: number;
   in_database: boolean;
-  /** `nuovo`, `completa` (promotion fills empty contact fields) or `nel_database`. */
   stato: "nuovo" | "completa" | "nel_database";
 };
 export type LeadDirectory = {
@@ -155,20 +150,15 @@ export type LeadDirectory = {
   name: string;
   publisher: string;
   landing_url: string;
-  /** Taxonomy the directory's leads and seeds inherit. */
   category: string;
   subcategory: string;
   note: string;
-  /** Structured public list (CSV) imported directly; null for page crawls. */
   data_url?: string | null;
-  /** Path directory mode follows instead of the landing path. */
   prefix?: string | null;
-  /** Administrative regions covered; null means national. */
   regions?: string[] | null;
 };
 export type LeadFilters = {
   query: string;
-  /** Run kinds: `web`, `directory`, `crawl`, `discovery` (`source`: older open-data imports). */
   kind: FieldFilter;
   run: FieldFilter;
   category: FieldFilter;
@@ -206,36 +196,26 @@ export type SeedListView = {
   crawled: number;
   failed: number;
   without_site: number;
-  /** Not confidently classified or not confirmed: stored, never read. */
   to_verify: number;
 };
-/** What is known and read about one askable subcategory (catch-alls are never listed). */
 export type SubcategoryCoverage = {
   category: string;
   subcategory: string;
-  /** Distinct sites known, those waiting for a person to check them excluded. */
   sites: number;
   pending: number;
   crawled: number;
   failed: number;
   to_verify: number;
-  /** Addresses found on the sites read. */
   leads: number;
-  /** Of those, the ones no contact holds yet. */
   new_leads: number;
-  /** context.dev credits spent reading these sites. */
   credits: number;
 };
 export type ContextDevSettings = {
-  /** Requests in flight the plan allows (Free 2, Developer 10, Pro 100). */
   concurrency: number;
   maps_enabled: boolean;
-  /** Credits kept aside: runs refuse to start below it. */
   reserve: number;
-  /** Credits one run or discovery may spend; 0 for no cap. */
   max_credits_per_run: number;
 };
-/** `GET /org/usage` with the reason runs would refuse to start. */
 export type ContextDevUsage = {
   usage: {
     credits_remaining: number;
@@ -268,7 +248,6 @@ export type CrawlProgress = {
   leads: number;
   host: string;
   finished: boolean;
-  /** context.dev credits this run has spent so far. */
   credits_used: number;
   credits_remaining: number | null;
 };
@@ -288,7 +267,6 @@ export type SearchLeadList = {
   has_next: boolean;
 };
 export type FieldFilter = { include: string[]; exclude: string[] };
-/** Column sort of the contacts list; `column` is one of the keys in ContactsPage. */
 export type ContactSort = { column: string; direction: "asc" | "desc" };
 export type Filters = {
   query: string;
@@ -303,9 +281,7 @@ export type Filters = {
   pec: FieldFilter;
   classification_method: FieldFilter;
   classification_confidence: FieldFilter;
-  /** Minimum contact quality score (0-100). */
   min_score: number | null;
-  /** Orders the list only; exports keep their own order. */
   sort: ContactSort | null;
 };
 export type FilterOption = { value: string; count: number };

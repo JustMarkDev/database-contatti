@@ -132,7 +132,6 @@ fn exact_segments(
         for part in &parts {
             segments.insert(part.clone());
         }
-        // "Pro Loco" → proloco without substring scanning "xprolocoy".
         for window in parts.windows(2) {
             segments.insert(format!("{}{}", window[0], window[1]));
         }
@@ -152,11 +151,6 @@ fn domain_labels(domain: &str) -> Vec<String> {
         .collect()
 }
 
-/// Safe free-signal match: exact segments, exact DNS labels, long aliases at the
-/// start of a local-part, denomination or URL segment (`parrocchiasanmarco`). Never a substring
-/// in the middle of a word: `laboratorio` must not match `oratorio`. Short aliases
-/// (`cai`) match the local part only as its first segment, so a surname such as
-/// `mario.cai@` is not evidence.
 fn token_evidence_hit(
     aliases: &[String],
     local: &str,
@@ -184,7 +178,6 @@ fn token_evidence_hit(
         if in_local || named.contains(&needle) || labels.iter().any(|label| label == &needle) {
             return true;
         }
-        // `prolocomilo@`, `parrocchiasanmarco@`: long aliases at the start of a word.
         needle.len() >= 7
             && named
                 .iter()
@@ -193,8 +186,6 @@ fn token_evidence_hit(
     })
 }
 
-/// DNS-label prefix for compact brands (`prolocomelle` ← `proloco`). Exact label
-/// also matches. Never scans local-part or denomination substrings.
 fn domain_prefix_hit(aliases: &[String], domain: &str) -> bool {
     let labels = domain_labels(domain);
     aliases.iter().any(|alias| {
@@ -206,8 +197,6 @@ fn domain_prefix_hit(aliases: &[String], domain: &str) -> bool {
     })
 }
 
-/// Returns the municipality name and, when the domain carries one, its
-/// province code: `comune.<nome>.<pv>.it` or `comune.<nome>.it`.
 fn parse_municipality_domain(domain: &str) -> Option<(String, Option<String>)> {
     let parts = domain.split('.').collect::<Vec<_>>();
     if parts.len() < 3 || parts.last() != Some(&"it") {
@@ -224,7 +213,6 @@ fn parse_municipality_domain(domain: &str) -> Option<(String, Option<String>)> {
         {
             Some((name.join(" "), Some(province.to_uppercase())))
         }
-        // `comune.montemarciano.ancona.it`: the province spelled out.
         [name @ .., province]
             if !name.is_empty()
                 && crate::gazetteer::GAZETTEER_INDEX
@@ -237,8 +225,6 @@ fn parse_municipality_domain(domain: &str) -> Option<(String, Option<String>)> {
     }
 }
 
-/// Gazetteer keys for a DNS label: exact first, else the space-free spelling
-/// (`massalombarda` → Massa Lombarda, `sanbellino` → San Bellino).
 fn municipality_keys(raw: &str) -> Vec<String> {
     static COMPACT: std::sync::LazyLock<HashMap<String, BTreeSet<&'static str>>> =
         std::sync::LazyLock::new(|| {
@@ -267,8 +253,6 @@ fn municipality_keys(raw: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Without a province code, a bare sigla (`comune.fi.it`) is the capoluogo;
-/// any other name must match exactly one municipality.
 fn resolve_domain_geo(
     name: &str,
     province_code: Option<&str>,
@@ -283,7 +267,6 @@ fn resolve_domain_geo(
     {
         return resolve_geo(province, name);
     }
-    // The province index is keyed by name as well as sigla.
     let locations = municipality_keys(name)
         .iter()
         .filter_map(|key| {
@@ -582,7 +565,6 @@ pub(crate) fn evaluate_compiled(
             }
         }
     }
-    // An institution's own domain and every subdomain (`pec.`, `dipartimento.`).
     let suffix_rules = std::iter::successors(Some(domain), |rest| {
         rest.split_once('.').map(|(_, tail)| tail)
     })
@@ -634,8 +616,6 @@ pub(crate) fn evaluate_compiled(
             matches.push((rule, result));
         }
     }
-    // `comune.<nome>…it` is a municipal body even when the town name does not
-    // resolve (homonyms, unknown spelling): category without geography then.
     if let Some((name, code)) = parse_municipality_domain(domain) {
         let (comune, provincia, regione) = match resolve_domain_geo(&name, code.as_deref()) {
             Some((comune, provincia, regione)) => (Some(comune), Some(provincia), regione),
@@ -1348,13 +1328,11 @@ mod tests {
             geo("biblioteca@comune.moncalieri.to.it").and_then(|(sub, _, _)| sub),
             Some("Biblioteca")
         );
-        // Castro exists in both Bergamo and Lecce: still a Comune, without geography.
         assert_eq!(
             geo("info@comune.castro.it"),
             Some((Some("Comune"), None, None))
         );
         assert_eq!(geo("info@comune.it"), None);
-        // Space-free names and spelled-out provinces resolve.
         assert_eq!(
             geo("pubblico@comune.massalombarda.ra.it"),
             Some((
@@ -1438,12 +1416,10 @@ mod tests {
         for (email, category, subcategory) in cases {
             assert_eq!(hit(email), Some((category, subcategory)), "{email}");
         }
-        // School codes still win over the generic ministry mailbox.
         assert_eq!(
             hit("toic123456@istruzione.it").unwrap().1,
             Some("Istituto comprensivo")
         );
-        // Prefixes stay anchored at word starts; look-alike domains stay out.
         assert_eq!(hit("infoproloco@example.test"), None);
         assert_eq!(hit("utente@unipolsai.it"), None);
         assert_eq!(hit("utente@fakeunipi.it"), None);

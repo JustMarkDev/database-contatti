@@ -125,8 +125,6 @@ fn migration_repairs_follow_up_queue_for_existing_v41_databases() {
     let mut db = Connection::open_in_memory().expect("in-memory db");
     migrate_database(&mut db, None, false).expect("initial migration");
 
-    // Simulate a database that reached v41 before the follow-up queue was
-    // added to the already-recorded migration.
     db.execute("DROP TABLE classification_follow_up_queue", [])
         .expect("remove queue from compatibility fixture");
     db.pragma_update(None, "user_version", 41)
@@ -495,7 +493,6 @@ fn upgrade_from_v18_ends_without_compliance_columns_and_keeps_contacts() {
 
     for table in ["email_candidates", "contacts"] {
         for column in ["permitted_purpose", "lawful_basis", "consent_provenance"] {
-            // Simulate an incomplete version-18 schema where the column exists.
             let _ = db.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), []);
         }
     }
@@ -3187,7 +3184,6 @@ fn canonical_subcategory_migration_repairs_every_known_alias_and_foreign_key() {
     )
     .unwrap();
 
-    // Stop before migration 68, which deletes the forze dell'ordine contacts.
     run_ordered_migrations(&db, Some(68)).expect_err("apply canonical label migration");
     run_ordered_migrations(&db, Some(68)).expect_err("idempotent reopen");
 
@@ -3711,7 +3707,6 @@ fn deterministic_pass_fills_placeholders_records_changes_and_never_overwrites_es
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    // macroarea is generated from regione, so it has no history row of its own.
     assert_eq!(changes.len(), 11);
     assert!(changes.iter().all(|(field, _, _)| field != "macroarea"));
     let evidence: String = db
@@ -4079,17 +4074,13 @@ fn audit_repair_migration_clears_alias_geography_and_restores_jev_agreements() {
         .expect("geography");
     };
     let como = [Some("Como"), Some("Como"), Some("Lombardia")];
-    // `.com` read as Como: cleared at every level.
     insert("alias-com", "utente@example.com", como);
-    // `virgilio.it` read as Borgo Virgilio (Mantova): cleared.
     insert(
         "alias-virgilio",
         "utente@virgilio.it",
         [Some("Borgo Virgilio"), Some("Mantova"), Some("Lombardia")],
     );
-    // The contact's own municipal domain: kept.
     insert("own-domain", "urp@comune.como.it", como);
-    // A source row names the town: kept.
     insert("source-row", "altro@example.com", como);
     db.execute(
         "INSERT INTO contact_sources(id,contact_id,source_file,raw_context)
@@ -4097,14 +4088,12 @@ fn audit_repair_migration_clears_alias_geography_and_restores_jev_agreements() {
         [],
     )
     .expect("source row");
-    // No free-text path to the value (manual or imported): kept.
     insert(
         "unrelated",
         "utente@example.test",
         [Some("Lecce"), Some("Lecce"), Some("Puglia")],
     );
 
-    // Jev agreed with the existing category at 0.72 but stayed under the bar.
     db.execute(
         "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at)
          VALUES('run-audit','cascade/jev','default','cascade-jev-v1','completed',2,'2026-09-27T00:00:00Z')",
@@ -4131,17 +4120,14 @@ fn audit_repair_migration_clears_alias_geography_and_restores_jev_agreements() {
         )
         .expect("artifact");
     }
-    // Databases that applied migration 40 before the table existed.
     db.execute_batch("DROP TABLE taxonomy_change_candidate_contacts")
         .expect("simulate missing table");
 
-    // Migration 57 is the audit repair; later migrations re-run after it.
     db.pragma_update(None, "user_version", 56)
         .expect("previous envelope");
     db.execute("DELETE FROM schema_migrations WHERE version>=57", [])
         .expect("remove marker");
     migrate_database(&mut db, None, false).expect("upgrade to audit repair");
-    // Idempotent: a second pass finds nothing left to change.
     let logged_once: i64 = db
         .query_row(
             "SELECT COUNT(*) FROM classification_system_changes",
@@ -4233,4 +4219,61 @@ fn geographic_apply_changes_country_only_to_a_supported_value() {
         )
         .unwrap();
     assert_eq!(logged, 1);
+}
+
+#[test]
+fn campaign_taxonomy_reaches_the_classifier_snapshot_and_canonicalises_legacy_labels() {
+    let db = Connection::open_in_memory().expect("in-memory db");
+    setup_schema(&db).expect("schema");
+    let version_id: i64 = db
+        .query_row(
+            "SELECT id FROM taxonomy_versions WHERE status='active'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let synced: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM taxonomy_entries
+             WHERE taxonomy_version_id=?1 AND level='subcategory'
+               AND display_name IN ('Unitalsi','Circolo ricreativo / ARCI','AVIS','Teatro')",
+            params![version_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(synced, 4);
+    let synonyms: String = db
+        .query_row(
+            "SELECT synonyms FROM taxonomy_entries
+             WHERE taxonomy_version_id=?1 AND level='subcategory' AND display_name='Teatro'",
+            params![version_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(synonyms.contains("Teatro stabile"));
+
+    for (id, category, subcategory) in [
+        ("legacy-teatro", "Cultura", "Teatro stabile"),
+        ("legacy-circolo", "Associazioni", "Casa del popolo"),
+    ] {
+        db.execute(
+            "INSERT INTO contacts(
+                id,email,email_local_part,email_domain,email_tld,status,validation_notes,
+                source_file,category,subcategory,contact_kind,paese,
+                classification_method,classification_confidence,classification_evidence,needs_review
+             ) VALUES(?1,?2,'legacy','example.test','test','valid','[]','legacy.csv',?3,?4,
+                      'istituzionale','Italia','source',1,'[]',0)",
+            params![id, format!("{id}@example.test"), category, subcategory],
+        )
+        .unwrap();
+    }
+    crate::schema::migrate_contact_campaign_taxonomy(&db).expect("migration 76");
+    let labels: Vec<String> = db
+        .prepare("SELECT subcategory FROM contacts ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(labels, ["Circolo ricreativo / ARCI", "Teatro"]);
 }

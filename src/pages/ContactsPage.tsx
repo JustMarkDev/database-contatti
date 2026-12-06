@@ -56,11 +56,6 @@ type Props = {
   onExport: (report: ExportReport) => void;
 };
 
-/**
- * Working columns of the contacts table; everything else is in the detail sheet.
- * Cerca lead mirrors them in `LEAD_COLUMNS`, without `punteggio`: a lead is scored
- * when it becomes a contact.
- */
 export const CONTACT_COLUMNS = [
   "email",
   "ente",
@@ -75,10 +70,6 @@ export const CONTACT_COLUMNS = [
   "classificazione",
 ] as const;
 
-/**
- * Sort key of each sortable column. Text columns start ascending; numeric ones
- * start with the highest value. A third click goes back to the default order.
- */
 const SORT_COLUMNS: Record<string, { key: string; first: "asc" | "desc" }> = {
   email: { key: "email", first: "asc" },
   ente: { key: "organization", first: "asc" },
@@ -93,11 +84,6 @@ const SORT_COLUMNS: Record<string, { key: string; first: "asc" | "desc" }> = {
   classificazione: { key: "classification", first: "asc" },
 };
 
-/**
- * Fixed widths keep the columns where they are while sorting or paging swaps
- * the rows; longer values are cut with an ellipsis (the full value is in the
- * title and in the detail sheet).
- */
 const COLUMN_WIDTHS: Record<(typeof CONTACT_COLUMNS)[number], number> = {
   email: 280,
   ente: 240,
@@ -361,8 +347,6 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
   async function cancelImport() {
     importQueue.current = [];
     setQueuedBatches(0);
-    // The running import rejects with "Importazione annullata"; drainImportQueue
-    // then refreshes and releases `busy`, so a new import cannot overlap it.
     try {
       await controlImport("cancel");
     } catch (error) {
@@ -772,7 +756,6 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
   );
 }
 
-/** Memoized so typing in the filters does not re-render every cell of the page. */
 const ContactRow = memo(function ContactRow({
   contact: c,
   onOpen,

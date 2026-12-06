@@ -1,10 +1,3 @@
-//! Release-mode app benchmarks for curriculum / capacity reporting.
-//!
-//! Run (non-AI only):
-//!   bun run test:performance
-//!
-//! Methodology lives in docs/performance.md. Times depend on hardware and build.
-
 use super::*;
 use crate::{contacts::*, imports::*, schema::*};
 use rusqlite::Connection;
@@ -191,9 +184,6 @@ fn app_performance_subcategory_coverage() {
              ON contacts(category, subcategory, regione);",
     )
     .unwrap();
-    // Round 2 result: this index moves the median by ~3%, within noise on the
-    // synthetic set, and would add a large index to the real contacts table.
-    // It stays in the benchmark for reproducibility, not in a migration.
     let contacts_indexed = measure(&db);
     println!(
         "[performance] subcategory_coverage +contacts index n=10 min={:.2}ms median={:.2}ms max={:.2}ms",
@@ -403,9 +393,6 @@ fn app_performance_list_search_export_scale() {
     );
 }
 
-/// Migrates a copy of a real database and checks the materialized flag against the
-/// pre-v54 per-row predicate. Run with
-/// `DBC_MIGRATION_DB=/path/copy.sqlite3 cargo test --release real_database_migration -- --ignored --nocapture`.
 #[test]
 #[ignore = "needs DBC_MIGRATION_DB pointing at a database copy"]
 fn real_database_migration_matches_previous_exportable_predicate() {

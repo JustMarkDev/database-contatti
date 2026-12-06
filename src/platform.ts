@@ -1,9 +1,13 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { listen as tauriListen, type EventCallback, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as tauriOpen, save as tauriSave } from "@tauri-apps/plugin-dialog";
 
 export const platform = {
   listen<T>(event: string, callback: EventCallback<T>): Promise<UnlistenFn> {
     return tauriListen(event, callback);
+  },
+  appVersion(): Promise<string> {
+    return getVersion();
   },
   openFiles(options: Parameters<typeof tauriOpen>[0]) {
     return tauriOpen(options);

@@ -50,7 +50,6 @@ impl ProviderError {
         }
     }
 
-    /// Credit / access denial: pause for a manual Riprendi after the user tops up.
     pub(crate) fn quota(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -59,7 +58,6 @@ impl ProviderError {
         }
     }
 
-    /// Transient rate limit or overload: the run waits and retries on its own.
     pub(crate) fn rate_limited(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -81,14 +79,12 @@ impl ProviderError {
     }
 }
 
-/// How long to wait before the next provider attempt after a transient limit.
-/// OpenCode usage windows need a longer pause than TypeSafe 429/529 blips.
 pub(crate) fn provider_limit_backoff(message: &str, attempt: u32) -> Duration {
     let lower = message.to_lowercase();
     let base_secs = if lower.contains("opencode") || lower.contains("usage limit") {
-        300_u64 // 5 minutes: subscription windows recover slowly
+        300_u64
     } else {
-        45_u64 // TypeSafe docs: short delay + exponential backoff
+        45_u64
     };
     let shift = attempt.saturating_sub(1).min(3);
     Duration::from_secs(base_secs.saturating_mul(1_u64 << shift).min(900))
@@ -116,8 +112,6 @@ pub(crate) async fn complete_with_retry_detailed(
     for attempt in 1..=maximum_attempts {
         match provider.complete(request.clone()).await {
             Ok(response) => return Ok(response),
-            // Quota/rate limits belong to the run loop (longer waits). Short
-            // retries here would burn a limited OpenCode window three times.
             Err(error)
                 if error.retryable
                     && error.kind != ProviderErrorKind::Quota

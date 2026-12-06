@@ -1,5 +1,3 @@
-//! Legacy-database rebuild helpers and additive column migrations.
-
 use super::*;
 
 pub(super) fn migrate_review_columns(db: &Connection) -> Result<(), String> {

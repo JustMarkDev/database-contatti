@@ -11,8 +11,6 @@ use tauri::Manager;
 const DB_POOL_SIZE: usize = 4;
 const DB_CHECKOUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Runs blocking database or file work on the blocking pool, off the UI thread
-/// and the async workers. Every command that touches SQLite or disk goes through it.
 pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -21,9 +19,6 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(|error| format!("Operazione interrotta: {error}"))?
 }
 
-/// For writes that follow paid work (context.dev credits): a busy pool is waited
-/// out instead of throwing the result away. Each attempt already waits
-/// `DB_CHECKOUT_TIMEOUT`, so ten attempts are about five minutes.
 pub(crate) async fn blocking_patient<T: Send + 'static>(
     work: impl Fn() -> Result<T, String> + Send + Clone + 'static,
 ) -> Result<T, String> {
@@ -136,7 +131,6 @@ fn initialize_runtime(
     consolidate_legacy_blacklist(&mut primary, &legacy_blacklist_path, false)?;
     normalize_orphaned_ai_runs(&primary, chrono::Utc::now().timestamp())?;
     crate::discovery::close_orphaned_runs(&primary)?;
-    // Freshness moves with time: rescore once a day. A failure must not block startup.
     match crate::schema::refresh_scores_if_due(&primary, chrono::Utc::now().timestamp()) {
         Ok(Some(changed)) => println!("[db] Punteggi contatti aggiornati: {changed}"),
         Ok(None) => {}
@@ -160,8 +154,6 @@ fn initialize_runtime(
 }
 
 pub(crate) fn open_db(app: &tauri::AppHandle) -> Result<PooledConnection, String> {
-    // The data directory never changes while the app runs: skip path resolution
-    // and directory creation once the pool exists.
     let ready = runtime_slot()
         .lock()
         .expect("database runtime poisoned")
@@ -195,8 +187,6 @@ pub(crate) fn reset_database_runtime() {
 }
 
 pub(crate) fn normalize_orphaned_ai_runs(db: &Connection, now: i64) -> Result<usize, String> {
-    // Reclaim running/pausing work left by a previous process even when its lease
-    // is still in the future. Only the current session's live lease stays intact.
     db.execute(
         "UPDATE ai_classification_runs
          SET status='paused',interruption_reason='Esecuzione interrotta dalla chiusura precedente',

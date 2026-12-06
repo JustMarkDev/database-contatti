@@ -58,14 +58,12 @@ import type {
   TypeSafeStatus,
 } from "../types";
 
-/** context.dev plans by requests in flight; above the limit every call is refused. */
 const CONTEXTDEV_PLANS = [
   { value: 2, label: "Free (2 richieste insieme)" },
   { value: 10, label: "Developer (10)" },
   { value: 100, label: "Pro (100)" },
 ];
 
-/** Model ids look like `provider/model`; the provider is the leading segment. */
 function opencodeProvider(id: string) {
   const slash = id.indexOf("/");
   return slash === -1 ? "opencode" : id.slice(0, slash);
@@ -75,7 +73,6 @@ function isFreeModel(id: string) {
   return /(?:^|[-_:])free$/i.test(id);
 }
 
-/** Provider display order: the subscription first, then the free catalog, then the rest. */
 const OPENCODE_PROVIDER_ORDER = ["opencode-go", "opencode"];
 const OPENCODE_PROVIDER_LABELS: Record<string, string> = {
   "opencode-go": "OpenCode Go (abbonamento)",
@@ -274,8 +271,6 @@ function AiProvidersCard({ active }: { active: boolean }) {
   const modelGroups = opencode ? groupOpenCodeModels(opencode.models) : [];
   const defaultEffort = opencode?.models.find((model) => model.id === currentModel)?.variants[0];
 
-  // A model removed from the CLI must not stay in localStorage: aiChoice()
-  // would send it on the next run and the backend would reject it.
   useEffect(() => {
     if (
       opencode?.selected_model &&
@@ -663,6 +658,24 @@ export function SettingsPage({
   onDatabaseRestored,
   onBlacklistCount,
 }: Props) {
+  const [version, setVersion] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    void platform.appVersion().then(
+      (value) => {
+        if (!cancelled) setVersion(value);
+      },
+      () => {
+        if (!cancelled) setVersion(null);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [active]);
+
   async function handleExportBackup() {
     try {
       const today = new Date().toISOString().slice(0, 10);
@@ -795,7 +808,19 @@ export function SettingsPage({
       <div className="island-section island-section-header">
         <header className="topbar">
           <div>
-            <h1>Impostazioni</h1>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1>Impostazioni</h1>
+              {version && (
+                <Badge
+                  variant="outline"
+                  className="font-mono"
+                  aria-label={`Versione applicazione ${version}`}
+                  title={`Versione applicazione ${version}`}
+                >
+                  v{version}
+                </Badge>
+              )}
+            </div>
             <p className="topbar-description">
               Provider IA, ricerca dei siti, backup e manutenzione dell'archivio locale.
             </p>

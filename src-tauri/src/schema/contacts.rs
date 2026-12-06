@@ -1,5 +1,3 @@
-//! Contact list/search projection: FTS, exportable flag, PEC and geography fixes.
-
 use super::*;
 
 pub(crate) fn migrate_list_search_performance(db: &Connection) -> Result<(), String> {
@@ -250,7 +248,6 @@ pub(super) fn migrate_macroarea_field(db: &Connection) -> Result<(), String> {
         db.execute("ALTER TABLE contacts ADD COLUMN macroarea TEXT", [])
             .map_err(|e| e.to_string())?;
     }
-    // Values come from migration 49, which derives macroarea from regione.
     db.execute_batch("CREATE INDEX IF NOT EXISTS idx_contacts_macroarea ON contacts(macroarea);")
         .map_err(|e| e.to_string())
 }
@@ -310,14 +307,6 @@ pub(super) fn migrate_pec_flag_unification(db: &Connection) -> Result<(), String
     .map_err(|error| error.to_string())
 }
 
-/// PEC is only `is_pec` (0/1). Promote by address pattern or PEC MX host, then
-/// drop the redundant `email_kind` column that produced "standard | pec" merges.
-/// Materializes the exportable contact projection into `contacts.is_exportable`.
-/// Triggers keep it consistent with contacts, blacklist, and suppressions inside
-/// the same transaction as the write, so lists and counts no longer evaluate the
-/// automated-mailbox patterns and two lookups for every row.
-/// Current contact FTS triggers. The update trigger only fires for indexed columns,
-/// so classification, status, and flag updates do not rewrite the FTS index.
 pub(crate) const CONTACTS_FTS_TRIGGERS: &str = "
     CREATE TRIGGER IF NOT EXISTS contacts_fts_ai AFTER INSERT ON contacts BEGIN
         INSERT INTO contacts_fts(
@@ -354,8 +343,6 @@ pub(crate) const CONTACTS_FTS_TRIGGERS: &str = "
         );
     END;";
 
-/// Contact-side triggers for `contacts.is_exportable`. They only write when the
-/// stored flag is wrong, so a valid insert keeps the default without a second write.
 pub(crate) fn contact_exportable_triggers_sql() -> String {
     let exportable = crate::contacts::exportable_contact_sql("contacts");
     let new_exportable = crate::contacts::exportable_contact_sql("new");
@@ -384,11 +371,6 @@ pub(crate) fn refresh_stale_exportable_flags(db: &Connection) -> Result<usize, S
     .map_err(|error| error.to_string())
 }
 
-/// Materializes the exportable contact projection into `contacts.is_exportable`.
-/// Triggers keep it consistent with contacts, blacklist, and suppressions inside
-/// the same transaction as the write, so lists and counts no longer evaluate the
-/// automated-mailbox patterns and two lookups for every row. Bulk imports suspend
-/// the contact-side triggers and call `refresh_stale_exportable_flags` instead.
 pub(crate) fn migrate_exportable_contact_projection(db: &Connection) -> Result<(), String> {
     if !table_columns(db, "contacts")?
         .iter()
@@ -509,7 +491,6 @@ pub(crate) fn migrate_pec_is_pec_only(db: &Connection) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
 
-    // Same rule for sandbox leads (address pattern only; no MX cache there).
     if has_table(db, "search_leads")? {
         db.execute_batch(
             "UPDATE search_leads SET is_pec = 1
@@ -533,8 +514,6 @@ pub(crate) fn migrate_pec_is_pec_only(db: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// SQL expression mapping `contacts.regione` to its macroarea. Unknown or
-/// multi-value regions (`"Lazio | Umbria"`) give NULL until enrichment picks one.
 pub(crate) fn macroarea_sql() -> String {
     let arms: String = crate::parsing::REGIONS
         .iter()
@@ -547,9 +526,6 @@ pub(crate) fn macroarea_sql() -> String {
     format!("CASE lower(replace(trim(regione),'-',' ')){arms} END")
 }
 
-/// Turns `contacts.macroarea` into a virtual column generated from `regione`,
-/// so every writer (imports, deterministic rules, AI enrichment, rollback)
-/// gets a macroarea that follows the region instead of a stale copy.
 pub(crate) fn migrate_macroarea_from_regione(db: &Connection) -> Result<(), String> {
     let generated: bool = db
         .query_row(
@@ -563,8 +539,6 @@ pub(crate) fn migrate_macroarea_from_regione(db: &Connection) -> Result<(), Stri
     if generated {
         return Ok(());
     }
-    // DROP COLUMN refuses columns used by an index or trigger: park the FTS
-    // triggers and restore them verbatim afterwards.
     let triggers: Vec<(String, String)> = db
         .prepare(
             "SELECT name,sql FROM sqlite_master
@@ -597,9 +571,6 @@ pub(crate) fn migrate_macroarea_from_regione(db: &Connection) -> Result<(), Stri
     Ok(())
 }
 
-/// Migration 55: PEC detection compares whole DNS labels. Migration 53 matched
-/// `cert.` anywhere, so `info@concert.it` became PEC. Clears the flag only where
-/// no evidence is left: address labels, PEC MX hosts, or a source `tipo_mail`.
 pub(crate) fn migrate_pec_label_detection(db: &Connection) -> Result<(), String> {
     let suspects = {
         let mut statement = db
@@ -677,9 +648,6 @@ pub(crate) fn migrate_pec_label_detection(db: &Connection) -> Result<(), String>
     Ok(())
 }
 
-/// GeoNames named some provinces in English or by an older form (`Florence`,
-/// `Roma Capitale`, `Provincia autonoma di Trento`): rewrite every stored
-/// single value to the product name. Joined values (`A | B`) stay as they are.
 pub(crate) fn migrate_canonical_province_names(db: &Connection) -> Result<(), String> {
     for table in ["contacts", "search_leads", "search_seeds"] {
         let mut statement = db
@@ -710,9 +678,6 @@ pub(crate) fn migrate_canonical_province_names(db: &Connection) -> Result<(), St
     Ok(())
 }
 
-/// Contact-side triggers for `contacts.quality_score`. They fire on insert and on
-/// the columns `contact_score_sql` reads, and only write when the stored score is
-/// stale, so a record whose score is unchanged is not touched.
 pub(crate) fn contact_score_triggers_sql() -> String {
     let score = crate::contacts::contact_score_sql("contacts");
     let new_score = crate::contacts::contact_score_sql("new");
@@ -729,7 +694,6 @@ pub(crate) fn contact_score_triggers_sql() -> String {
     )
 }
 
-/// Scores the contacts inserted while the triggers were suspended (bulk import).
 pub(crate) fn score_unscored_contacts(db: &Connection) -> Result<usize, String> {
     let score = crate::contacts::contact_score_sql("contacts");
     db.execute(
@@ -739,8 +703,6 @@ pub(crate) fn score_unscored_contacts(db: &Connection) -> Result<usize, String> 
     .map_err(|error| error.to_string())
 }
 
-/// Rescores every contact whose stored score differs from the current one
-/// (freshness moves with time); unchanged records are not written.
 pub(crate) fn refresh_stale_scores(db: &Connection) -> Result<usize, String> {
     let score = crate::contacts::contact_score_sql("contacts");
     db.execute(
@@ -754,8 +716,6 @@ pub(crate) fn refresh_stale_scores(db: &Connection) -> Result<usize, String> {
 
 const SCORE_REFRESH_INTERVAL_SECONDS: i64 = 86_400;
 
-/// Runs `refresh_stale_scores` at most once a day. Returns the number of
-/// rescored contacts, or `None` when the last refresh is recent.
 pub(crate) fn refresh_scores_if_due(db: &Connection, now: i64) -> Result<Option<usize>, String> {
     let last: Option<i64> = db
         .query_row(
@@ -778,9 +738,6 @@ pub(crate) fn refresh_scores_if_due(db: &Connection, now: i64) -> Result<Option<
     Ok(Some(changed))
 }
 
-/// Migration 60: one stored contact score, maintained by triggers, replaces the
-/// per-query lead score and the Cerca lead sandbox score. `search_leads` loses
-/// `score` and `factors`: leads are scored when promoted, as contacts.
 pub(crate) fn migrate_contact_quality_score(db: &Connection) -> Result<(), String> {
     if !table_columns(db, "contacts")?
         .iter()
@@ -813,12 +770,6 @@ pub(crate) fn migrate_contact_quality_score(db: &Connection) -> Result<(), Strin
     Ok(())
 }
 
-/// Migration 65: "Aggiungi al database" used to promote every lead as
-/// `domain_unverified`, and the merge keeps that state over a known one. Contacts
-/// that were already routable lost `valid` (and the Contatti list, which shows
-/// exportable rows only); new ones never got it. A contact whose domain routes
-/// (its own `routing_ok`, or a `routing_ok` cache entry for a never-checked one)
-/// is `valid` again. The exportable triggers refresh `is_exportable`.
 pub(crate) fn migrate_promoted_contact_status(db: &Connection) -> Result<(), String> {
     db.execute(
         "UPDATE contacts SET status='valid', routing_status='routing_ok'
@@ -834,16 +785,10 @@ pub(crate) fn migrate_promoted_contact_status(db: &Connection) -> Result<(), Str
     .map_err(|error| error.to_string())
 }
 
-/// Migration 64: the score measures data richness and classification specificity
-/// instead of source count. Recreates the triggers and rescores every contact
-/// whose score changes.
 pub(crate) fn migrate_contact_score_richness(db: &Connection) -> Result<(), String> {
     migrate_contact_score_without_confidence(db)
 }
 
-/// Migration 63: the score no longer reads `classification_confidence` (a fixed
-/// value per classification method). Recreates the triggers without it and
-/// rescores the contacts whose score changes.
 pub(crate) fn migrate_contact_score_without_confidence(db: &Connection) -> Result<(), String> {
     db.execute_batch(&format!(
         "DROP TRIGGER IF EXISTS contacts_score_ai;
@@ -855,18 +800,12 @@ pub(crate) fn migrate_contact_score_without_confidence(db: &Connection) -> Resul
     refresh_stale_scores(db).map(|_| ())
 }
 
-/// Migration 62: the classification column sorts by method label, not by the
-/// confidence stored per method. Replaces the index migration 61 built for it.
 pub(crate) fn migrate_classification_sort_by_method(db: &Connection) -> Result<(), String> {
     db.execute_batch("DROP INDEX IF EXISTS idx_contacts_sort_classification;")
         .map_err(|error| error.to_string())?;
     migrate_contact_sort_indexes(db)
 }
 
-/// Migration 61: one partial index per sortable column of the contacts list, so a
-/// click on a column header reads an index instead of sorting every contact.
-/// Each index is `(sort key, lower(email), id)` over the exportable rows; the keys
-/// come from `contacts::CONTACT_SORT_COLUMNS`, which the list query also uses.
 pub(crate) fn migrate_contact_sort_indexes(db: &Connection) -> Result<(), String> {
     for (key, kind) in &crate::contacts::CONTACT_SORT_COLUMNS {
         let expression = match kind {

@@ -1,12 +1,3 @@
-//! context.dev client: Scrape, Map, Search and the credit balance.
-//!
-//! Only site URLs and search text leave the computer, never the contacts
-//! database. Every call shares one semaphore because the plan's concurrency
-//! limit counts requests in flight and answers an immediate 429 above it.
-//! Credits consumed are summed from `key_metadata`, failed calls included.
-//! The client stops itself (every later call fails without being sent) on a
-//! 402, a rejected key, three 400s in a row or when the run's credit cap is hit.
-
 use crate::ai_typesafe::TypeSafeKeyView;
 use serde::Deserialize;
 use std::sync::Mutex;
@@ -19,19 +10,10 @@ const BASE_URL: &str = "https://api.context.dev/v1";
 const SCRAPE_TIMEOUT_MS: u64 = 60_000;
 const MAP_TIMEOUT_MS: u64 = 30_000;
 const SEARCH_TIMEOUT_MS: u64 = 30_000;
-/// Above the longest server-side deadline, so it arrives as a clean 408.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(90);
 const MAP_MAX_LINKS: &str = "1000";
-/// Server-side noise filter for Map (documented at
-/// https://docs.context.dev/map/filter-and-search.md): feeds, login/privacy
-/// pages, tags and paginated archives never hold an institution's own role
-/// mailboxes. Event and calendar pages are kept: they can carry a contact.
 const MAP_EXCLUDE_URL_REGEX: &str = r"(?i)(?:/feed/?$|/rss/?$|/wp-login(?:[-_.\/?#]|$)|/login(?:[-_.\/?#]|$)|/privacy(?:[-_.\/?#]|$)|/cookie(?:[-_.\/?#]|$)|/tag/|/author/|/page/\d+|/search(?:[-_.\/?#]|$))";
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
-/// Social, marketplace and booking platforms are not organization sources.
-/// Italian directories (PagineGialle, TuttoItalia, Comuni-Italiani, …) are
-/// allowed: they can be the only public source, and the stored source URL keeps
-/// the provenance.
 pub(crate) const EXCLUDED_DOMAINS: [&str; 15] = [
     "facebook.com",
     "instagram.com",
@@ -52,33 +34,22 @@ pub(crate) const EXCLUDED_DOMAINS: [&str; 15] = [
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ContextError {
-    /// 402: credits exhausted. Not retried; pending seeds stay pending.
     UsageExceeded,
-    /// The run's own credit cap: the call was not sent.
     BudgetReached,
-    /// 429: too many requests in flight. Never the site's fault.
     RateLimited(Duration),
-    /// 408, 5xx, `INTERNAL_ERROR` or a network failure towards context.dev.
     Transient(String),
     Blocked,
-    /// Billed at the base price: never retried.
     NotFound,
-    /// Our bug. On the Free plan repeated 400s can disable the key.
     BadRequest(String),
     Unauthorized(String),
     Failed(String),
 }
 
 impl ContextError {
-    /// The site did not answer at all (`WEBSITE_ACCESS_ERROR`): worth a try over plain http.
     pub(crate) fn is_access_error(&self) -> bool {
         matches!(self, Self::Failed(message) if message.starts_with("WEBSITE_ACCESS_ERROR"))
     }
 
-    /// A failure owned by the site (blocked, 404/410, unreachable, a scanned
-    /// PDF without text). A plain malformed/protocol `Failed` stays retryable,
-    /// and so do key/request errors: a revoked key must not permanently fail
-    /// every in-flight seed.
     pub(crate) fn is_site_failure(&self) -> bool {
         match self {
             Self::Blocked | Self::NotFound => true,
@@ -119,8 +90,6 @@ impl std::fmt::Display for ContextError {
     }
 }
 
-/// Delay before the next attempt, or `None` to give up: 429 waits as asked,
-/// transient failures back off briefly, a blocked page gets one more try.
 fn retry_delay(error: &ContextError, attempt: u32) -> Option<Duration> {
     match error {
         ContextError::RateLimited(wait) if attempt < 2 => Some(*wait),
@@ -155,7 +124,6 @@ fn api_error(status: u16, body: &str, retry_after: Option<u64>) -> ContextError 
     }
 }
 
-/// `(credits_consumed, credits_remaining)` from a response's `key_metadata`.
 fn key_metadata(body: &str) -> (u64, Option<i64>) {
     let value: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let metadata = &value["key_metadata"];
@@ -165,8 +133,6 @@ fn key_metadata(body: &str) -> (u64, Option<i64>) {
     )
 }
 
-/// Every call counts against the plan and, on Free, a 400 can disable the key:
-/// only public http(s) addresses are sent.
 fn check_public_host(host: &str) -> Result<(), ContextError> {
     if host.is_empty() || crate::discovery::is_internal_host(host) {
         return Err(ContextError::Failed(format!(
@@ -194,7 +160,6 @@ struct ScrapeOutput {
 
 #[derive(Deserialize)]
 struct ScrapeResponse {
-    /// The final URL after redirects.
     url: String,
     html: Option<ScrapeOutput>,
     markdown: Option<ScrapeOutput>,
@@ -206,7 +171,6 @@ pub(crate) struct ScrapedPage {
     pub(crate) content: String,
 }
 
-/// HTTP 200 can still carry a failed output: `success` decides.
 fn scraped(body: &str, markdown: bool) -> Result<ScrapedPage, ContextError> {
     let response: ScrapeResponse = serde_json::from_str(body).map_err(|error| {
         ContextError::Failed(format!("risposta context.dev Scrape non valida: {error}"))
@@ -228,7 +192,6 @@ fn scraped(body: &str, markdown: bool) -> Result<ScrapedPage, ContextError> {
     Err(match code.as_str() {
         "WEBSITE_BLOCKED" => ContextError::Blocked,
         "NOT_FOUND" => ContextError::NotFound,
-        // The page was not ready in time: worth another try, unlike a dead site.
         "INTERNAL_ERROR" | "REQUEST_TIMEOUT" => ContextError::Transient(message),
         _ => ContextError::Failed(format!("{code}: {message}")),
     })
@@ -278,7 +241,6 @@ fn searched(body: &str) -> Result<Vec<SearchHit>, ContextError> {
         })
 }
 
-/// One business from the Google Maps parser (fields used here only).
 #[derive(Debug, Default, Deserialize, PartialEq)]
 pub(crate) struct MapsPlace {
     #[serde(default)]
@@ -316,7 +278,6 @@ struct MapsResponse {
     parsed: MapsOutput,
 }
 
-/// Open businesses of a Maps search; a closed one has no mailbox to find.
 fn maps_places(body: &str) -> Result<Vec<MapsPlace>, ContextError> {
     let response: MapsResponse = serde_json::from_str(body).map_err(|error| {
         ContextError::Failed(format!("risposta context.dev Maps non valida: {error}"))
@@ -336,7 +297,6 @@ fn maps_places(body: &str) -> Result<Vec<MapsPlace>, ContextError> {
     }
 }
 
-/// `https://www.google.com/maps/search/<words joined by +>/`, each word percent-encoded.
 fn maps_search_url(query: &str) -> String {
     let words: Vec<String> = query
         .split_whitespace()
@@ -366,7 +326,6 @@ pub(crate) struct AutoTopup {
     pub(crate) monthly_budget_credits: Option<i64>,
 }
 
-/// `GET /org/usage`, free of charge.
 #[derive(Debug, Deserialize, serde::Serialize)]
 pub(crate) struct Usage {
     pub(crate) credits_remaining: i64,
@@ -375,7 +334,6 @@ pub(crate) struct Usage {
 }
 
 impl Usage {
-    /// An unbounded Auto-Topup would let a bug in the app spend without limit.
     pub(crate) fn spend_guard(&self) -> Result<(), String> {
         if self.auto_topup.enabled && self.auto_topup.monthly_budget_credits.is_none() {
             return Err("Auto-Topup di context.dev è attivo senza budget mensile: disattivalo o imposta un budget nel pannello context.dev prima di avviare la ricerca.".to_owned());
@@ -383,8 +341,6 @@ impl Usage {
         Ok(())
     }
 
-    /// Credits one job may spend: what is left above the reserve, never more
-    /// than the per-run cap of the settings or of the request (0: none).
     pub(crate) fn budget(
         &self,
         settings: &ContextDevSettings,
@@ -416,13 +372,10 @@ pub(crate) struct ContextDev {
     slots: tokio::sync::Semaphore,
     concurrency: usize,
     credits_used: AtomicU64,
-    /// Last balance seen in `key_metadata`; -1 before the first answer.
     credits_remaining: AtomicI64,
-    /// Credits this client may spend; `None` for no cap.
     budget: Option<u64>,
     halted: Mutex<Option<ContextError>>,
     bad_requests_in_a_row: AtomicU64,
-    /// Every request sent, for the live measurements.
     #[cfg(test)]
     pub(crate) log: Mutex<Vec<CallLog>>,
 }
@@ -430,17 +383,14 @@ pub(crate) struct ContextDev {
 #[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct CallLog {
-    /// `map`, `scrape`, `search` or `other`.
     pub(crate) kind: &'static str,
     pub(crate) target: String,
     pub(crate) millis: u128,
     pub(crate) credits: u64,
     pub(crate) status: u16,
-    /// URLs a Map call returned.
     pub(crate) items: Option<usize>,
 }
 
-/// A Free-plan key can be disabled by request errors: stop well before.
 const MAX_BAD_REQUESTS_IN_A_ROW: u64 = 3;
 
 impl ContextDev {
@@ -467,12 +417,10 @@ impl ContextDev {
         })
     }
 
-    /// Requests in flight this client allows.
     pub(crate) fn concurrency(&self) -> usize {
         self.concurrency
     }
 
-    /// Credits consumed by this client so far, failed calls included.
     pub(crate) fn credits_used(&self) -> u64 {
         self.credits_used.load(Ordering::Relaxed)
     }
@@ -481,7 +429,6 @@ impl ContextDev {
         Some(self.credits_remaining.load(Ordering::Relaxed)).filter(|credits| *credits >= 0)
     }
 
-    /// Why a call costing `cost` credits would not be sent.
     fn refusal(&self, cost: u64) -> Option<ContextError> {
         if let Some(error) = self.halted.lock().ok()?.clone() {
             return Some(error);
@@ -491,7 +438,6 @@ impl ContextDev {
             .then_some(ContextError::BudgetReached)
     }
 
-    /// Set once the client refuses every call: the run should stop.
     pub(crate) fn stop_reason(&self) -> Option<ContextError> {
         self.refusal(1)
     }
@@ -598,9 +544,6 @@ impl ContextDev {
         result
     }
 
-    /// `cost` is the expected price, checked against the cap before sending.
-    /// `retry_transient` is off for Map: a 408 means the site is slow to map and
-    /// repeating it only costs 30s more per try (the page reads go on without it).
     async fn call<T>(
         &self,
         cost: u64,
@@ -630,7 +573,6 @@ impl ContextDev {
 
     async fn scrape(&self, url: &str, markdown: bool) -> Result<ScrapedPage, ContextError> {
         check_public_url(url)?;
-        // Contacts often sit in the footer, so the whole page is kept.
         let mut shared = serde_json::json!({ "country": "it", "mainContentOnly": false });
         if markdown {
             shared["parsers"] = serde_json::json!({ "pdf": { "ocr": "off" } });
@@ -650,18 +592,14 @@ impl ContextDev {
         .await
     }
 
-    /// One page as HTML, so `parse_page` keeps `mailto:` links and anchors.
     pub(crate) async fn scrape_html(&self, url: &str) -> Result<ScrapedPage, ContextError> {
         self.scrape(url, false).await
     }
 
-    /// A PDF's text layer as Markdown; scans fail with `PDF_IMAGES_ONLY` (no OCR).
     pub(crate) async fn scrape_markdown(&self, url: &str) -> Result<ScrapedPage, ContextError> {
         self.scrape(url, true).await
     }
 
-    /// The site's URLs from its sitemap (only the home links without one).
-    /// `search` costs one more credit and is off unless a category proves it useful.
     pub(crate) async fn map(
         &self,
         domain: &str,
@@ -691,7 +629,6 @@ impl ContextDev {
         .await
     }
 
-    /// Ten Italian results (one credit), social and directory sites excluded.
     pub(crate) async fn search(&self, query: &str) -> Result<Vec<SearchHit>, ContextError> {
         let body = serde_json::json!({
             "query": query,
@@ -710,8 +647,6 @@ impl ContextDev {
         .await
     }
 
-    /// Google Maps search through the prebuilt parser (channel 3). Its cost is
-    /// not documented: one credit is assumed for the cap, the real charge is counted.
     pub(crate) async fn scrape_maps(&self, query: &str) -> Result<Vec<MapsPlace>, ContextError> {
         let body = serde_json::json!({
             "url": maps_search_url(query),
@@ -743,19 +678,15 @@ impl ContextDev {
     }
 }
 
-/// Google Maps discovery: off until the spike shows it is precise and cheap enough.
 pub(crate) fn maps_enabled(db: &rusqlite::Connection) -> Result<bool, String> {
     Ok(crate::ai_registry::load_setting(db, MAPS_KEY)?.as_deref() == Some("1"))
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
 pub(crate) struct ContextDevSettings {
-    /// Requests in flight the plan allows (Free 2, Developer 10, Pro 100).
     pub(crate) concurrency: usize,
     pub(crate) maps_enabled: bool,
-    /// Credits kept aside: a run refuses to start below it.
     pub(crate) reserve: u64,
-    /// Credits a single run or discovery may spend; 0 for no cap.
     pub(crate) max_credits_per_run: u64,
 }
 
@@ -806,14 +737,12 @@ pub(crate) async fn set_contextdev_settings(
     .await
 }
 
-/// The balance as Settings shows it, with the reason runs would refuse to start.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct UsageView {
     pub(crate) usage: Usage,
     pub(crate) problem: Option<String>,
 }
 
-/// `GET /org/usage` (free): balance, next refill, Auto-Topup. Also checks the key.
 #[tauri::command]
 pub(crate) async fn get_contextdev_usage(app: tauri::AppHandle) -> Result<UsageView, String> {
     let (key, settings) = crate::database::blocking(move || {
@@ -841,15 +770,11 @@ const CONCURRENCY_KEY: &str = "contextdev_concurrency";
 const MAPS_KEY: &str = "contextdev_maps_enabled";
 const RESERVE_KEY: &str = "contextdev_reserve";
 const RUN_CAP_KEY: &str = "contextdev_max_credits_per_run";
-/// Credits never spent, so a mistake cannot empty the month.
 const DEFAULT_RESERVE: u64 = 100;
-/// A Free month is 1,000 credits: half of it per run at most.
 const DEFAULT_MAX_CREDITS_PER_RUN: u64 = 500;
-/// The Free plan's limit; Developer allows 10, Pro 100.
 const DEFAULT_CONCURRENCY: usize = 2;
 const MAX_CONCURRENCY: usize = 100;
 
-/// Requests in flight the plan allows, from the settings (default: Free plan).
 pub(crate) fn concurrency(db: &rusqlite::Connection) -> Result<usize, String> {
     Ok(crate::ai_registry::load_setting(db, CONCURRENCY_KEY)?
         .and_then(|value| value.trim().parse::<usize>().ok())
@@ -1084,7 +1009,6 @@ mod tests {
             reserve,
             max_credits_per_run,
         };
-        // 900 left, 100 kept aside: 800 at most, then the run and request caps.
         assert_eq!(off.budget(&settings(100, 0), 0), Ok(800));
         assert_eq!(off.budget(&settings(100, 500), 0), Ok(500));
         assert_eq!(off.budget(&settings(100, 500), 40), Ok(40));

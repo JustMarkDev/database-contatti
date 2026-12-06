@@ -40,7 +40,6 @@ vi.mock("../platform", () => ({
 
 type LeadOverrides = Partial<SearchLeadView>;
 
-/** Text of one lead-table column, looked up by its header label. */
 function column(label: string): (string | null)[] {
   const table = screen.getByRole("table", { name: "Lead" });
   const index = within(table)
@@ -245,7 +244,6 @@ function defaultInvoke(command: string): Promise<unknown> {
   }
 }
 
-/** Opens a searchable menu and picks the option whose name starts with `option`. */
 async function choose(field: string, option: string) {
   await userEvent.click(screen.getByRole("button", { name: field }));
   await userEvent.click(await screen.findByRole("option", { name: new RegExp(`^${option}`) }));
@@ -406,7 +404,6 @@ describe("SearchPage", () => {
     confirmDialog.mockResolvedValueOnce(false);
     await userEvent.click(await screen.findByRole("button", { name: "Leggi i siti" }));
     await waitFor(() => expect(confirmDialog).toHaveBeenCalled());
-    // 6 sites x (Map + 5 pages + 1 PDF of a school)
     expect(confirmDialog).toHaveBeenCalledWith(
       expect.objectContaining({ description: expect.stringContaining("≈ 42 crediti") }),
     );
@@ -423,7 +420,6 @@ describe("SearchPage", () => {
     await choose("Tipo di ente", "Infanzia");
     await userEvent.click(await screen.findByRole("button", { name: "Leggi i siti" }));
     await waitFor(() => expect(exploreCalls()).toHaveLength(1));
-    // 100 credits / (Map + 3 pages)
     expect(exploreCalls()[0]).toEqual({ request: expect.objectContaining({ limit: 25 }) });
   });
 
@@ -516,6 +512,32 @@ describe("SearchPage", () => {
     }
   });
 
+  it("sends the planner's web query with the search for more sites", async () => {
+    const caiPlan = {
+      ...plan,
+      category: "Associazioni",
+      subcategory: "CAI",
+      web_query: "sezioni CAI Lombardia",
+    };
+    invoke.mockImplementation((command: string) =>
+      command === "plan_lead_request" ? Promise.resolve(caiPlan) : defaultInvoke(command),
+    );
+    await renderPage();
+    await userEvent.type(screen.getByLabelText("Descrizione della ricerca lead"), "sezioni CAI");
+    await userEvent.click(screen.getByRole("button", { name: "Cerca" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Cerca altri siti" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("discover_by_search", {
+        request: {
+          category: "Associazioni",
+          subcategory: "CAI",
+          regione: "Lombardia",
+          query: "sezioni CAI Lombardia",
+        },
+      }),
+    );
+  });
+
   it("asks to pick a type when the request names none", async () => {
     invoke.mockImplementation((command: string) =>
       command === "plan_lead_request"
@@ -534,9 +556,9 @@ describe("SearchPage", () => {
     await renderPage();
     const more = () => screen.findByRole("button", { name: "Cerca altri siti" });
     await choose("Tipo di ente", "Infanzia");
-    expect(await more()).toBeDisabled(); // 6 sites still to read
+    expect(await more()).toBeDisabled();
     await choose("Tipo di ente", "CAI");
-    expect(await more()).toBeDisabled(); // nothing left, but no region yet
+    expect(await more()).toBeDisabled();
     await choose("Regione da cercare", "Lombardia");
     await userEvent.click(await more());
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("2 siti nuovi da leggere"));

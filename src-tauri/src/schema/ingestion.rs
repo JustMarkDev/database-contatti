@@ -1,5 +1,3 @@
-//! Lossless ingestion, DNS, mailbox verification, and gazetteer migrations.
-
 use super::*;
 
 pub(crate) fn migrate_compact_unrecoverable_candidates(db: &Connection) -> Result<(), String> {
@@ -445,8 +443,6 @@ pub(super) fn migrate_mailbox_verification_schema(db: &Connection) -> Result<(),
     Ok(())
 }
 
-/// Routable DNS results live once per domain in `domain_verification_cache`;
-/// the per-candidate copies only repeated them.
 pub(crate) fn migrate_dns_cache_per_domain(db: &Connection) -> Result<(), String> {
     db.execute(
         "DELETE FROM verification_events WHERE method='dns_cache'",

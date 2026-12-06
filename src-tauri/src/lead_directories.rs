@@ -1,10 +1,3 @@
-//! Public web lists of organizations (**directories**) for Cerca lead, and
-//! the gazetteer lookup that places the addresses a crawl finds.
-//!
-//! A directory is read like any site (Map + Scrape) following its own pages;
-//! its addresses become leads with the directory's taxonomy and its links to
-//! other sites become candidate seeds (`lead_candidates::accept_candidates`).
-
 use serde::Serialize;
 
 mod geography;
@@ -17,15 +10,11 @@ pub(crate) struct LeadDirectory {
     pub(crate) name: &'static str,
     pub(crate) publisher: &'static str,
     pub(crate) landing_url: &'static str,
-    /// Taxonomy the directory's leads and seeds inherit.
     pub(crate) category: &'static str,
     pub(crate) subcategory: &'static str,
     pub(crate) note: &'static str,
-    /// A structured public list (CSV) imported directly, without a crawl.
     pub(crate) data_url: Option<&'static str>,
-    /// Directory mode follows links under this path instead of the landing path.
     pub(crate) prefix: Option<&'static str>,
-    /// Administrative regions this directory covers; `None` means national.
     pub(crate) regions: Option<&'static [&'static str]>,
 }
 
@@ -150,6 +139,34 @@ pub(crate) const DIRECTORIES: &[LeadDirectory] = &[
         "Caritas / ente caritativo religioso",
         "Email e siti delle Caritas di ogni diocesi.",
     ),
+    directory(
+        "dir-unitalsi",
+        "UNITALSI: sezioni e sottosezioni",
+        "UNITALSI",
+        "https://unitalsi.it/dove-siamo",
+        RELIGIOSI,
+        "Unitalsi",
+        "Sezioni e sottosezioni con email, referenti e recapiti locali.",
+    ),
+    directory(
+        "dir-scenario",
+        "Associazione Scenario: soci",
+        "Associazione Scenario",
+        "https://www.associazionescenario.it/chi-siamo/i-soci",
+        "Cultura",
+        "Teatro",
+        "Compagnie e organizzazioni teatrali con email e siti.",
+    ),
+    directory_in_regions(
+        "dir-agis-triveneto-teatro",
+        "AGIS Triveneto: associati teatro",
+        "AGIS Triveneto",
+        "https://www.agistriveneto.it/associati/teatro",
+        &["Veneto", "Friuli Venezia Giulia", "Trentino Alto Adige"],
+        "Cultura",
+        "Teatro",
+        "Teatri e compagnie del Triveneto: i loro siti diventano siti da esplorare.",
+    ),
     directory_in_regions(
         "dir-rotary-2080",
         "Rotary: club del Distretto 2080",
@@ -218,9 +235,6 @@ pub(crate) const DIRECTORIES: &[LeadDirectory] = &[
         "Altro ente religioso",
         "Siti delle associazioni diocesane di Azione Cattolica.",
     ),
-    // Dioceses publish one record per parish with a `@diocesi.<city>.it` mailbox;
-    // the zone pages nest the parish links, so the directory crawl has to follow
-    // the site's own annuario instead of stopping at the home page.
     directory_in_regions(
         "dir-diocesi-brescia",
         "Diocesi di Brescia: parrocchie e unità pastorali",
@@ -292,9 +306,6 @@ pub(crate) const DIRECTORIES: &[LeadDirectory] = &[
         "Diocesi / curia",
         "Scheda CEI della diocesi: recapiti della curia e link alle parrocchie.",
     ),
-    // The national CEI page lists dioceses in a form, not as links. Each
-    // ecclesiastical region page links its dioceses, and the `/annuario-cei/`
-    // prefix lets directory mode follow those links.
     directory_with_prefix(
         "dir-cei-abruzzo-molise",
         "CEI: diocesi di Abruzzo-Molise",
@@ -651,7 +662,6 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         setup_schema(&db).unwrap();
         let geography = Geography::load(&db).unwrap();
-        // Uppercase full names and two-letter province codes converge.
         let expected = (
             Some("Bergamo".to_owned()),
             Some("Bergamo".to_owned()),
@@ -677,14 +687,12 @@ mod tests {
                 .as_deref(),
             Some("Friuli Venezia Giulia")
         );
-        // A duplicated municipality name is settled by the region.
         assert!(geography.resolve("Castro", "", "").0.is_some());
         let (_, province, region) = geography.resolve("Castro", "", "Puglia");
         assert_eq!(
             (province.as_deref(), region.as_deref()),
             (Some("Lecce"), Some("Puglia"))
         );
-        // Unknown places keep a readable name without inventing parents.
         assert_eq!(
             geography.resolve("FRAZIONE INESISTENTE", "", ""),
             (Some("Frazione Inesistente".to_owned()), None, None)

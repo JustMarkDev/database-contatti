@@ -96,7 +96,6 @@ fn clean_province_name(name: &str) -> &str {
             return prov;
         }
     }
-    // GeoNames names a few provinces in English or by their old form.
     match norm(s).as_str() {
         "florence" => "Firenze",
         "roma capitale" => "Roma",
@@ -622,7 +621,6 @@ pub(crate) static GAZETTEER_INDEX: LazyLock<GazetteerIndex> = LazyLock::new(|| {
     ];
     for (k, v) in extra_municipalities {
         municipalities.insert(norm(k), v);
-        // Curated pre-merger names are official history, unlike GeoNames alternates.
         municipality_names.insert(norm(k), v);
     }
     for (external_id, (level, raw_name, parent_id, _)) in &records {
@@ -703,10 +701,7 @@ pub(crate) static GAZETTEER_INDEX: LazyLock<GazetteerIndex> = LazyLock::new(|| {
 });
 
 pub(crate) struct GazetteerIndex {
-    /// Every known spelling, including GeoNames alternates (`Com` → Como) and
-    /// pre-merger names (`Virgilio` → Borgo Virgilio). Safe for an explicit Comune field.
     pub municipalities: HashMap<String, &'static str>,
-    /// Official names only. Free text (email, denomination) must use this map.
     pub municipality_names: HashMap<String, &'static str>,
     pub municipality_locations: HashMap<String, Vec<(&'static str, &'static str)>>,
     pub provinces: HashMap<String, &'static str>,

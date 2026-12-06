@@ -6,7 +6,6 @@ import { formatClassificationMethod, formatContactKind } from "../features/conta
 const yesNo = (value: boolean) => (value ? "Sì" : "No");
 const list = (values: string[] | null | undefined) => (values?.length ? values.join(" · ") : null);
 
-/** Full record of one contact, grouped; the table only shows the working columns. */
 function sections(c: Contact): DetailSection[] {
   return [
     [
@@ -88,7 +87,6 @@ function sections(c: Contact): DetailSection[] {
 
 export type DetailSection = [string, [string, ReactNode][]];
 
-/** Right-hand sheet listing a record's fields by section; `—` for empty values. */
 export function DetailsSheet({
   title,
   description,

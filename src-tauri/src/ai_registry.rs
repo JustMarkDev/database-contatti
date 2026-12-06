@@ -77,7 +77,6 @@ fn selection_timeout_hint(_selection: &ProviderSelection) -> u64 {
     600
 }
 
-/// `(level, parent semantic key, semantic key)` -> display name.
 type TaxonomyNames = std::collections::HashMap<(String, Option<String>, String), String>;
 
 pub(crate) fn load_taxonomy_display_names(

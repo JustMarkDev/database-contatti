@@ -1,14 +1,3 @@
-//! New sites from the discovery channels, filtered before any reading credit.
-//!
-//! Every channel (links out of read sites, directories, Google Maps, web
-//! search) hands its sites to `accept_candidates`: already known sites,
-//! social networks, portals and mail providers are dropped; the rest is
-//! classified by the deterministic rules, then by Jev in batches. Only a
-//! confident classification becomes a `pending` seed; the rest is stored as
-//! `verifica` and never read. Each channel's seeds go to its own list
-//! (`Scoperta: <canale>`), and each discovery records its credits as a
-//! `discovery` run, so the yield of a channel can be measured.
-
 use crate::contextdev::{ContextDev, MapsPlace, SearchHit};
 use crate::discovery::{LeadContext, RunRecord, create_run, finish_run, url_host};
 use crate::lead_crawl::{
@@ -22,40 +11,29 @@ use std::collections::{HashMap, HashSet};
 pub(crate) const CHANNEL_LINKS: &str = "Scoperta: link in uscita";
 pub(crate) const CHANNEL_SEARCH: &str = "Scoperta: ricerca web";
 pub(crate) const CHANNEL_MAPS: &str = "Scoperta: Google Maps";
-/// Credits spent finding the site of organizations known only by name.
 pub(crate) const CHANNEL_FIND_SITES: &str = "Scoperta: trova siti";
 const MAX_SEARCH_QUERIES: usize = 120;
 const DEFAULT_SEARCH_QUERIES: usize = 15;
 
-/// A site a channel found.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Candidate {
     pub(crate) url: String,
-    /// Page title, link text or the name Maps shows.
     pub(crate) name: Option<String>,
     pub(crate) description: Option<String>,
-    /// What the channel knows for sure: a directory's taxonomy, a Maps city.
     pub(crate) context: LeadContext,
-    /// Category the channel suggests (the search, the Maps type): Jev may confirm it.
     pub(crate) hint: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize)]
 pub(crate) struct DiscoveryReport {
     pub(crate) found: usize,
-    /// Already a seed, a contact's site or a contact's email domain.
     pub(crate) known: usize,
-    /// Social networks, portals, providers.
     pub(crate) rejected: usize,
-    /// New `pending` seeds.
     pub(crate) accepted: usize,
-    /// Classified below the confidence threshold: stored, never read.
     pub(crate) to_verify: usize,
     pub(crate) credits: u64,
 }
 
-/// Hosts the database already knows, `www.` removed: every seed list, every
-/// contact's site and every contact's email domain.
 pub(crate) struct KnownSites(HashSet<String>);
 
 impl KnownSites {
@@ -82,7 +60,6 @@ impl KnownSites {
         Ok(Self(hosts))
     }
 
-    /// The host or a parent domain of it (`biblioteca.comune.x.it` under `comune.x.it`).
     pub(crate) fn contains(&self, host: &str) -> bool {
         let host = host.trim_start_matches("www.");
         std::iter::successors(Some(host), |rest| {
@@ -97,7 +74,6 @@ pub(crate) fn is_unwanted(host: &str) -> bool {
     crate::discovery::is_portal(host) || is_provider_domain(host.trim_start_matches("www."))
 }
 
-/// Taxonomy decided for a candidate: `(category, subcategory)` display names.
 type Decision = Option<(String, Option<String>)>;
 
 fn deterministic(
@@ -135,7 +111,6 @@ fn jev_context(candidate: &Candidate) -> String {
     serde_json::json!([{ "source_id": "lead_discovery", "fields": fields }]).to_string()
 }
 
-/// Jev on the candidates no rule settled; `None` when Jev is not configured.
 async fn jev_decisions(
     app: &tauri::AppHandle,
     pending: &[(usize, &Candidate)],
@@ -192,7 +167,6 @@ async fn jev_decisions(
     ))
 }
 
-/// Filter, classify and store the candidates of one channel into `list_name`.
 pub(crate) async fn accept_candidates(
     app: &tauri::AppHandle,
     list_name: &str,
@@ -246,7 +220,6 @@ pub(crate) async fn accept_candidates(
     let mut decisions: Vec<Decision> = fresh
         .iter()
         .map(|(candidate, host)| match &candidate.context.category {
-            // A directory's own taxonomy is a deterministic fact about its entries.
             Some(category) => Some((category.clone(), candidate.context.subcategory.clone())),
             None => deterministic(compiled.as_ref(), host, candidate),
         })
@@ -301,7 +274,6 @@ pub(crate) async fn accept_candidates(
     Ok(report)
 }
 
-/// A finished `discovery` run: what a channel cost and how many seeds it added.
 pub(crate) fn record_discovery(
     db: &Connection,
     channel: &str,
@@ -329,8 +301,15 @@ pub(crate) fn record_discovery(
     .map_err(|error| error.to_string())
 }
 
-/// The searches of a request: the free text, plus `{sottocategoria} {provincia}`
-/// for each province of the region when the request names both.
+fn search_term(subcategory: &str) -> &str {
+    match subcategory {
+        "Circolo ricreativo / ARCI" => "circolo ricreativo ARCI",
+        "Caritas / ente caritativo religioso" => "Caritas",
+        "Diocesi / curia" => "Diocesi",
+        _ => subcategory.trim(),
+    }
+}
+
 pub(crate) fn search_queries(request: &SearchDiscoveryRequest) -> Vec<String> {
     let mut queries: Vec<String> = request
         .query
@@ -341,7 +320,7 @@ pub(crate) fn search_queries(request: &SearchDiscoveryRequest) -> Vec<String> {
     if let (Some(subcategory), Some(regione)) = (&request.subcategory, &request.regione) {
         for (provincia, region) in crate::parsing::PROVINCE_REGIONS {
             if region.eq_ignore_ascii_case(regione.trim()) {
-                queries.push(format!("{} {provincia}", subcategory.trim()));
+                queries.push(format!("{} {provincia}", search_term(subcategory)));
             }
         }
     }
@@ -362,13 +341,10 @@ pub(crate) struct SearchDiscoveryRequest {
     pub(crate) category: Option<String>,
     pub(crate) subcategory: Option<String>,
     pub(crate) regione: Option<String>,
-    /// Searches at most (one credit each); 0 for the default.
     pub(crate) max_queries: usize,
-    /// Credits at most for this discovery; 0 for no cap beyond the searches.
     pub(crate) max_credits: u64,
 }
 
-/// Channel 4: web search (one credit every ten results) into new seeds.
 #[tauri::command]
 pub(crate) async fn discover_by_search(
     app: tauri::AppHandle,
@@ -412,17 +388,12 @@ pub(crate) async fn discover_by_search(
     Ok(report)
 }
 
-/// What one discovery channel cost and returned: the plan's "crediti per lead utile".
 #[derive(Debug, Serialize, PartialEq)]
 pub(crate) struct ChannelYield {
     pub(crate) channel: String,
     pub(crate) discovery_credits: i64,
     pub(crate) reading_credits: i64,
     pub(crate) seeds: i64,
-    /// Addresses of the channel's sites not already in contacts, automatic
-    /// mailboxes excluded.
-    // shortcut: mailbox routing (MX) is not checked here; join the DNS cache
-    // when yields start deciding which channel to switch off.
     pub(crate) new_emails: i64,
 }
 
@@ -498,9 +469,6 @@ const NAME_STOPWORDS: [&str; 24] = [
     "onlus",
 ];
 
-/// §8: a search result is this organization's site only when its title or
-/// description names the comune or a significant word of the name. A wrong
-/// site would attribute right addresses to the wrong organization.
 pub(crate) fn hit_matches_entity(name: &str, comune: &str, hit: &SearchHit) -> bool {
     let text = crate::gazetteer::norm(&format!("{} {}", hit.title, hit.description));
     let words: HashSet<&str> = text.split_whitespace().collect();
@@ -518,8 +486,6 @@ fn maps_enabled(app: &tauri::AppHandle) -> Result<bool, String> {
     crate::contextdev::maps_enabled(&*open_db(app)?)
 }
 
-/// Channel 3a: Google Maps searches (off by default) into new seeds. A place's
-/// city is structured, so it becomes the seed's comune.
 #[tauri::command]
 pub(crate) async fn discover_by_maps(
     app: tauri::AppHandle,
@@ -578,8 +544,6 @@ pub(crate) async fn discover_by_maps(
     Ok(report)
 }
 
-/// What `find_seed_sites` decides for one organization: the site to read,
-/// a site to verify, or nothing found.
 #[derive(Debug, PartialEq)]
 pub(crate) enum SiteMatch {
     Found(String),
@@ -603,8 +567,6 @@ pub(crate) fn choose_site(name: &str, comune: &str, hits: &[SearchHit]) -> SiteM
     })
 }
 
-/// Maps check is structural: the place's city must be the organization's
-/// comune and its name must share a significant word with the known name.
 pub(crate) fn choose_maps_site(name: &str, comune: &str, places: &[MapsPlace]) -> SiteMatch {
     let with_site: Vec<&MapsPlace> = places
         .iter()
@@ -633,8 +595,6 @@ pub(crate) fn choose_maps_site(name: &str, comune: &str, places: &[MapsPlace]) -
     }
 }
 
-/// Channel 3b: the site of organizations known only by name, through Google
-/// Maps when it is enabled, otherwise web search.
 pub(crate) async fn find_sites(
     app: &tauri::AppHandle,
     context: &ContextDev,
@@ -664,8 +624,6 @@ pub(crate) async fn find_sites(
     Ok((found, errors))
 }
 
-/// Channel 3b (web search): the site of organizations known only by name,
-/// searched as `<name> <comune>` and checked against §8 before it is read.
 pub(crate) async fn find_sites_by_search(
     context: &ContextDev,
     pending: &[(String, String, String)],
@@ -686,8 +644,6 @@ pub(crate) async fn find_sites_by_search(
     (found, errors)
 }
 
-/// Store the sites found for name-only seeds: a verified site becomes
-/// readable, an unverified one waits as `verifica`, none marks the seed failed.
 pub(crate) fn store_found_sites(
     db: &Connection,
     found: &[(String, SiteMatch)],
@@ -873,6 +829,17 @@ mod tests {
         });
         assert_eq!(capped.len(), 3);
         assert!(search_queries(&SearchDiscoveryRequest::default()).is_empty());
+
+        let clubs = search_queries(&SearchDiscoveryRequest {
+            subcategory: Some("Circolo ricreativo / ARCI".to_owned()),
+            regione: Some("Lombardia".to_owned()),
+            max_queries: 50,
+            ..SearchDiscoveryRequest::default()
+        });
+        assert!(
+            clubs.contains(&"circolo ricreativo ARCI Bergamo".to_owned()),
+            "{clubs:?}"
+        );
     }
 
     #[test]
@@ -912,7 +879,6 @@ mod tests {
             choose_site("Pro Loco Clusone", "Clusone", &hits),
             SiteMatch::Found("https://www.prolococlusone.example.test/".to_owned())
         );
-        // Only generic words in common: the site waits for a person to check it.
         assert_eq!(
             choose_site("Parrocchia San Marco", "Bergamo", &hits[1..2]),
             SiteMatch::ToVerify("https://www.ecodibergamo.example.test/articolo".to_owned())
@@ -956,7 +922,6 @@ mod tests {
             choose_maps_site("Pro Loco Clusone", "Clusone", &places[..1]),
             SiteMatch::ToVerify("https://rovetta.example.test/".to_owned())
         );
-        // Without the comune the city cannot be checked.
         assert!(matches!(
             choose_maps_site("Pro Loco Clusone", "", &places),
             SiteMatch::ToVerify(_)

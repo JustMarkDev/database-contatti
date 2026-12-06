@@ -1,5 +1,3 @@
-//! Taxonomy tables, seed data, and taxonomy-related migrations.
-
 use super::*;
 
 pub(crate) fn migrate_classification_architecture_v2(db: &Connection) -> Result<(), String> {
@@ -425,10 +423,6 @@ pub(crate) fn migrate_canonical_subcategory_labels(db: &Connection) -> Result<()
     Ok(())
 }
 
-/// Migration 68: "Contatto personale" is retired in favour of "Ente non
-/// determinato" (the alias repair re-points contacts, claims and cases), and
-/// the contacts, candidates and seeds of clinics/IRCCS, forze dell'ordine and tribunals are
-/// deleted. Those three subcategories stay in the taxonomy.
 pub(crate) fn migrate_retire_personal_and_sensitive_subcategories(
     db: &Connection,
 ) -> Result<(), String> {
@@ -442,7 +436,6 @@ pub(crate) fn migrate_retire_personal_and_sensitive_subcategories(
     const REMOVED: &str = "('clinica / irccs / struttura sanitaria','forze dell''ordine','tribunale / ufficio giudiziario')";
     let in_removed = format!("lower(trim(coalesce(subcategory,''))) IN {REMOVED}");
     for sql in [
-        // Candidates first: contacts.id is only SET NULL on them.
         format!(
             "DELETE FROM email_candidates WHERE {in_removed}
              OR contact_id IN (SELECT id FROM contacts WHERE {in_removed})"
@@ -455,10 +448,6 @@ pub(crate) fn migrate_retire_personal_and_sensitive_subcategories(
     Ok(())
 }
 
-/// Migration 69: deletes the contacts, candidates and seeds of the whole Sanità
-/// category (the taxonomy stays). Caritas and charities that were filed under
-/// it are enti religiosi, so they move to "Caritas / ente caritativo religioso"
-/// first.
 pub(crate) fn migrate_remove_sanita_contacts(db: &Connection) -> Result<(), String> {
     let in_sanita = "(lower(trim(coalesce(category,''))) IN ('sanità','sanita')
          OR lower(trim(coalesce(subcategory,''))) IN (
@@ -775,6 +764,7 @@ pub const TAXONOMY: &[(&str, &[&str])] = &[
             "Associazione genitori",
             "Sportiva",
             "Culturale",
+            "Circolo ricreativo / ARCI",
             "Lions",
             "Rotary",
             "Volontariato / solidarietà",
@@ -799,6 +789,7 @@ pub const TAXONOMY: &[(&str, &[&str])] = &[
             "Agostiniani",
             "Salesiani",
             "Caritas / ente caritativo religioso",
+            "Unitalsi",
         ],
     ),
     (
@@ -924,9 +915,109 @@ pub(crate) fn migrate_expanded_domain_taxonomy(db: &Connection) -> Result<(), St
     Ok(())
 }
 
-/// Migration 70: AVIS is its own subcategory, like CAI, Lions and Rotary, so an
-/// AVIS lead stays filterable after promotion. Existing AVIS runs that used the
-/// generic volunteering label are reclassified through their run/source link.
+pub(crate) fn sync_taxonomy_entries(db: &Connection) -> Result<(), String> {
+    let active_version_id: i64 = db
+        .query_row(
+            "SELECT id FROM taxonomy_versions WHERE status='active'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    db.execute(
+        "INSERT OR IGNORE INTO taxonomy_entries(
+            taxonomy_version_id,semantic_key,level,parent_semantic_key,display_name,
+            definition,synonyms,inclusions,exclusions,precedence_rules,sort_order,reviewer_only
+         )
+         SELECT ?1,c.semantic_key,'category',NULL,c.name,c.definition,c.synonyms,
+                c.inclusions,c.exclusions,c.precedence_rules,c.sort_order,c.reviewer_only
+         FROM categories c WHERE c.active=1 AND c.semantic_key IS NOT NULL",
+        params![active_version_id],
+    )
+    .map_err(|error| error.to_string())?;
+    db.execute(
+        "INSERT OR IGNORE INTO taxonomy_entries(
+            taxonomy_version_id,semantic_key,level,parent_semantic_key,display_name,
+            definition,synonyms,inclusions,exclusions,precedence_rules,sort_order,reviewer_only
+         )
+         SELECT ?1,s.semantic_key,'subcategory',c.semantic_key,s.name,s.definition,s.synonyms,
+                s.inclusions,s.exclusions,s.precedence_rules,s.id,s.reviewer_only
+         FROM subcategories s JOIN categories c ON c.id=s.category_id
+         WHERE s.active=1 AND s.semantic_key IS NOT NULL AND c.semantic_key IS NOT NULL",
+        params![active_version_id],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn set_subcategory_metadata(
+    db: &Connection,
+    category: &str,
+    subcategory: &str,
+    definition: &str,
+    synonyms: &[&str],
+) -> Result<(), String> {
+    let definition_json = serde_json::json!({ "it": definition }).to_string();
+    let synonyms_json = serde_json::to_string(synonyms).map_err(|error| error.to_string())?;
+    db.execute(
+        "UPDATE subcategories SET definition=?1,synonyms=?2
+         WHERE category_id=(SELECT id FROM categories WHERE name=?3) AND name=?4",
+        params![definition_json, synonyms_json, category, subcategory],
+    )
+    .map_err(|error| error.to_string())?;
+    db.execute(
+        "UPDATE taxonomy_entries SET definition=?1,synonyms=?2
+         WHERE taxonomy_version_id=(SELECT id FROM taxonomy_versions WHERE status='active')
+           AND level='subcategory' AND display_name=?4
+           AND parent_semantic_key=(SELECT semantic_key FROM categories WHERE name=?3)",
+        params![definition_json, synonyms_json, category, subcategory],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn migrate_contact_campaign_taxonomy(db: &Connection) -> Result<(), String> {
+    migrate_canonical_subcategory_labels(db)?;
+    sync_taxonomy_entries(db)?;
+    set_subcategory_metadata(
+        db,
+        "Enti religiosi",
+        "Unitalsi",
+        "Unione Nazionale Italiana Trasporto Ammalati a Lourdes e Santuari Internazionali: sezioni, sottosezioni e gruppi locali.",
+        &[
+            "UNITALSI",
+            "Unione Nazionale Italiana Trasporto Ammalati a Lourdes e Santuari Internazionali",
+            "Unitalsi sezione",
+            "Unitalsi sottosezione",
+        ],
+    )?;
+    set_subcategory_metadata(
+        db,
+        "Associazioni",
+        "Circolo ricreativo / ARCI",
+        "Circolo ricreativo, casa del popolo, circolo ARCI, centro sociale o associazione di promozione sociale con attività ricreative e culturali.",
+        &[
+            "Circolo ricreativo",
+            "Circolo ARCI",
+            "Casa del popolo",
+            "ARCI",
+            "Centro sociale",
+        ],
+    )?;
+    set_subcategory_metadata(
+        db,
+        "Cultura",
+        "Teatro",
+        "Teatro, sala teatrale, compagnia o centro di produzione teatrale; include direzione artistica e programmazione.",
+        &[
+            "Teatro stabile",
+            "Teatro comunale",
+            "Sala teatrale",
+            "Compagnia teatrale",
+        ],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn migrate_avis_subcategory(db: &Connection) -> Result<(), String> {
     seed_taxonomy(db)?;
     if has_table(db, "search_runs")? && has_table(db, "search_leads")? && has_table(db, "contacts")?
@@ -960,13 +1051,6 @@ pub(crate) fn migrate_avis_subcategory(db: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// Migration 71: finish the AVIS/CEI cleanup after migration 70.
-/// - CEI directories used the free-text `Diocesi`; canonicalise it to
-///   `Diocesi / curia` in contacts, candidates, claims and benchmark cases.
-/// - AVIS seeds and deterministic `avis.it` addresses still used the generic
-///   volunteering label; move them to `AVIS`.
-/// - Built-in deterministic catalog 1.5.0 moves `avis.it` from the volunteering
-///   rule to its own `AVIS` rule and re-evaluates deterministic contacts.
 pub(crate) fn migrate_avis_catalog_and_cei_labels(db: &Connection) -> Result<(), String> {
     migrate_canonical_subcategory_labels(db)?;
 
@@ -1040,10 +1124,6 @@ pub(crate) fn migrate_avis_catalog_and_cei_labels(db: &Connection) -> Result<(),
     Ok(())
 }
 
-/// Migration 72: AVIS contacts and leads that predate the directory catalog.
-/// They may not be linked to a `dir-avis-*` run, so match the published AVIS
-/// domains, the AVIS organization name and the source URL. The generic
-/// volunteering label is replaced only for these AVIS signals.
 pub(crate) fn migrate_avis_legacy_contacts(db: &Connection) -> Result<(), String> {
     const AVIS_HOSTS: [&str; 7] = [
         "avis.it",

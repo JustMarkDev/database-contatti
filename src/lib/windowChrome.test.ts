@@ -5,11 +5,6 @@ vi.mock("@tauri-apps/api/core", () => ({ isTauri }));
 
 import { resolveWindowChrome, usesMacOverlayTitlebar, type WindowChrome } from "./windowChrome";
 
-/**
- * jsdom exposes `platform` and `userAgent` as prototype getters, so own
- * configurable properties shadow them for the duration of a test and deleting
- * the own property restores the real values.
- */
 function setNavigatorIdentity(platform: string, userAgent: string) {
   Object.defineProperty(navigator, "platform", { configurable: true, value: platform });
   Object.defineProperty(navigator, "userAgent", { configurable: true, value: userAgent });

@@ -1460,7 +1460,6 @@ fn load_contacts_joins_taxonomy_version_without_correlated_subquery() {
     let facet_started = std::time::Instant::now();
     let _ = load_filter_options(&db).unwrap();
     let facet_ms = facet_started.elapsed().as_secs_f64() * 1000.0;
-    // First-pass guard: list path should stay under a soft ceiling on this synthetic set.
     assert!(
         list_ms < 500.0,
         "load_contacts took {list_ms:.1}ms for 500-row DB / 100-row page"
@@ -1992,7 +1991,6 @@ fn pagination_streamed_exports_preserve_csv_and_refuse_overwrite() {
 fn ordinary_exports_exclude_untrusted_classifications_unless_explicitly_included() {
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
-    // Insufficient evidence keeps the previous values, so it stays exportable.
     for (index, state) in [
         "classified",
         "insufficient_evidence",
@@ -2243,7 +2241,6 @@ fn contact_list_sorts_by_column_with_empty_values_last() {
             params![comune, id],
         )
         .unwrap();
-        // After the comune: it feeds the score, which the trigger would recompute.
         db.execute(
             "UPDATE contacts SET quality_score=?1 WHERE id=?2",
             params![score, id],
@@ -2265,15 +2262,12 @@ fn contact_list_sorts_by_column_with_empty_values_last() {
             .map(|contact| contact.id.clone())
             .collect::<Vec<_>>()
     };
-    // Text ignores case and keeps the empty comune last in both directions.
     assert_eq!(order("comune", "asc"), ["b", "d", "a", "c"]);
     assert_eq!(order("comune", "desc"), ["a", "d", "b", "c"]);
-    // Numbers sort numerically; ties follow the address in the direction of the sort.
     assert_eq!(order("score", "desc"), ["b", "d", "c", "a"]);
     assert_eq!(order("score", "asc"), ["a", "c", "d", "b"]);
     assert_eq!(order("", "asc"), ["a", "b", "c", "d"]);
     assert_eq!(order("email", "desc"), ["d", "c", "b", "a"]);
-    // Classification sorts by the method label the table shows, not by confidence.
     for (id, method) in [
         ("a", "ai"),
         ("b", "rule"),
@@ -2286,11 +2280,9 @@ fn contact_list_sorts_by_column_with_empty_values_last() {
         )
         .unwrap();
     }
-    // Colonna, Deterministico, IA, Regola
     assert_eq!(order("classification", "asc"), ["d", "c", "a", "b"]);
     assert_eq!(order("classification", "desc"), ["b", "a", "c", "d"]);
 
-    // Pages walk the non-empty values and then the empty ones without gaps or repeats.
     for (index, id) in ["e", "f", "g"].into_iter().enumerate() {
         seed_lead_contact(&db, id, &format!("{id}@example.test"));
         if index == 0 {
@@ -2322,7 +2314,6 @@ fn contact_list_sorts_by_column_with_empty_values_last() {
         assert_eq!(paged, whole, "{direction}");
     }
 
-    // A sorted page reads an index instead of sorting the list.
     for (column, direction) in [
         ("comune", "asc"),
         ("comune", "desc"),
@@ -2383,7 +2374,6 @@ fn contact_score_is_stored_on_insert_and_follows_the_record() {
     assert_eq!(stored_score(&db, "strong"), Some(100));
     assert!(weak < 100);
 
-    // The score depends on what the record says, not on a campaign keyword.
     db.execute(
         "UPDATE contacts SET role='Referente bullismo' WHERE id='strong'",
         [],
@@ -2391,7 +2381,6 @@ fn contact_score_is_stored_on_insert_and_follows_the_record() {
     .unwrap();
     assert_eq!(stored_score(&db, "strong"), Some(100));
 
-    // Deliverability: a PEC address and a suspected typo score lower.
     db.execute("UPDATE contacts SET is_pec=1 WHERE id='strong'", [])
         .unwrap();
     assert_eq!(stored_score(&db, "strong"), Some(85));
@@ -2413,7 +2402,6 @@ fn contact_score_ignores_sources_and_classification_method_but_rewards_rich_spec
     setup_schema(&db).unwrap();
     seed_lead_contact(&db, "a", "utente@example.test");
     let score = stored_score(&db, "a").unwrap();
-    // Source count and classification method or confidence do not move it.
     for (sources, method, confidence) in [
         (1, "ai", 0.4),
         (5, "deterministic", 1.0),
@@ -2432,7 +2420,6 @@ fn contact_score_ignores_sources_and_classification_method_but_rewards_rich_spec
         );
     }
 
-    // Each descriptive field adds to it.
     let mut previous = score;
     for update in [
         "organization_name='Istituto Esempio'",
@@ -2448,7 +2435,6 @@ fn contact_score_ignores_sources_and_classification_method_but_rewards_rich_spec
         previous = next;
     }
 
-    // A catch-all subcategory scores below a specific one, and an empty category lowest.
     db.execute(
         "UPDATE contacts SET category='Istruzione', subcategory='Altro ente formativo'",
         [],
@@ -2482,7 +2468,6 @@ fn contact_score_ignores_sources_and_classification_method_but_rewards_rich_spec
         assert_eq!(stored_score(&db, "a"), Some(generic), "{name:?}");
     }
 
-    // Migration 64 rescores a database scored with the earlier formula.
     db.execute("UPDATE contacts SET quality_score=-1", [])
         .unwrap();
     db.execute("DELETE FROM schema_migrations WHERE version=64", [])
@@ -2503,20 +2488,17 @@ fn contact_score_rescoring_skips_unchanged_records() {
     db.execute("UPDATE contacts SET quality_score=?1", params![sentinel])
         .unwrap();
 
-    // A column the score does not read leaves the stored value alone.
     db.execute(
         "UPDATE contacts SET source_file='altro.csv' WHERE id='a'",
         [],
     )
     .unwrap();
     assert_eq!(stored_score(&db, "a"), Some(sentinel));
-    // A column it reads rescores that record only.
     db.execute("UPDATE contacts SET role='Segretario' WHERE id='a'", [])
         .unwrap();
     assert_ne!(stored_score(&db, "a"), Some(sentinel));
     assert_eq!(stored_score(&db, "b"), Some(sentinel));
 
-    // The daily refresh rewrites stale rows only, then finds nothing to do.
     assert_eq!(crate::schema::refresh_stale_scores(&db).unwrap(), 1);
     assert_eq!(stored_score(&db, "b"), Some(real));
     assert_eq!(crate::schema::refresh_stale_scores(&db).unwrap(), 0);
@@ -2527,7 +2509,6 @@ fn contact_score_refresh_runs_at_most_once_a_day() {
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
     let now = chrono::Utc::now().timestamp();
-    // The migration already refreshed the scores just now.
     assert_eq!(
         crate::schema::refresh_scores_if_due(&db, now + 60).unwrap(),
         None
@@ -2577,7 +2558,6 @@ fn contact_score_covers_bulk_inserts_and_filters_lists() {
     assert_eq!(list.contacts[0].email, "nome.cognome@example.test");
     assert_eq!(list.contacts[0].quality_score, Some(named));
 
-    // Exports use the same filter.
     let path = std::env::temp_dir().join(format!("score-{}.csv", uuid::Uuid::new_v4()));
     assert_eq!(
         crate::imports::export_contacts_to_path(&db, &filters, &path).unwrap(),
@@ -2626,7 +2606,6 @@ fn contact_quality_score_migration_backfills_from_v59_and_drops_sandbox_scores()
         .query_row("SELECT COUNT(*) FROM contacts", [], |row| row.get(0))
         .unwrap();
     assert_eq!(contacts, 1);
-    // Idempotent: a second run changes nothing.
     db.execute("DELETE FROM schema_migrations WHERE version=60", [])
         .unwrap();
     db.pragma_update(None, "user_version", 59).unwrap();
@@ -2666,7 +2645,7 @@ fn discovery_pages() -> Vec<FetchedPage> {
 
 #[test]
 fn search_discovery_migration_creates_tables_fresh_and_upgrades_from_v46() {
-    assert_eq!(LATEST_SCHEMA_VERSION, 75);
+    assert_eq!(LATEST_SCHEMA_VERSION, 76);
 
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
@@ -2688,7 +2667,6 @@ fn search_discovery_migration_creates_tables_fresh_and_upgrades_from_v46() {
         .unwrap();
     assert_eq!(runs, 0);
 
-    // Upgrade from the previous schema version preserves existing data.
     let mut upgraded = Connection::open_in_memory().unwrap();
     setup_schema(&upgraded).unwrap();
     seed_lead_contact(&upgraded, "pre-upgrade", "utente.sandbox@example.test");
@@ -2915,7 +2893,6 @@ fn lead_promotion_fills_empty_contact_fields_without_overwriting_known_ones() {
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
     seed_lead_contact(&db, "esistente", "sezione.bergamo@example.test");
-    // Known category from the AI, no ente, no place, a blank (not NULL) role.
     db.execute_batch(
         "UPDATE contacts SET organization_name=NULL, role='  ', comune=NULL, provincia=NULL,
              regione=NULL, website='https://noto.example.test', classification_method='ai',
@@ -2988,7 +2965,6 @@ fn lead_promotion_fills_empty_contact_fields_without_overwriting_known_ones() {
         (comune.as_str(), regione.as_str()),
         ("Bergamo", "Lombardia")
     );
-    // Known values stay first; a different site is appended like any import merge.
     assert!(
         website.starts_with("https://noto.example.test"),
         "{website}"
@@ -3053,7 +3029,6 @@ fn lead_promotion_keeps_known_status_and_collapses_repeated_imports() {
         subcategory: Some("Alpini".to_owned()),
         ..Default::default()
     };
-    // The same source imported twice leaves two identical leads per address.
     for _ in 0..2 {
         for email in [
             "sezione@example.test",
@@ -3121,7 +3096,6 @@ fn promoted_contact_status_migration_restores_routable_contacts() {
     );
 }
 
-/// One `source` run with one lead, as `store_source_import` writes it.
 fn insert_source_lead(
     db: &Connection,
     source_id: &str,
@@ -3191,7 +3165,6 @@ fn lead_promotion_lets_official_registries_replace_ente_code_and_place_only() {
         "sezione@example.test",
         place("Bergamo", "Bergamo"),
     );
-    // The registry changes the contact; the other source has nothing to fill.
     let stato = |run: &str| {
         list_search_leads_page(&db, run, 100, 0).unwrap().leads[0]
             .stato
@@ -3250,7 +3223,6 @@ fn lead_promotion_lets_official_registries_replace_ente_code_and_place_only() {
         "{}",
         school.7
     );
-    // Address and CAP only resolve the place: they stay in the sandbox.
     assert_eq!((school.5, school.6), (None, None));
     let section = read("sezione@example.test");
     assert_eq!(
@@ -3356,7 +3328,6 @@ fn upgrade_from_v49_drops_compliance_columns_and_per_candidate_dns_copies() {
 fn pec_migration_promotes_mx_hosts_and_drops_email_kind() {
     let mut db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
-    // Rebuild the pre-migration shape: email_kind still present.
     if !table_columns_for_test(&db, "contacts")
         .iter()
         .any(|name| name == "email_kind")
@@ -3493,7 +3464,6 @@ fn macroarea_follows_regione_on_every_write() {
 fn macroarea_migration_upgrades_from_v48_and_fixes_stored_values() {
     let mut db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
-    // Rebuild the v48 shape: a plain, writable macroarea column.
     let triggers: Vec<(String, String)> = db
         .prepare("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name LIKE 'contacts_fts_%'")
         .unwrap()
@@ -3599,7 +3569,6 @@ fn search_discovery_run_list_export_round_trip_with_fixture_html() {
     assert_eq!(list.leads[3].email, "protocollo@pec.example.test");
     assert!(list.leads[3].is_pec);
 
-    // Leads list by address; pagination caps at MAX_PAGE_SIZE.
     let first_page = list_search_leads_page(&db, &summary.run_id, 2, 0).unwrap();
     assert_eq!(first_page.limit, 2);
     assert!(!first_page.has_previous);
@@ -3612,8 +3581,6 @@ fn search_discovery_run_list_export_round_trip_with_fixture_html() {
     let clamped = list_search_leads_page(&db, &summary.run_id, 1000, 0).unwrap();
     assert_eq!(clamped.limit, 100);
 
-    // Export de-duplicates, drops PEC, sorts by lower(email) and refuses to
-    // overwrite an existing file.
     let dir = std::env::temp_dir().join(format!("discovery-export-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let target = dir.join("lead.txt");
@@ -3627,12 +3594,32 @@ fn search_discovery_run_list_export_round_trip_with_fixture_html() {
         "giulia.bianchi@example.test\ninfo@example.test\nmarco.rossi@example.test\n"
     );
     assert!(!content.contains("protocollo@pec.example.test"));
+
+    db.execute(
+        "INSERT INTO blacklist(normalized_email,source_file,imported_at)
+         VALUES('info@example.test','test-blacklist.csv',?1)",
+        params![chrono::Utc::now().to_rfc3339()],
+    )
+    .unwrap();
+    let blacklisted_target = dir.join("lead-blacklisted.txt");
+    assert_eq!(
+        crate::discovery::export_leads_txt_to_path(&db, &run_filter(), &blacklisted_target)
+            .unwrap(),
+        2
+    );
+    let blacklisted_content = std::fs::read_to_string(&blacklisted_target).unwrap();
+    assert!(!blacklisted_content.contains("info@example.test"));
+    db.execute(
+        "DELETE FROM blacklist WHERE normalized_email='info@example.test'",
+        [],
+    )
+    .unwrap();
+
     let error =
         crate::discovery::export_leads_txt_to_path(&db, &run_filter(), &target).unwrap_err();
     assert!(error.contains("esiste già"));
     std::fs::remove_dir_all(&dir).unwrap();
 
-    // Promotion copies every lead, PEC included (flagged), like a contact import.
     let promoted = crate::discovery::promote_leads_inner(&db, &run_filter()).unwrap();
     assert_eq!(promoted.added, 4);
     assert_eq!(promoted.updated, 0);
@@ -3788,7 +3775,6 @@ fn search_discovery_validate_seeds_rejects_empty_invalid_and_oversized() {
         assert!(error.contains("URL non valido"), "{seed}: {error}");
     }
 
-    // Internal addresses never reach context.dev.
     for seed in ["http://localhost:8080/contatti", "https://192.168.1.10/"] {
         let error = validate_seeds(&[seed.to_owned()]).unwrap_err();
         assert!(error.contains("non pubblico"), "{seed}: {error}");
@@ -3829,7 +3815,6 @@ fn search_discovery_run_limits_clamp_to_documented_bounds() {
 
 #[test]
 fn tauri_commands_touching_state_never_run_on_the_ui_thread() {
-    // Tauri 2 runs synchronous commands on the main thread, freezing the window.
     let pattern = regex::Regex::new(
         r"#\[tauri::command\]\s*\n(?:\s*#\[[^\n]*\]\n)*\s*(?:pub(?:\(crate\))? )?(async )?fn (\w+)",
     )
@@ -4000,7 +3985,6 @@ fn exportable_flag_follows_contacts_blacklist_and_suppressions() {
     .unwrap();
     assert_eq!(flag("utente@example.test"), 1);
 
-    // Lists and facets read the same projection.
     let page = load_contacts_page(&db, &ListFilters::default(), 100, 0, true).unwrap();
     assert_eq!(page.total, 3);
     let facet_total: usize = crate::contacts::facet_values(&db, "category")
@@ -4116,7 +4100,6 @@ fn bulk_import_trigger_suspension_restores_exportable_flags_and_fts() {
     assert_eq!(flags["noreply@example.test"], 0);
     assert_eq!(flags["utente@example.test"], 1);
 
-    // Triggers are back: later writes keep the flag and FTS current.
     db.execute(
         "UPDATE contacts SET status='invalid_syntax' WHERE id='c-2'",
         [],
@@ -4226,7 +4209,6 @@ fn post_import_derivation_updates_counts_pec_and_score_for_touched_contacts() {
         )
         .unwrap();
     assert_eq!((count, is_pec), (2, 1));
-    // The derivation's updates score the touched contacts through the triggers.
     let c1 = stored_score(&db, "c-1").expect("touched contact is scored");
     let c2 = stored_score(&db, "c-2").expect("touched contact is scored");
     assert!(
@@ -4260,7 +4242,6 @@ fn infer_field_prefers_role_columns_skips_missing_values_and_reuses_key_sets() {
         crate::parsing::infer_field(&missing_first, &keys).as_deref(),
         Some("Milano")
     );
-    // Same key set, a different sheet whose headers never match.
     let other_sheet = fields(&[("Provincia", "TO"), ("Email", "utente@example.test")]);
     assert_eq!(crate::parsing::infer_field(&other_sheet, &keys), None);
     let source_keys = ["source_url", "url"];
@@ -4274,8 +4255,6 @@ fn infer_field_prefers_role_columns_skips_missing_values_and_reuses_key_sets() {
     );
 }
 
-/// One imported contact row plus its linked candidate, as the importer stores it:
-/// `email_domain` holds the domain without its TLD.
 fn seed_linked_contact(db: &Connection, id: &str, email: &str) {
     let (local, domain, tld) = email_parts(email);
     db.execute(
@@ -4527,7 +4506,6 @@ fn upgrade_to_v56_reclassifies_superseded_deterministic_results() {
             |row| row.get(0),
         )
         .unwrap();
-    // Migration 71 carries the catalog on to 1.5.0 (AVIS domain rule).
     assert_eq!(version, "1.5.0");
 }
 
@@ -4592,7 +4570,6 @@ fn mcp_server_searches_read_only_and_lists_filter_options() {
     let notification = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
     assert!(crate::mcp::handle(&db, &notification).is_none());
 
-    // The server's own connection refuses writes.
     let dir = std::env::temp_dir().join(format!("mcp-ro-{}", new_contact_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("contatti.sqlite3");
