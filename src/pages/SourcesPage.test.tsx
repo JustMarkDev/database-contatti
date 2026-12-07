@@ -150,7 +150,7 @@ describe("SourcesPage", () => {
     await renderPage();
     expect(screen.getAllByText("304.607").length).toBeGreaterThan(0);
     expect(screen.getByText(/I tuoi contatti restano in Contatti/)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: /Siti da leggere/ }));
+    await userEvent.click(screen.getByRole("button", { name: /Siti in coda/ }));
     expect(screen.getByText("Base: Comune")).toBeInTheDocument();
     expect(screen.getByText(/Siti, non contatti/)).toBeInTheDocument();
   });
@@ -176,7 +176,7 @@ describe("SourcesPage", () => {
 
   it("toggles Google Maps", async () => {
     await renderPage();
-    await userEvent.click(screen.getByRole("button", { name: /Siti da leggere/ }));
+    await userEvent.click(screen.getByRole("button", { name: /Siti in coda/ }));
     await userEvent.click(screen.getByRole("button", { name: "Attiva" }));
     await waitFor(() =>
       expect(setContextdevSettings).toHaveBeenCalledWith({
@@ -188,7 +188,7 @@ describe("SourcesPage", () => {
 
   it("adds a manual URL to the reading queue", async () => {
     await renderPage();
-    await userEvent.click(screen.getByRole("button", { name: /Siti da leggere/ }));
+    await userEvent.click(screen.getByRole("button", { name: /Siti in coda/ }));
     const input = await screen.findByLabelText("URL del nuovo sito");
     await userEvent.type(input, "https://www.example.test/elenco");
     await userEvent.click(screen.getByRole("button", { name: "Aggiungi" }));

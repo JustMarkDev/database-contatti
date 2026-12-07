@@ -325,7 +325,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
           </div>
           <div className="header-metrics">
             <div>
-              <span>Siti da leggere</span>
+              <span>Da leggere</span>
               <strong>{pendingSites.toLocaleString("it-IT")}</strong>
             </div>
             <div>
@@ -359,7 +359,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
           )}
           onClick={() => setTab("sites")}
         >
-          Siti da leggere <span className="text-faint">{totalSites.toLocaleString("it-IT")}</span>
+          Siti in coda <span className="text-faint">{totalSites.toLocaleString("it-IT")}</span>
         </button>
       </div>
 
@@ -411,7 +411,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
               ))}
             </select>
             <span className="text-xs text-faint">
-              {filteredExplorable.length.toLocaleString("it-IT")} elenchi
+              {filteredExplorable.length.toLocaleString("it-IT")} pubblici
             </span>
           </div>
 
@@ -503,7 +503,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
               <strong className="font-semibold text-foreground">
                 {pendingSites.toLocaleString("it-IT")}
               </strong>{" "}
-              siti da leggere
+              da leggere
             </span>
             <span>
               <strong className="font-semibold text-foreground">
