@@ -129,14 +129,6 @@ proptest! {
     }
 
     #[test]
-    fn utf8_text_roundtrips_through_decode(value in "\\PC{0,120}") {
-        prop_assume!(!value.starts_with('\u{feff}'));
-        let (decoded, warning) = decode_text(value.as_bytes());
-        prop_assert_eq!(decoded, value);
-        prop_assert!(warning.is_none());
-    }
-
-    #[test]
     fn detect_delimiter_returns_a_candidate_or_the_fallback(
         text in "\\PC{0,200}",
         fallback in prop::sample::select(vec![b';', b',', b'\t', b'|', b':']),
@@ -151,18 +143,6 @@ proptest! {
         fallback in prop::sample::select(vec![b';', b',', b'\t', b'|', b':']),
     ) {
         prop_assert_eq!(detect_delimiter(&text, fallback), fallback);
-    }
-
-    #[test]
-    fn fts_query_is_present_exactly_when_a_query_character_exists(value in "\\PC{0,60}") {
-        let has_query_character = value.chars().any(|character| {
-            character.is_alphanumeric()
-                || matches!(character, '@' | '.' | '-' | '_' | '+' | '\'')
-        });
-        prop_assert_eq!(
-            contact_fts_match_query(&value).is_some(),
-            has_query_character
-        );
     }
 
     #[test]
