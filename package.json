@@ -19,6 +19,7 @@
     "test": "bun run test:js && bun run test:rust",
     "test:js": "vp test run",
     "test:rust": "cargo nextest run --manifest-path src-tauri/Cargo.toml --locked",
+    "test:e2e": "bash e2e/ardia/run.sh",
     "test:corpus": "cargo test --release --manifest-path src-tauri/Cargo.toml corpus_extraction_matches_committed_baseline -- --ignored --nocapture",
     "test:cascade": "cargo test --release --manifest-path src-tauri/Cargo.toml cascade_jev_luna_live_benchmark -- --ignored --nocapture --test-threads=1",
     "test:performance": "cargo test --release --locked --manifest-path src-tauri/Cargo.toml app_performance_ -- --ignored --nocapture --test-threads=1",

@@ -812,6 +812,8 @@ mod benchmark_tests;
 #[cfg(test)]
 mod cascade_live_benchmark;
 #[cfg(test)]
+mod property_tests;
+#[cfg(test)]
 mod tests_corpus;
 #[cfg(test)]
 mod tests_features;
@@ -821,6 +823,20 @@ mod tests_performance;
 mod tests_schema;
 #[cfg(windows)]
 mod updater;
+
+/// Exercises the delimited import parser from the cargo-fuzz target.
+/// Enabled only by the `fuzzing` feature so the app build is unchanged.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_parse_delimited(bytes: &[u8]) {
+    let file = ImportFile {
+        name: "fuzz.csv".to_owned(),
+        relative_path: "fuzz.csv".to_owned(),
+        bytes: bytes.to_vec(),
+        path: None,
+    };
+    let _ = parsing::parse_delimited_with_quoting(&file, b';', true);
+}
 
 pub fn run() {
     let builder = tauri::Builder::default()
