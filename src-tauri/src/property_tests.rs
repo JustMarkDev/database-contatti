@@ -1,7 +1,7 @@
 use crate::contacts::{contact_fts_match_query, filter_where};
 use crate::parsing::{
-    canonicalize_email, clean_email, decode_text, detect_delimiter, email_comparison_key,
-    email_parts, normalize_key, parse_delimited_with_quoting,
+    canonicalize_email, clean_email, detect_delimiter, email_comparison_key, email_parts,
+    normalize_key, parse_delimited_with_quoting,
 };
 use crate::{FieldFilter, ImportFile, ListFilters};
 use proptest::prelude::*;
