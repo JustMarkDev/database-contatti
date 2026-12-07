@@ -44,3 +44,6 @@ opencode.local.json
 *.sqlite3.pre-restore
 *.diff.sql
 new-emails.diff
+
+# contact corpus moved out of data/
+/corpus/
