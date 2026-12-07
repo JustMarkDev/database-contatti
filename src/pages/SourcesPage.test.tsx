@@ -10,9 +10,9 @@ const {
   exploreSeeds,
   findSeedSites,
   getContextdevSettings,
+  getSourceTotals,
   listLeadDirectories,
   listSeedLists,
-  listSubcategoryCoverage,
   setContextdevSettings,
   confirmDialog,
   toastSuccess,
@@ -22,9 +22,9 @@ const {
   exploreSeeds: vi.fn(),
   findSeedSites: vi.fn(),
   getContextdevSettings: vi.fn(),
+  getSourceTotals: vi.fn(),
   listLeadDirectories: vi.fn(),
   listSeedLists: vi.fn(),
-  listSubcategoryCoverage: vi.fn(),
   setContextdevSettings: vi.fn(),
   confirmDialog: vi.fn(),
   toastSuccess: vi.fn(),
@@ -36,9 +36,9 @@ vi.mock("../api/search", () => ({
   exploreSeeds,
   findSeedSites,
   getContextdevSettings,
+  getSourceTotals,
   listLeadDirectories,
   listSeedLists,
-  listSubcategoryCoverage,
   setContextdevSettings,
 }));
 vi.mock("../components/ui/confirm-dialog", () => ({ confirmDialog }));
@@ -99,20 +99,7 @@ beforeEach(() => {
       to_verify: 0,
     },
   ]);
-  listSubcategoryCoverage.mockResolvedValue([
-    {
-      category: "Associazioni",
-      subcategory: "CAI",
-      sites: 10,
-      pending: 4,
-      crawled: 5,
-      failed: 1,
-      to_verify: 0,
-      leads: 8,
-      new_leads: 3,
-      credits: 20,
-    },
-  ]);
+  getSourceTotals.mockResolvedValue({ sites: 10, pending: 4, leads: 8 });
   getContextdevSettings.mockResolvedValue(settings);
   setContextdevSettings.mockResolvedValue({ ...settings, maps_enabled: true });
   exploreDirectory.mockResolvedValue({

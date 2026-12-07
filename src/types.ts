@@ -189,6 +189,11 @@ export type SearchRunView = {
   error: string | null;
   created_at: string;
 };
+export type SourceTotals = {
+  sites: number;
+  pending: number;
+  leads: number;
+};
 export type SeedListView = {
   list_name: string;
   total: number;

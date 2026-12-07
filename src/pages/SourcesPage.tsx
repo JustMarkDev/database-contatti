@@ -5,9 +5,9 @@ import {
   exploreSeeds,
   findSeedSites,
   getContextdevSettings,
+  getSourceTotals,
   listLeadDirectories,
   listSeedLists,
-  listSubcategoryCoverage,
   setContextdevSettings,
 } from "../api/search";
 import { Badge } from "../components/ui/badge";
@@ -25,7 +25,7 @@ import type {
   CrawlProgress,
   LeadDirectory,
   SeedListView,
-  SubcategoryCoverage,
+  SourceTotals,
 } from "../types";
 
 const MANUAL_LIST = "Siti aggiunti";
@@ -96,7 +96,7 @@ function SectionCard({
 export function SourcesPage({ active, onNavigateSearch }: Props) {
   const [directories, setDirectories] = useState<LeadDirectory[] | null>(null);
   const [seedLists, setSeedLists] = useState<SeedListView[]>([]);
-  const [coverage, setCoverage] = useState<SubcategoryCoverage[]>([]);
+  const [totals, setTotals] = useState<SourceTotals | null>(null);
   const [settings, setSettings] = useState<ContextDevSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
@@ -117,14 +117,14 @@ export function SourcesPage({ active, onNavigateSearch }: Props) {
     void Promise.all([
       listLeadDirectories(),
       listSeedLists(),
-      listSubcategoryCoverage(null),
+      getSourceTotals(),
       getContextdevSettings(),
     ])
-      .then(([nextDirectories, nextSeedLists, nextCoverage, nextSettings]) => {
+      .then(([nextDirectories, nextSeedLists, nextTotals, nextSettings]) => {
         if (!mounted) return;
         setDirectories(nextDirectories);
         setSeedLists(nextSeedLists);
-        setCoverage(nextCoverage);
+        setTotals(nextTotals);
         setSettings(nextSettings);
       })
       .catch((error) => {
@@ -167,9 +167,9 @@ export function SourcesPage({ active, onNavigateSearch }: Props) {
   });
   const seedByName = new Map(seedLists.map((row) => [row.list_name, row]));
   const manual = seedLists.find((row) => row.list_name === MANUAL_LIST);
-  const totalSites = coverage.reduce((total, row) => total + row.sites, 0);
-  const pendingSites = coverage.reduce((total, row) => total + row.pending, 0);
-  const totalLeads = coverage.reduce((total, row) => total + row.leads, 0);
+  const totalSites = totals?.sites ?? 0;
+  const pendingSites = totals?.pending ?? 0;
+  const totalLeads = totals?.leads ?? 0;
 
   async function perform(label: string, action: () => Promise<string>) {
     setBusy(label);
@@ -308,22 +308,23 @@ export function SourcesPage({ active, onNavigateSearch }: Props) {
 
       <div className="flex flex-wrap items-center gap-x-5 gap-y-1 px-5 pb-3 text-xs text-muted-foreground">
         <span>
-          <strong className="font-semibold text-foreground">
-            {importable.length + explorable.length}
-          </strong>{" "}
-          elenchi
+          <strong className="font-semibold text-foreground">{importable.length}</strong> importabili
+        </span>
+        <span>
+          <strong className="font-semibold text-foreground">{explorable.length}</strong> da
+          esplorare
         </span>
         <span>
           <strong className="font-semibold text-foreground">
             {totalSites.toLocaleString("it-IT")}
           </strong>{" "}
-          siti da leggere
+          siti distinti
         </span>
         <span>
           <strong className="font-semibold text-foreground">
             {totalLeads.toLocaleString("it-IT")}
           </strong>{" "}
-          indirizzi trovati
+          lead in area di prova
         </span>
         <span className="ml-auto">3 canali di scoperta</span>
       </div>
@@ -353,7 +354,7 @@ export function SourcesPage({ active, onNavigateSearch }: Props) {
           ))}
         </select>
         <span className="text-xs text-faint">
-          {filteredExplorable.length.toLocaleString("it-IT")} fonti
+          {filteredExplorable.length.toLocaleString("it-IT")} da esplorare
         </span>
       </div>
 

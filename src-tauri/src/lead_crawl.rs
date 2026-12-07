@@ -284,6 +284,38 @@ pub(crate) fn subcategory_coverage(
         .collect())
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct SourceTotals {
+    pub(crate) sites: i64,
+    pub(crate) pending: i64,
+    pub(crate) leads: i64,
+}
+
+pub(crate) fn source_totals_for(db: &Connection) -> Result<SourceTotals, String> {
+    let (sites, pending) = db
+        .query_row(
+            "SELECT COUNT(DISTINCT CASE WHEN url IS NOT NULL THEN host END),
+                    COUNT(DISTINCT CASE WHEN url IS NOT NULL AND status='pending' THEN host END)
+             FROM search_seeds",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| error.to_string())?;
+    let leads = db
+        .query_row("SELECT COUNT(*) FROM search_leads", [], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    Ok(SourceTotals {
+        sites,
+        pending,
+        leads,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn source_totals(app: tauri::AppHandle) -> Result<SourceTotals, String> {
+    crate::database::blocking(move || source_totals_for(&*open_db(&app)?)).await
+}
+
 #[tauri::command]
 pub(crate) async fn list_subcategory_coverage(
     app: tauri::AppHandle,
@@ -1865,6 +1897,50 @@ mod tests {
         };
         assert_eq!(row(&cut), ("failed".to_owned(), 1));
         assert_eq!(row(&done).0, "completed");
+    }
+
+    #[test]
+    fn source_totals_counts_distinct_hosts_and_sandbox_leads() {
+        let db = Connection::open_in_memory().unwrap();
+        setup_schema(&db).unwrap();
+        let now = "2026-10-01T00:00:00Z";
+        let seed = |url: &str| SeedRow {
+            url: Some(url.to_owned()),
+            name: None,
+            context: LeadContext::default(),
+        };
+        insert_seeds(
+            &db,
+            "Lista A",
+            &[seed("https://a.test/"), seed("https://b.test/")],
+            now,
+        )
+        .unwrap();
+        insert_seeds(
+            &db,
+            "Lista B",
+            &[seed("https://a.test/"), seed("https://c.test/")],
+            now,
+        )
+        .unwrap();
+        let record = RunRecord {
+            kind: "crawl",
+            query_text: "test",
+            source_id: None,
+            seed_count: 1,
+            now,
+        };
+        let run = create_run(&db, &record, "completed").unwrap();
+        db.execute(
+            "INSERT INTO search_leads(id,run_id,email,email_comparison_key,retrieved_at,category)
+             VALUES('l1',?1,'a@a.test','a@a.test',?2,'Istruzione')",
+            params![run, now],
+        )
+        .unwrap();
+        let totals = source_totals_for(&db).unwrap();
+        assert_eq!(totals.sites, 3);
+        assert_eq!(totals.pending, 3);
+        assert_eq!(totals.leads, 1);
     }
 
     use super::*;
