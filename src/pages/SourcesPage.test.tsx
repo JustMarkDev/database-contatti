@@ -98,6 +98,15 @@ beforeEach(() => {
       without_site: 3,
       to_verify: 0,
     },
+    {
+      list_name: "Base: Comune",
+      total: 120,
+      pending: 100,
+      crawled: 20,
+      failed: 1,
+      without_site: 0,
+      to_verify: 0,
+    },
   ]);
   getSourceTotals.mockResolvedValue({ sites: 10, pending: 4, leads: 8 });
   getContextdevSettings.mockResolvedValue(settings);
@@ -124,15 +133,25 @@ beforeEach(() => {
 afterEach(cleanup);
 
 async function renderPage() {
-  render(<SourcesPage active={true} onNavigateSearch={vi.fn()} />);
+  render(<SourcesPage active={true} onNavigateSearch={vi.fn()} databaseTotal={304607} />);
   await screen.findByText("AVIS: tutte le sedi in Italia");
 }
 
 describe("SourcesPage", () => {
   it("renders nothing while inactive", () => {
-    const { container } = render(<SourcesPage active={false} onNavigateSearch={vi.fn()} />);
+    const { container } = render(
+      <SourcesPage active={false} onNavigateSearch={vi.fn()} databaseTotal={304607} />,
+    );
     expect(container).toBeEmptyDOMElement();
     expect(listLeadDirectories).not.toHaveBeenCalled();
+  });
+
+  it("separates the archive, the catalog, and the reading queue", async () => {
+    await renderPage();
+    expect(screen.getAllByText("304.607").length).toBeGreaterThan(0);
+    expect(screen.getByText(/Fonti, coda e archivio sono tre cose diverse/)).toBeInTheDocument();
+    expect(screen.getByText("Base: Comune")).toBeInTheDocument();
+    expect(screen.getAllByText("Mai letto").length).toBeGreaterThan(0);
   });
 
   it("imports a structured directory without a confirmation", async () => {

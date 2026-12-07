@@ -34,6 +34,7 @@ const MAX_SITES_TO_FIND = 200;
 type Props = {
   active: boolean;
   onNavigateSearch: () => void;
+  databaseTotal: number;
 };
 
 function coverageLabel(entry: LeadDirectory) {
@@ -93,7 +94,7 @@ function SectionCard({
   );
 }
 
-export function SourcesPage({ active, onNavigateSearch }: Props) {
+export function SourcesPage({ active, onNavigateSearch, databaseTotal }: Props) {
   const [directories, setDirectories] = useState<LeadDirectory[] | null>(null);
   const [seedLists, setSeedLists] = useState<SeedListView[]>([]);
   const [totals, setTotals] = useState<SourceTotals | null>(null);
@@ -105,6 +106,7 @@ export function SourcesPage({ active, onNavigateSearch }: Props) {
   const [urlFormOpen, setUrlFormOpen] = useState(false);
   const [sourceQuery, setSourceQuery] = useState("");
   const [sourceCategory, setSourceCategory] = useState("");
+  const [showAllQueued, setShowAllQueued] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -167,6 +169,11 @@ export function SourcesPage({ active, onNavigateSearch }: Props) {
   });
   const seedByName = new Map(seedLists.map((row) => [row.list_name, row]));
   const manual = seedLists.find((row) => row.list_name === MANUAL_LIST);
+  const catalogNames = new Set(explorable.map((entry) => entry.name));
+  const queuedSeedLists = seedLists
+    .filter((row) => row.list_name !== MANUAL_LIST && !catalogNames.has(row.list_name))
+    .sort((left, right) => right.total - left.total);
+  const visibleQueued = showAllQueued ? queuedSeedLists : queuedSeedLists.slice(0, 8);
   const totalSites = totals?.sites ?? 0;
   const pendingSites = totals?.pending ?? 0;
   const totalLeads = totals?.leads ?? 0;
@@ -241,6 +248,30 @@ export function SourcesPage({ active, onNavigateSearch }: Props) {
         maxCredits: settings?.max_credits_per_run ?? 0,
       });
       return `${summary.lead_count.toLocaleString("it-IT")} indirizzi, ${summary.page_count.toLocaleString("it-IT")} pagine lette`;
+    });
+  }
+
+  async function readSeedList(list: SeedListView) {
+    if (!list.pending) return;
+    const { pagesPerSite, schoolPdfs } = loadExplorePrefs();
+    const confirmed = await confirmDialog({
+      title: `Leggere la lista ${list.list_name}?`,
+      description: `${list.pending.toLocaleString("it-IT")} siti di questa lista sono ancora da leggere. L'app ne legge una parte e salva gli indirizzi trovati.`,
+      actionLabel: "Leggi",
+    });
+    if (!confirmed) return;
+    void perform(`Leggo ${list.list_name}`, async () => {
+      const summary = await exploreSeeds({
+        listName: list.list_name,
+        category: null,
+        subcategory: null,
+        regione: null,
+        limit: 50,
+        maxPages: pagesPerSite,
+        maxPdfs: schoolPdfs,
+        maxCredits: settings?.max_credits_per_run ?? 0,
+      });
+      return `${list.list_name}: ${summary.lead_count.toLocaleString("it-IT")} indirizzi, ${summary.page_count.toLocaleString("it-IT")} pagine lette`;
     });
   }
 
@@ -326,7 +357,25 @@ export function SourcesPage({ active, onNavigateSearch }: Props) {
           </strong>{" "}
           lead in area di prova
         </span>
+        <span>
+          <strong className="font-semibold text-foreground">
+            {databaseTotal.toLocaleString("it-IT")}
+          </strong>{" "}
+          contatti in archivio
+        </span>
         <span className="ml-auto">3 canali di scoperta</span>
+      </div>
+
+      <div className="px-5 pb-3">
+        <p className="m-0 rounded-lg border border-border-soft bg-surface p-3 text-xs leading-relaxed text-muted-foreground">
+          <strong className="font-semibold text-foreground">
+            Fonti, coda e archivio sono tre cose diverse.
+          </strong>{" "}
+          Le fonti dicono dove cercare, i siti sono i domini in coda di lettura, i contatti sono
+          quelli già importati ({databaseTotal.toLocaleString("it-IT")}). Un elenco può risultare
+          «Mai letto» anche se i suoi contatti sono già in archivio: lo stato qui riguarda la
+          ricerca, non l'importazione.
+        </p>
       </div>
 
       <div className="flex flex-wrap items-center gap-2 px-5 pb-3">
@@ -444,8 +493,8 @@ export function SourcesPage({ active, onNavigateSearch }: Props) {
             </SectionCard>
 
             <SectionCard
-              title="Elenchi da esplorare"
-              note="pagine pubbliche da leggere con context.dev"
+              title="Catalogo elenchi pubblici"
+              note="fonti disponibili, non la coda di lettura"
             >
               {filteredExplorable.length === 0 ? (
                 <p className="px-4 py-4 text-xs text-muted-foreground">
@@ -497,11 +546,68 @@ export function SourcesPage({ active, onNavigateSearch }: Props) {
               )}
             </SectionCard>
 
-            <SectionCard title="Siti da leggere" note="domini già noti all'app">
+            <SectionCard
+              title="Liste già in coda"
+              note="seed da importazioni o ricerche precedenti"
+            >
+              {queuedSeedLists.length === 0 ? (
+                <p className="px-4 py-4 text-xs text-muted-foreground">
+                  Nessuna lista fuori dal catalogo.
+                </p>
+              ) : (
+                <>
+                  {visibleQueued.map((list) => (
+                    <SourceRow
+                      key={list.list_name}
+                      title={list.list_name}
+                      type={{ label: "Coda" }}
+                      description="Siti già noti, in attesa di essere letti."
+                      coverage="—"
+                      status={`${list.total.toLocaleString("it-IT")} siti · ${list.pending.toLocaleString("it-IT")} da leggere${
+                        list.failed
+                          ? ` · ${list.failed.toLocaleString("it-IT")} non raggiungibili`
+                          : ""
+                      }${list.to_verify ? ` · ${list.to_verify.toLocaleString("it-IT")} da verificare` : ""}`}
+                      action={
+                        list.pending > 0 ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => void readSeedList(list)}
+                            disabled={busy !== null}
+                          >
+                            Leggi
+                          </Button>
+                        ) : (
+                          <Badge variant="outline">Letta</Badge>
+                        )
+                      }
+                    />
+                  ))}
+                  {queuedSeedLists.length > 8 && (
+                    <div className="px-4 py-3">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setShowAllQueued((value) => !value)}
+                      >
+                        {showAllQueued
+                          ? "Mostra solo le prime"
+                          : `Mostra tutte (${queuedSeedLists.length})`}
+                      </Button>
+                    </div>
+                  )}
+                </>
+              )}
+            </SectionCard>
+
+            <SectionCard title="Siti da leggere" note="domini unici, non contatti">
               <SourceRow
                 title="Siti in coda"
                 type={{ label: "Siti" }}
-                description="Tutti i siti aggiunti dagli elenchi, dalle ricerche e dai contatti."
+                description="Domini unici già noti, in attesa di lettura. Non sono i contatti in archivio."
                 coverage="Tutta Italia"
                 status={`${totalSites.toLocaleString("it-IT")} noti · ${pendingSites.toLocaleString("it-IT")} da leggere`}
                 action={

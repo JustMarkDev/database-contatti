@@ -365,6 +365,7 @@ export default function App() {
                 <SourcesPage
                   active={activePage === "sources"}
                   onNavigateSearch={() => activatePage("search")}
+                  databaseTotal={databaseTotal}
                 />
               </Suspense>
             )}
