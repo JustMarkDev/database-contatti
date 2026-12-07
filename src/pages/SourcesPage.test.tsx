@@ -133,14 +133,14 @@ beforeEach(() => {
 afterEach(cleanup);
 
 async function renderPage() {
-  render(<SourcesPage active={true} onNavigateSearch={vi.fn()} databaseTotal={304607} />);
+  render(<SourcesPage active={true} onBack={vi.fn()} databaseTotal={304607} />);
   await screen.findByText("AVIS: tutte le sedi in Italia");
 }
 
 describe("SourcesPage", () => {
   it("renders nothing while inactive", () => {
     const { container } = render(
-      <SourcesPage active={false} onNavigateSearch={vi.fn()} databaseTotal={304607} />,
+      <SourcesPage active={false} onBack={vi.fn()} databaseTotal={304607} />,
     );
     expect(container).toBeEmptyDOMElement();
     expect(listLeadDirectories).not.toHaveBeenCalled();
@@ -149,9 +149,10 @@ describe("SourcesPage", () => {
   it("separates the archive, the catalog, and the reading queue", async () => {
     await renderPage();
     expect(screen.getAllByText("304.607").length).toBeGreaterThan(0);
-    expect(screen.getByText(/Fonti, coda e archivio sono tre cose diverse/)).toBeInTheDocument();
+    expect(screen.getByText(/I tuoi contatti restano in Contatti/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Siti da leggere/ }));
     expect(screen.getByText("Base: Comune")).toBeInTheDocument();
-    expect(screen.getAllByText("Mai letto").length).toBeGreaterThan(0);
+    expect(screen.getByText(/Siti, non contatti/)).toBeInTheDocument();
   });
 
   it("imports a structured directory without a confirmation", async () => {
@@ -175,6 +176,7 @@ describe("SourcesPage", () => {
 
   it("toggles Google Maps", async () => {
     await renderPage();
+    await userEvent.click(screen.getByRole("button", { name: /Siti da leggere/ }));
     await userEvent.click(screen.getByRole("button", { name: "Attiva" }));
     await waitFor(() =>
       expect(setContextdevSettings).toHaveBeenCalledWith({
@@ -186,10 +188,10 @@ describe("SourcesPage", () => {
 
   it("adds a manual URL to the reading queue", async () => {
     await renderPage();
-    await userEvent.click(screen.getByRole("button", { name: "Aggiungi fonte" }));
-    const input = await screen.findByLabelText("URL della nuova fonte");
+    await userEvent.click(screen.getByRole("button", { name: /Siti da leggere/ }));
+    const input = await screen.findByLabelText("URL del nuovo sito");
     await userEvent.type(input, "https://www.example.test/elenco");
-    await userEvent.click(screen.getAllByRole("button", { name: "Aggiungi URL" })[0]);
+    await userEvent.click(screen.getByRole("button", { name: "Aggiungi" }));
     await waitFor(() =>
       expect(addSeedUrls).toHaveBeenCalledWith(
         "Siti aggiunti",
@@ -202,11 +204,11 @@ describe("SourcesPage", () => {
 
   it("filters the explorable sources by text and category", async () => {
     await renderPage();
-    await userEvent.type(screen.getByLabelText("Cerca una fonte"), "caritas");
+    await userEvent.type(screen.getByLabelText("Cerca un elenco"), "caritas");
     expect(screen.getByText("Caritas diocesane")).toBeInTheDocument();
     expect(screen.queryByText("CAI: sezioni e sottosezioni")).not.toBeInTheDocument();
-    await userEvent.clear(screen.getByLabelText("Cerca una fonte"));
-    await userEvent.selectOptions(screen.getByLabelText("Categoria della fonte"), "Associazioni");
+    await userEvent.clear(screen.getByLabelText("Cerca un elenco"));
+    await userEvent.selectOptions(screen.getByLabelText("Categoria dell'elenco"), "Associazioni");
     expect(screen.getByText("CAI: sezioni e sottosezioni")).toBeInTheDocument();
     expect(screen.queryByText("Caritas diocesane")).not.toBeInTheDocument();
   });

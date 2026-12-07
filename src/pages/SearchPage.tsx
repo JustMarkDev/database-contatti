@@ -37,6 +37,7 @@ import {
 import { loadExplorePrefs } from "../features/explorePrefs";
 import { platform } from "../platform";
 import { cn } from "../lib/utils";
+import { SourcesPage } from "./SourcesPage";
 import type {
   ContextDevSettings,
   CrawlProgress,
@@ -394,10 +395,12 @@ function ChatBubble({
 
 type Props = {
   active: boolean;
+  databaseTotal: number;
   onContactsChanged: () => void;
+  onOpenContacts?: () => void;
 };
 
-export function SearchPage({ active, onContactsChanged }: Props) {
+export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenContacts }: Props) {
   const [filters, setFilters] = useState<LeadFilters>(emptyLeadFilters);
   const [searchText, setSearchText] = useState("");
   const [options, setOptions] = useState<LeadFilterOptions>(emptyOptions);
@@ -413,6 +416,7 @@ export function SearchPage({ active, onContactsChanged }: Props) {
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<CrawlProgress | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [view, setView] = useState<"search" | "sources">("search");
 
   const [chatInput, setChatInput] = useState("");
   const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
@@ -822,6 +826,17 @@ export function SearchPage({ active, onContactsChanged }: Props) {
 
   if (!active) return null;
 
+  if (view === "sources") {
+    return (
+      <SourcesPage
+        active={active}
+        databaseTotal={databaseTotal}
+        onBack={() => setView("search")}
+        onOpenContacts={onOpenContacts}
+      />
+    );
+  }
+
   return (
     <section className="content-island" aria-label="Cerca lead">
       <div className="island-section island-section-header">
@@ -838,6 +853,10 @@ export function SearchPage({ active, onContactsChanged }: Props) {
               <span>Lead filtrati</span>
               <strong>{total.toLocaleString("it-IT")}</strong>
             </div>
+            <Button type="button" variant="outline" size="sm" onClick={() => setView("sources")}>
+              <Icon name="folder" size={16} className="size-4" />
+              Da dove cerco
+            </Button>
             <Button
               onClick={() => void addToDatabase()}
               disabled={working || promoting || total === 0}

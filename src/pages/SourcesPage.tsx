@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   addSeedUrls,
   exploreDirectory,
@@ -20,6 +20,7 @@ import { toast } from "../components/ui/toast";
 import { Icon } from "../components/Icon";
 import { loadExplorePrefs } from "../features/explorePrefs";
 import { platform } from "../platform";
+import { cn } from "../lib/utils";
 import type {
   ContextDevSettings,
   CrawlProgress,
@@ -33,8 +34,9 @@ const MAX_SITES_TO_FIND = 200;
 
 type Props = {
   active: boolean;
-  onNavigateSearch: () => void;
   databaseTotal: number;
+  onBack: () => void;
+  onOpenContacts?: () => void;
 };
 
 function coverageLabel(entry: LeadDirectory) {
@@ -57,7 +59,7 @@ function SourceRow({
   action: ReactNode;
 }) {
   return (
-    <div className="grid gap-3 border-b border-border-soft px-4 py-3 last:border-b-0 md:grid-cols-[minmax(0,1fr)_130px_170px_auto] md:items-center">
+    <div className="grid gap-3 border-b border-border-soft px-4 py-3 last:border-b-0 md:grid-cols-[minmax(0,1fr)_120px_150px_auto] md:items-center">
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2">
           <strong className="text-[13px] font-semibold">{title}</strong>
@@ -94,28 +96,25 @@ function SectionCard({
   );
 }
 
-export function SourcesPage({ active, onNavigateSearch, databaseTotal }: Props) {
+export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: Props) {
   const [directories, setDirectories] = useState<LeadDirectory[] | null>(null);
   const [seedLists, setSeedLists] = useState<SeedListView[]>([]);
   const [totals, setTotals] = useState<SourceTotals | null>(null);
   const [settings, setSettings] = useState<ContextDevSettings | null>(null);
-  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<CrawlProgress | null>(null);
   const [urlDraft, setUrlDraft] = useState("");
-  const [urlFormOpen, setUrlFormOpen] = useState(false);
   const [sourceQuery, setSourceQuery] = useState("");
   const [sourceCategory, setSourceCategory] = useState("");
   const [showAllQueued, setShowAllQueued] = useState(false);
+  const [tab, setTab] = useState<"lists" | "sites">("lists");
   const [refreshKey, setRefreshKey] = useState(0);
-  const urlInputRef = useRef<HTMLInputElement | null>(null);
 
   const refresh = useCallback(() => setRefreshKey((value) => value + 1), []);
 
   useEffect(() => {
     if (!active) return;
     let mounted = true;
-    setLoading(true);
     void Promise.all([
       listLeadDirectories(),
       listSeedLists(),
@@ -131,9 +130,6 @@ export function SourcesPage({ active, onNavigateSearch, databaseTotal }: Props) 
       })
       .catch((error) => {
         if (mounted) toast.error(String(error));
-      })
-      .finally(() => {
-        if (mounted) setLoading(false);
       });
     return () => {
       mounted = false;
@@ -176,7 +172,6 @@ export function SourcesPage({ active, onNavigateSearch, databaseTotal }: Props) 
   const visibleQueued = showAllQueued ? queuedSeedLists : queuedSeedLists.slice(0, 8);
   const totalSites = totals?.sites ?? 0;
   const pendingSites = totals?.pending ?? 0;
-  const totalLeads = totals?.leads ?? 0;
 
   async function perform(label: string, action: () => Promise<string>) {
     setBusy(label);
@@ -201,13 +196,13 @@ export function SourcesPage({ active, onNavigateSearch, databaseTotal }: Props) 
 
   async function exploreSource(entry: LeadDirectory) {
     const confirmed = await confirmDialog({
-      title: `Esplorare ${entry.name}?`,
+      title: `Cercare in ${entry.name}?`,
       description:
         "L'app leggerà le pagine pubbliche dell'elenco e aggiungerà i siti trovati a quelli da leggere. Usa context.dev.",
-      actionLabel: "Esplora",
+      actionLabel: "Cerca",
     });
     if (!confirmed) return;
-    void perform(`Esploro ${entry.name}`, async () => {
+    void perform(`Cerco in ${entry.name}`, async () => {
       const summary = await exploreDirectory({ sourceId: entry.id });
       return `${entry.name}: ${summary.page_count.toLocaleString("it-IT")} pagine lette, ${summary.lead_count.toLocaleString("it-IT")} indirizzi`;
     });
@@ -285,7 +280,6 @@ export function SourcesPage({ active, onNavigateSearch, databaseTotal }: Props) 
     try {
       const added = await addSeedUrls(MANUAL_LIST, [url], null, null);
       setUrlDraft("");
-      setUrlFormOpen(false);
       toast.success(added === 1 ? "Sito aggiunto ai siti da leggere." : "Nessun indirizzo valido.");
       refresh();
     } catch (error) {
@@ -310,134 +304,67 @@ export function SourcesPage({ active, onNavigateSearch, databaseTotal }: Props) 
 
   if (!active) return null;
 
+  const counts = importable.length + explorable.length;
+
   return (
-    <section className="content-island" aria-label="Fonti">
+    <section className="content-island" aria-label="Da dove cerco">
       <div className="island-section island-section-header">
         <header className="topbar">
           <div>
-            <h1>Fonti</h1>
+            <button
+              type="button"
+              className="mb-1 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
+              onClick={onBack}
+            >
+              ← Cerca lead
+            </button>
+            <h1>Da dove cerco</h1>
             <p className="topbar-description">
-              Elenchi, siti e canali che l'assistente può usare. Le fonti nuove aggiunte al codice
-              compaiono qui automaticamente.
+              Elenchi e siti che l'assistente può usare. I tuoi contatti restano in Contatti.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => {
-                setUrlFormOpen((value) => !value);
-                window.setTimeout(() => urlInputRef.current?.focus(), 0);
-              }}
-            >
-              <Icon name="plus" size={16} className="size-4" />
-              Aggiungi fonte
-            </Button>
+          <div className="header-metrics">
+            <div>
+              <span>Siti da leggere</span>
+              <strong>{pendingSites.toLocaleString("it-IT")}</strong>
+            </div>
+            <div>
+              <span>Contatti</span>
+              <strong>{databaseTotal.toLocaleString("it-IT")}</strong>
+            </div>
           </div>
         </header>
       </div>
 
-      <div className="flex flex-wrap items-center gap-x-5 gap-y-1 px-5 pb-3 text-xs text-muted-foreground">
-        <span>
-          <strong className="font-semibold text-foreground">{importable.length}</strong> importabili
-        </span>
-        <span>
-          <strong className="font-semibold text-foreground">{explorable.length}</strong> da
-          esplorare
-        </span>
-        <span>
-          <strong className="font-semibold text-foreground">
-            {totalSites.toLocaleString("it-IT")}
-          </strong>{" "}
-          siti distinti
-        </span>
-        <span>
-          <strong className="font-semibold text-foreground">
-            {totalLeads.toLocaleString("it-IT")}
-          </strong>{" "}
-          lead in area di prova
-        </span>
-        <span>
-          <strong className="font-semibold text-foreground">
-            {databaseTotal.toLocaleString("it-IT")}
-          </strong>{" "}
-          contatti in archivio
-        </span>
-        <span className="ml-auto">3 canali di scoperta</span>
-      </div>
-
-      <div className="px-5 pb-3">
-        <p className="m-0 rounded-lg border border-border-soft bg-surface p-3 text-xs leading-relaxed text-muted-foreground">
-          <strong className="font-semibold text-foreground">
-            Fonti, coda e archivio sono tre cose diverse.
-          </strong>{" "}
-          Le fonti dicono dove cercare, i siti sono i domini in coda di lettura, i contatti sono
-          quelli già importati ({databaseTotal.toLocaleString("it-IT")}). Un elenco può risultare
-          «Mai letto» anche se i suoi contatti sono già in archivio: lo stato qui riguarda la
-          ricerca, non l'importazione.
-        </p>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2 px-5 pb-3">
-        <div className="search-field">
-          <Icon name="search" size={16} className="search-field-icon" />
-          <Input
-            className="pl-9"
-            value={sourceQuery}
-            onChange={(event) => setSourceQuery(event.currentTarget.value)}
-            placeholder="Cerca una fonte per nome, ente o categoria…"
-            aria-label="Cerca una fonte"
-          />
-        </div>
-        <select
-          className="h-8 rounded-lg border border-input bg-field px-2 text-xs text-foreground outline-none focus-visible:border-ring"
-          value={sourceCategory}
-          onChange={(event) => setSourceCategory(event.currentTarget.value)}
-          aria-label="Categoria della fonte"
+      <div className="flex gap-1 border-b border-border-soft px-5">
+        <button
+          type="button"
+          className={cn(
+            "border-b-2 px-3 py-2 text-xs font-semibold",
+            tab === "lists"
+              ? "border-brand text-foreground"
+              : "border-transparent text-muted-foreground hover:text-foreground",
+          )}
+          onClick={() => setTab("lists")}
         >
-          <option value="">Tutte le categorie</option>
-          {categories.map((category) => (
-            <option key={category} value={category}>
-              {category}
-            </option>
-          ))}
-        </select>
-        <span className="text-xs text-faint">
-          {filteredExplorable.length.toLocaleString("it-IT")} da esplorare
-        </span>
+          Elenchi <span className="text-faint">{counts.toLocaleString("it-IT")}</span>
+        </button>
+        <button
+          type="button"
+          className={cn(
+            "border-b-2 px-3 py-2 text-xs font-semibold",
+            tab === "sites"
+              ? "border-brand text-foreground"
+              : "border-transparent text-muted-foreground hover:text-foreground",
+          )}
+          onClick={() => setTab("sites")}
+        >
+          Siti da leggere <span className="text-faint">{totalSites.toLocaleString("it-IT")}</span>
+        </button>
       </div>
-
-      {urlFormOpen && (
-        <div className="px-5 pb-4">
-          <Card className="gap-2 p-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <Input
-                ref={urlInputRef}
-                value={urlDraft}
-                onChange={(event) => setUrlDraft(event.currentTarget.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") void addUrl();
-                }}
-                placeholder="Incolla un sito o una pagina elenco (https://…)"
-                aria-label="URL della nuova fonte"
-                className="min-w-[240px] flex-1"
-              />
-              <Button type="button" onClick={() => void addUrl()} disabled={busy !== null}>
-                Aggiungi URL
-              </Button>
-              <Button type="button" variant="ghost" onClick={() => setUrlFormOpen(false)}>
-                Annulla
-              </Button>
-            </div>
-            <p className="m-0 text-[11px] text-faint">
-              Il sito entra nei siti da leggere. Puoi leggerlo da qui o dalla pagina Cerca lead.
-            </p>
-          </Card>
-        </div>
-      )}
 
       {busy && (
-        <div className="px-5 pb-4">
+        <div className="px-5 pt-3">
           <Card className="gap-2 p-3" role="status">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <strong className="text-[13px] font-semibold">{busy}</strong>
@@ -457,246 +384,283 @@ export function SourcesPage({ active, onNavigateSearch, databaseTotal }: Props) 
         </div>
       )}
 
-      <div className="flex flex-col gap-4 px-5 pb-5">
-        {loading && !directories ? (
-          <p className="py-8 text-center text-sm text-muted-foreground">Caricamento fonti…</p>
-        ) : (
-          <>
-            <SectionCard title="Elenchi importabili" note="dati strutturati, import senza crediti">
-              {importable.length === 0 ? (
-                <p className="px-4 py-4 text-xs text-muted-foreground">
-                  Nessun elenco strutturato disponibile.
-                </p>
-              ) : (
-                importable.map((entry) => (
+      {tab === "lists" ? (
+        <div className="flex flex-col gap-4 px-5 py-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="search-field">
+              <Icon name="search" size={16} className="search-field-icon" />
+              <Input
+                className="pl-9"
+                value={sourceQuery}
+                onChange={(event) => setSourceQuery(event.currentTarget.value)}
+                placeholder="Cerca un elenco o una zona…"
+                aria-label="Cerca un elenco"
+              />
+            </div>
+            <select
+              className="h-8 rounded-lg border border-input bg-field px-2 text-xs text-foreground outline-none focus-visible:border-ring"
+              value={sourceCategory}
+              onChange={(event) => setSourceCategory(event.currentTarget.value)}
+              aria-label="Categoria dell'elenco"
+            >
+              <option value="">Tutte le categorie</option>
+              {categories.map((category) => (
+                <option key={category} value={category}>
+                  {category}
+                </option>
+              ))}
+            </select>
+            <span className="text-xs text-faint">
+              {filteredExplorable.length.toLocaleString("it-IT")} elenchi
+            </span>
+          </div>
+
+          <SectionCard title="Pronti da importare" note="dati strutturati, import senza crediti">
+            {importable.length === 0 ? (
+              <p className="px-4 py-4 text-xs text-muted-foreground">
+                Nessun elenco strutturato disponibile.
+              </p>
+            ) : (
+              importable.map((entry) => (
+                <SourceRow
+                  key={entry.id}
+                  title={entry.name}
+                  type={{ label: "CSV · gratis", free: true }}
+                  description={entry.note}
+                  coverage={coverageLabel(entry)}
+                  status="Import diretto"
+                  action={
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => importDirectory(entry)}
+                      disabled={busy !== null}
+                      aria-label={`Importa ${entry.name}`}
+                    >
+                      Importa
+                    </Button>
+                  }
+                />
+              ))
+            )}
+          </SectionCard>
+
+          <SectionCard title="Elenchi pubblici" note="l'assistente li usa quando servono">
+            {filteredExplorable.length === 0 ? (
+              <p className="px-4 py-4 text-xs text-muted-foreground">
+                Nessun elenco corrisponde alla ricerca.
+              </p>
+            ) : (
+              filteredExplorable.map((entry) => {
+                const seed = seedByName.get(entry.name);
+                return (
                   <SourceRow
                     key={entry.id}
                     title={entry.name}
-                    type={{ label: "CSV · gratis", free: true }}
+                    type={{ label: "Elenco" }}
                     description={entry.note}
                     coverage={coverageLabel(entry)}
-                    status="Import diretto"
+                    status="Disponibile"
                     action={
-                      <Button
-                        type="button"
-                        size="sm"
-                        onClick={() => importDirectory(entry)}
-                        disabled={busy !== null}
-                        aria-label={`Importa ${entry.name}`}
-                      >
-                        Importa
-                      </Button>
-                    }
-                  />
-                ))
-              )}
-            </SectionCard>
-
-            <SectionCard
-              title="Catalogo elenchi pubblici"
-              note="fonti disponibili, non la coda di lettura"
-            >
-              {filteredExplorable.length === 0 ? (
-                <p className="px-4 py-4 text-xs text-muted-foreground">
-                  Nessuna fonte corrisponde alla ricerca.
-                </p>
-              ) : (
-                filteredExplorable.map((entry) => {
-                  const seed = seedByName.get(entry.name);
-                  const status = seed
-                    ? seed.without_site > 0
-                      ? `${seed.crawled.toLocaleString("it-IT")} letti · ${seed.without_site.toLocaleString("it-IT")} senza sito`
-                      : `${seed.crawled.toLocaleString("it-IT")} letti · ${seed.pending.toLocaleString("it-IT")} da leggere`
-                    : "Mai letto";
-                  return (
-                    <SourceRow
-                      key={entry.id}
-                      title={entry.name}
-                      type={{ label: "Elenco" }}
-                      description={entry.note}
-                      coverage={coverageLabel(entry)}
-                      status={status}
-                      action={
-                        <div className="flex flex-wrap justify-end gap-1.5">
-                          {seed && seed.without_site > 0 && (
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              onClick={() => void findSites(seed)}
-                              disabled={busy !== null}
-                            >
-                              Trova i siti
-                            </Button>
-                          )}
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => void exploreSource(entry)}
-                            disabled={busy !== null}
-                          >
-                            {seed ? "Aggiorna" : "Esplora"}
-                          </Button>
-                        </div>
-                      }
-                    />
-                  );
-                })
-              )}
-            </SectionCard>
-
-            <SectionCard
-              title="Liste già in coda"
-              note="seed da importazioni o ricerche precedenti"
-            >
-              {queuedSeedLists.length === 0 ? (
-                <p className="px-4 py-4 text-xs text-muted-foreground">
-                  Nessuna lista fuori dal catalogo.
-                </p>
-              ) : (
-                <>
-                  {visibleQueued.map((list) => (
-                    <SourceRow
-                      key={list.list_name}
-                      title={list.list_name}
-                      type={{ label: "Coda" }}
-                      description="Siti già noti, in attesa di essere letti."
-                      coverage="—"
-                      status={`${list.total.toLocaleString("it-IT")} siti · ${list.pending.toLocaleString("it-IT")} da leggere${
-                        list.failed
-                          ? ` · ${list.failed.toLocaleString("it-IT")} non raggiungibili`
-                          : ""
-                      }${list.to_verify ? ` · ${list.to_verify.toLocaleString("it-IT")} da verificare` : ""}`}
-                      action={
-                        list.pending > 0 ? (
+                      <div className="flex flex-wrap justify-end gap-1.5">
+                        {seed && seed.without_site > 0 && (
                           <Button
                             type="button"
                             variant="outline"
                             size="sm"
-                            onClick={() => void readSeedList(list)}
+                            onClick={() => void findSites(seed)}
                             disabled={busy !== null}
                           >
-                            Leggi
+                            Trova i siti
                           </Button>
-                        ) : (
-                          <Badge variant="outline">Letta</Badge>
-                        )
-                      }
-                    />
-                  ))}
-                  {queuedSeedLists.length > 8 && (
-                    <div className="px-4 py-3">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setShowAllQueued((value) => !value)}
-                      >
-                        {showAllQueued
-                          ? "Mostra solo le prime"
-                          : `Mostra tutte (${queuedSeedLists.length})`}
-                      </Button>
-                    </div>
-                  )}
-                </>
-              )}
-            </SectionCard>
+                        )}
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void exploreSource(entry)}
+                          disabled={busy !== null}
+                        >
+                          Cerca in questo elenco
+                        </Button>
+                      </div>
+                    }
+                  />
+                );
+              })
+            )}
+          </SectionCard>
 
-            <SectionCard title="Siti da leggere" note="domini unici, non contatti">
-              <SourceRow
-                title="Siti in coda"
-                type={{ label: "Siti" }}
-                description="Domini unici già noti, in attesa di lettura. Non sono i contatti in archivio."
-                coverage="Tutta Italia"
-                status={`${totalSites.toLocaleString("it-IT")} noti · ${pendingSites.toLocaleString("it-IT")} da leggere`}
-                action={
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={() => void readNewSites()}
-                    disabled={busy !== null || pendingSites === 0}
-                  >
-                    Leggi i nuovi
-                  </Button>
-                }
-              />
-              <SourceRow
-                title="URL incollati"
-                type={{ label: "Siti" }}
-                description="Siti aggiunti a mano, fuori dagli elenchi."
-                coverage="—"
-                status={`${(manual?.total ?? 0).toLocaleString("it-IT")} URL`}
-                action={
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      setUrlFormOpen(true);
-                      window.setTimeout(() => urlInputRef.current?.focus(), 0);
-                    }}
-                    disabled={busy !== null}
-                  >
-                    Aggiungi URL
-                  </Button>
-                }
-              />
-              <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs text-muted-foreground">
-                <span>Vuoi vedere i lead già trovati?</span>
-                <Button type="button" variant="ghost" size="sm" onClick={onNavigateSearch}>
-                  Apri Cerca lead
+          <p className="m-0 text-xs leading-relaxed text-muted-foreground">
+            L'assistente li usa solo quando sono pertinenti alla ricerca. I contatti già importati
+            sono in Contatti e non dipendono da questa pagina.
+          </p>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-4 px-5 py-4">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border border-border-soft bg-surface p-3 text-xs text-muted-foreground">
+            <span>
+              <strong className="font-semibold text-foreground">
+                {pendingSites.toLocaleString("it-IT")}
+              </strong>{" "}
+              siti da leggere
+            </span>
+            <span>
+              <strong className="font-semibold text-foreground">
+                {databaseTotal.toLocaleString("it-IT")}
+              </strong>{" "}
+              contatti in archivio
+            </span>
+            <span className="text-faint">Siti, non contatti: l'archivio resta separato.</span>
+            <Button
+              type="button"
+              size="sm"
+              className="ml-auto"
+              onClick={() => void readNewSites()}
+              disabled={busy !== null || pendingSites === 0}
+            >
+              Leggi i nuovi
+            </Button>
+          </div>
+
+          <SectionCard title="Liste in coda" note="da importazioni o ricerche precedenti">
+            {queuedSeedLists.length === 0 ? (
+              <p className="px-4 py-4 text-xs text-muted-foreground">
+                Nessuna lista fuori dal catalogo.
+              </p>
+            ) : (
+              <>
+                {visibleQueued.map((list) => (
+                  <SourceRow
+                    key={list.list_name}
+                    title={list.list_name}
+                    type={{ label: "Coda" }}
+                    description="Siti già noti, in attesa di essere letti."
+                    coverage="—"
+                    status={`${list.total.toLocaleString("it-IT")} siti · ${list.pending.toLocaleString("it-IT")} da leggere${
+                      list.failed
+                        ? ` · ${list.failed.toLocaleString("it-IT")} non raggiungibili`
+                        : ""
+                    }${list.to_verify ? ` · ${list.to_verify.toLocaleString("it-IT")} da verificare` : ""}`}
+                    action={
+                      list.pending > 0 ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void readSeedList(list)}
+                          disabled={busy !== null}
+                        >
+                          Leggi
+                        </Button>
+                      ) : (
+                        <Badge variant="outline">Letta</Badge>
+                      )
+                    }
+                  />
+                ))}
+                {queuedSeedLists.length > 8 && (
+                  <div className="px-4 py-3">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setShowAllQueued((value) => !value)}
+                    >
+                      {showAllQueued
+                        ? "Mostra solo le prime"
+                        : `Mostra tutte (${queuedSeedLists.length})`}
+                    </Button>
+                  </div>
+                )}
+              </>
+            )}
+          </SectionCard>
+
+          <SectionCard title="Aggiungi un sito" note="l'utente può farlo da solo">
+            <div className="flex flex-col gap-2 px-4 py-3">
+              <div className="flex flex-wrap gap-2">
+                <Input
+                  value={urlDraft}
+                  onChange={(event) => setUrlDraft(event.currentTarget.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void addUrl();
+                  }}
+                  placeholder="https://www.example.test/contatti"
+                  aria-label="URL del nuovo sito"
+                  className="min-w-[220px] flex-1"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void addUrl()}
+                  disabled={busy !== null || !urlDraft.trim()}
+                >
+                  Aggiungi
                 </Button>
               </div>
-            </SectionCard>
+              <span className="text-[11px] text-faint">
+                URL incollati: {(manual?.total ?? 0).toLocaleString("it-IT")}
+              </span>
+            </div>
+          </SectionCard>
 
-            <SectionCard title="Canali di scoperta" note="come trovare siti nuovi">
-              <SourceRow
-                title="Ricerca web"
-                type={{ label: "Canale" }}
-                description="Una ricerca per provincia della regione scelta, più la ricerca libera."
-                coverage="Italia"
-                status="Sempre attivo"
-                action={<Badge variant="default">Attivo</Badge>}
-              />
-              <SourceRow
-                title="Google Maps"
-                type={{ label: "Canale" }}
-                description="Accetta una scheda solo se nome e comune coincidono."
-                coverage="Italia"
-                status={settings?.maps_enabled ? "Attivo" : "Spento"}
-                action={
-                  <Button
-                    type="button"
-                    variant={settings?.maps_enabled ? "outline" : "default"}
-                    size="sm"
-                    onClick={() => void toggleMaps()}
-                    disabled={!settings}
-                  >
-                    {settings?.maps_enabled ? "Disattiva" : "Attiva"}
-                  </Button>
-                }
-              />
-              <SourceRow
-                title="Link in uscita"
-                type={{ label: "Canale" }}
-                description="Dai siti già letti: una diocesi elenca le parrocchie, un comune le associazioni."
-                coverage="Da siti noti"
-                status="Sempre attivo"
-                action={<Badge variant="default">Attivo</Badge>}
-              />
-            </SectionCard>
+          <SectionCard title="Canali di scoperta" note="come trovare siti nuovi">
+            <SourceRow
+              title="Ricerca web"
+              type={{ label: "Canale" }}
+              description="Una ricerca per provincia della regione scelta, più la ricerca libera."
+              coverage="Italia"
+              status="Sempre attivo"
+              action={<Badge variant="default">Attivo</Badge>}
+            />
+            <SourceRow
+              title="Google Maps"
+              type={{ label: "Canale" }}
+              description="Accetta una scheda solo se nome e comune coincidono."
+              coverage="Italia"
+              status={settings?.maps_enabled ? "Attivo" : "Spento"}
+              action={
+                <Button
+                  type="button"
+                  variant={settings?.maps_enabled ? "outline" : "default"}
+                  size="sm"
+                  onClick={() => void toggleMaps()}
+                  disabled={!settings}
+                >
+                  {settings?.maps_enabled ? "Disattiva" : "Attiva"}
+                </Button>
+              }
+            />
+            <SourceRow
+              title="Link in uscita"
+              type={{ label: "Canale" }}
+              description="Dai siti già letti: una diocesi elenca le parrocchie, un comune le associazioni."
+              coverage="Da siti noti"
+              status="Sempre attivo"
+              action={<Badge variant="default">Attivo</Badge>}
+            />
+          </SectionCard>
 
-            <p className="rounded-lg border border-border-soft bg-surface p-3 text-xs leading-relaxed text-muted-foreground">
+          <p className="m-0 text-xs text-muted-foreground">
+            I tuoi contatti sono in{" "}
+            {onOpenContacts ? (
+              <button
+                type="button"
+                className="underline underline-offset-2 hover:text-foreground"
+                onClick={onOpenContacts}
+              >
+                Contatti ({databaseTotal.toLocaleString("it-IT")})
+              </button>
+            ) : (
               <strong className="font-semibold text-foreground">
-                Come funziona con le nuove fonti.
-              </strong>{" "}
-              Aggiungendo un elenco al codice, compare qui nella sezione giusta. L'assistente lo usa
-              solo quando è pertinente alla ricerca: non servono nuovi pulsanti in Cerca lead.
-            </p>
-          </>
-        )}
-      </div>
+                Contatti ({databaseTotal.toLocaleString("it-IT")})
+              </strong>
+            )}
+            .
+          </p>
+        </div>
+      )}
     </section>
   );
 }

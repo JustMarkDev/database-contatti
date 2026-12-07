@@ -139,6 +139,10 @@ function defaultInvoke(command: string): Promise<unknown> {
       return Promise.resolve({ concurrency: 2, maps_enabled: false });
     case "list_lead_directories":
       return Promise.resolve(catalog);
+    case "list_seed_lists":
+      return Promise.resolve([]);
+    case "source_totals":
+      return Promise.resolve({ sites: 0, pending: 0, leads: 0 });
     case "list_search_runs":
       return Promise.resolve([
         {
@@ -195,7 +199,7 @@ function defaultInvoke(command: string): Promise<unknown> {
 }
 
 async function renderPage() {
-  render(<SearchPage active={true} onContactsChanged={onContactsChanged} />);
+  render(<SearchPage active={true} databaseTotal={304607} onContactsChanged={onContactsChanged} />);
   await screen.findAllByText("high@example.test");
 }
 
@@ -220,7 +224,7 @@ beforeEach(() => {
 describe("SearchPage", () => {
   it("renders nothing and performs no read while inactive", () => {
     const { container } = render(
-      <SearchPage active={false} onContactsChanged={onContactsChanged} />,
+      <SearchPage active={false} databaseTotal={304607} onContactsChanged={onContactsChanged} />,
     );
     expect(container).toBeEmptyDOMElement();
     expect(invoke).not.toHaveBeenCalled();
@@ -236,6 +240,18 @@ describe("SearchPage", () => {
     ).toEqual([...LEAD_COLUMNS, "azioni"]);
     await userEvent.click(screen.getAllByRole("button", { name: "Dettagli" })[0]);
     expect(await screen.findByText("Chiave confronto")).toBeInTheDocument();
+  });
+
+  it("opens Da dove cerco and returns to the search", async () => {
+    await renderPage();
+    await userEvent.click(screen.getByRole("button", { name: "Da dove cerco" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Da dove cerco" }),
+    ).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "← Cerca lead" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Cerca lead" }),
+    ).toBeInTheDocument();
   });
 
   it("turns a free-form request into a plan and runs the known sites", async () => {
@@ -372,7 +388,9 @@ describe("SearchPage", () => {
       }
       return defaultInvoke(command);
     });
-    render(<SearchPage active={true} onContactsChanged={onContactsChanged} />);
+    render(
+      <SearchPage active={true} databaseTotal={304607} onContactsChanged={onContactsChanged} />,
+    );
     await screen.findAllByText("lead-0@example.test");
     await userEvent.click(screen.getByRole("button", { name: "Successiva" }));
     await waitFor(() =>

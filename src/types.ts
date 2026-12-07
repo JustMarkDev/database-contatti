@@ -605,4 +605,4 @@ export type ReviewList = {
   reviews: Review[];
   total: number;
 };
-export type Page = "contacts" | "ai" | "blacklist" | "search" | "sources" | "setup" | "settings";
+export type Page = "contacts" | "ai" | "blacklist" | "search" | "setup" | "settings";

@@ -36,9 +36,6 @@ const BlacklistPage = lazy(async () => ({
 const SearchPage = lazy(async () => ({
   default: (await import("./pages/SearchPage")).SearchPage,
 }));
-const SourcesPage = lazy(async () => ({
-  default: (await import("./pages/SourcesPage")).SourcesPage,
-}));
 const SetupPage = lazy(async () => ({
   default: (await import("./pages/SetupPage")).SetupPage,
 }));
@@ -274,19 +271,6 @@ export default function App() {
                 </SidebarMenuItem>
                 <SidebarMenuItem>
                   <SidebarMenuButton
-                    isActive={activePage === "sources"}
-                    onClick={() => activatePage("sources")}
-                    title="Fonti"
-                    tooltip="Fonti"
-                    aria-label="Fonti"
-                    aria-current={activePage === "sources" ? "page" : undefined}
-                  >
-                    <Icon name="folder" />
-                    <span className="sidebar-copy group-data-[collapsible=icon]:hidden">Fonti</span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-                <SidebarMenuItem>
-                  <SidebarMenuButton
                     isActive={activePage === "settings"}
                     onClick={() => activatePage("settings")}
                     title="Impostazioni"
@@ -355,17 +339,11 @@ export default function App() {
                   activePage === "search" ? <PageLoading name="della ricerca lead" /> : null
                 }
               >
-                <SearchPage active={activePage === "search"} onContactsChanged={reloadContacts} />
-              </Suspense>
-            )}
-            {loadedPages.has("sources") && (
-              <Suspense
-                fallback={activePage === "sources" ? <PageLoading name="delle fonti" /> : null}
-              >
-                <SourcesPage
-                  active={activePage === "sources"}
-                  onNavigateSearch={() => activatePage("search")}
+                <SearchPage
+                  active={activePage === "search"}
                   databaseTotal={databaseTotal}
+                  onContactsChanged={reloadContacts}
+                  onOpenContacts={() => activatePage("contacts")}
                 />
               </Suspense>
             )}
