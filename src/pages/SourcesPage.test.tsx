@@ -10,6 +10,7 @@ const {
   exploreSeeds,
   findSeedSites,
   getContextdevSettings,
+  getCoverageReport,
   getSourceStatuses,
   getSourceTotals,
   listLeadDirectories,
@@ -23,6 +24,7 @@ const {
   exploreSeeds: vi.fn(),
   findSeedSites: vi.fn(),
   getContextdevSettings: vi.fn(),
+  getCoverageReport: vi.fn(),
   getSourceStatuses: vi.fn(),
   getSourceTotals: vi.fn(),
   listLeadDirectories: vi.fn(),
@@ -38,6 +40,7 @@ vi.mock("../api/search", () => ({
   exploreSeeds,
   findSeedSites,
   getContextdevSettings,
+  getCoverageReport,
   getSourceStatuses,
   getSourceTotals,
   listLeadDirectories,
@@ -100,6 +103,8 @@ beforeEach(() => {
       failed: 1,
       without_site: 3,
       to_verify: 0,
+      category: "Associazioni",
+      subcategory: "CAI",
     },
     {
       list_name: "Base: Comune",
@@ -109,9 +114,35 @@ beforeEach(() => {
       failed: 1,
       without_site: 0,
       to_verify: 0,
+      category: "Pubblica amministrazione",
+      subcategory: "Comune",
     },
   ]);
   getSourceTotals.mockResolvedValue({ sites: 10, pending: 4, leads: 8 });
+  getCoverageReport.mockResolvedValue([
+    {
+      category: "Associazioni",
+      subcategory: "CAI",
+      contacts: 703,
+      without_region: 0,
+      sites: 251,
+      pending: 251,
+      catalog_lists: 1,
+      seed_lists: 1,
+      taxonomy_valid: true,
+    },
+    {
+      category: "Sanità",
+      subcategory: "ASL / ASST / Distretto sanitario",
+      contacts: 22,
+      without_region: 0,
+      sites: 132,
+      pending: 132,
+      catalog_lists: 0,
+      seed_lists: 1,
+      taxonomy_valid: true,
+    },
+  ]);
   getSourceStatuses.mockResolvedValue([
     { source_id: "dir-avis", imported: 12, archive: 1200, visited_pages: 0, completed_at: null },
     { source_id: "dir-cai", imported: 0, archive: 340, visited_pages: 0, completed_at: null },
@@ -166,6 +197,15 @@ describe("SourcesPage", () => {
     await renderPage();
     expect(screen.getByText("Già importato · 12")).toBeInTheDocument();
     expect(screen.getByText("In archivio · 340")).toBeInTheDocument();
+  });
+
+  it("shows coverage gaps by category", async () => {
+    await renderPage();
+    await userEvent.click(screen.getByRole("button", { name: /Copertura/ }));
+    expect(screen.getByText("Coperto")).toBeInTheDocument();
+    expect(screen.getByText("Solo coda")).toBeInTheDocument();
+    expect(screen.getByText("Sanità")).toBeInTheDocument();
+    expect(screen.getByText("703")).toBeInTheDocument();
   });
 
   it("imports a structured directory without a confirmation", async () => {

@@ -160,6 +160,8 @@ pub(crate) struct SeedListView {
     pub(crate) failed: i64,
     pub(crate) without_site: i64,
     pub(crate) to_verify: i64,
+    pub(crate) category: Option<String>,
+    pub(crate) subcategory: Option<String>,
 }
 
 pub(crate) fn seed_lists(db: &Connection) -> Result<Vec<SeedListView>, String> {
@@ -168,7 +170,7 @@ pub(crate) fn seed_lists(db: &Connection) -> Result<Vec<SeedListView>, String> {
             "SELECT list_name, COUNT(*),
                     SUM(status='pending' AND url IS NOT NULL), SUM(status='crawled'),
                     SUM(status='failed'), SUM(url IS NULL AND status='pending'),
-                    SUM(status='verifica')
+                    SUM(status='verifica'), MAX(category), MAX(subcategory)
              FROM search_seeds GROUP BY list_name ORDER BY max(created_at) DESC",
         )
         .map_err(|error| error.to_string())?;
@@ -183,6 +185,8 @@ pub(crate) fn seed_lists(db: &Connection) -> Result<Vec<SeedListView>, String> {
                 failed: row.get(4)?,
                 without_site: row.get(5)?,
                 to_verify: row.get(6)?,
+                category: row.get(7)?,
+                subcategory: row.get(8)?,
             })
         })
         .map_err(|error| error.to_string())?
@@ -426,6 +430,158 @@ pub(crate) fn source_statuses_for(db: &Connection) -> Result<Vec<SourceStatus>, 
 #[tauri::command]
 pub(crate) async fn source_statuses(app: tauri::AppHandle) -> Result<Vec<SourceStatus>, String> {
     crate::database::blocking(move || source_statuses_for(&*open_db(&app)?)).await
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub(crate) struct CoverageRow {
+    pub(crate) category: String,
+    pub(crate) subcategory: Option<String>,
+    pub(crate) contacts: i64,
+    pub(crate) without_region: i64,
+    pub(crate) sites: i64,
+    pub(crate) pending: i64,
+    pub(crate) catalog_lists: i64,
+    pub(crate) seed_lists: i64,
+    pub(crate) taxonomy_valid: bool,
+}
+
+pub(crate) fn coverage_report_for(db: &Connection) -> Result<Vec<CoverageRow>, String> {
+    let mut rows: BTreeMap<(String, Option<String>), CoverageRow> = BTreeMap::new();
+    let mut statement = db
+        .prepare(
+            "SELECT c.name, s.name
+             FROM subcategories s JOIN categories c ON c.id=s.category_id
+             WHERE s.active=1",
+        )
+        .map_err(|error| error.to_string())?;
+    for row in statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| error.to_string())?
+    {
+        let (category, subcategory) = row.map_err(|error| error.to_string())?;
+        rows.insert(
+            (category.clone(), Some(subcategory.clone())),
+            CoverageRow {
+                category,
+                subcategory: Some(subcategory),
+                contacts: 0,
+                without_region: 0,
+                sites: 0,
+                pending: 0,
+                catalog_lists: 0,
+                seed_lists: 0,
+                taxonomy_valid: true,
+            },
+        );
+    }
+    drop(statement);
+
+    let mut statement = db
+        .prepare(
+            "SELECT category, subcategory, COUNT(*),
+                    SUM(CASE WHEN regione IS NULL OR trim(regione)='' THEN 1 ELSE 0 END)
+             FROM contacts GROUP BY category, subcategory",
+        )
+        .map_err(|error| error.to_string())?;
+    for row in statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?
+    {
+        let (category, subcategory, contacts, without_region) =
+            row.map_err(|error| error.to_string())?;
+        let row = rows
+            .entry((category.clone(), subcategory.clone()))
+            .or_insert_with(|| CoverageRow {
+                category,
+                subcategory,
+                contacts: 0,
+                without_region: 0,
+                sites: 0,
+                pending: 0,
+                catalog_lists: 0,
+                seed_lists: 0,
+                taxonomy_valid: false,
+            });
+        row.contacts = contacts;
+        row.without_region = without_region;
+    }
+    drop(statement);
+
+    let mut statement = db
+        .prepare(
+            "SELECT category, subcategory, COUNT(DISTINCT host),
+                    COUNT(DISTINCT CASE WHEN status='pending' THEN host END),
+                    COUNT(DISTINCT list_name)
+             FROM search_seeds GROUP BY category, subcategory",
+        )
+        .map_err(|error| error.to_string())?;
+    for row in statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?
+    {
+        let (category, subcategory, sites, pending, seed_lists) =
+            row.map_err(|error| error.to_string())?;
+        let row = rows
+            .entry((category.clone(), subcategory.clone()))
+            .or_insert_with(|| CoverageRow {
+                category,
+                subcategory,
+                contacts: 0,
+                without_region: 0,
+                sites: 0,
+                pending: 0,
+                catalog_lists: 0,
+                seed_lists: 0,
+                taxonomy_valid: false,
+            });
+        row.sites = sites;
+        row.pending = pending;
+        row.seed_lists = seed_lists;
+    }
+    drop(statement);
+
+    for entry in DIRECTORIES {
+        let key = (
+            entry.category.to_owned(),
+            Some(entry.subcategory.to_owned()),
+        );
+        if let Some(row) = rows.get_mut(&key) {
+            row.catalog_lists += 1;
+        }
+    }
+
+    let mut result: Vec<CoverageRow> = rows.into_values().collect();
+    result.sort_by(|left, right| {
+        right
+            .contacts
+            .cmp(&left.contacts)
+            .then_with(|| right.sites.cmp(&left.sites))
+            .then_with(|| left.category.cmp(&right.category))
+            .then_with(|| left.subcategory.cmp(&right.subcategory))
+    });
+    Ok(result)
+}
+
+#[tauri::command]
+pub(crate) async fn coverage_report(app: tauri::AppHandle) -> Result<Vec<CoverageRow>, String> {
+    crate::database::blocking(move || coverage_report_for(&*open_db(&app)?)).await
 }
 
 #[tauri::command]
@@ -2099,6 +2255,50 @@ mod tests {
         assert_eq!(cai.archive, 1);
         assert_eq!(cai.visited_pages, 2);
         assert_eq!(cai.completed_at.as_deref(), Some(now));
+    }
+
+    #[test]
+    fn coverage_report_counts_contacts_sites_and_catalog() {
+        let db = Connection::open_in_memory().unwrap();
+        setup_schema(&db).unwrap();
+        let now = "2026-10-01T00:00:00Z";
+        db.execute(
+            "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,
+                validation_notes,source_file,category,subcategory,contact_kind,paese,
+                classification_method,classification_confidence,classification_evidence,
+                needs_review,regione)
+             VALUES('c1','x@example.test','x','example.test','test','valid','[]','x',
+                'Associazioni','CAI','non_determinato','Italia','source',1,'[]',0,'Lombardia')",
+            [],
+        )
+        .unwrap();
+        insert_seeds(
+            &db,
+            "Base: CAI",
+            &[SeedRow {
+                url: Some("https://www.cai.test/".to_owned()),
+                name: None,
+                context: LeadContext {
+                    category: Some("Associazioni".to_owned()),
+                    subcategory: Some("CAI".to_owned()),
+                    ..LeadContext::default()
+                },
+            }],
+            now,
+        )
+        .unwrap();
+        let rows = coverage_report_for(&db).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.category == "Associazioni" && row.subcategory.as_deref() == Some("CAI"))
+            .unwrap();
+        assert_eq!(row.contacts, 1);
+        assert_eq!(row.without_region, 0);
+        assert_eq!(row.sites, 1);
+        assert_eq!(row.pending, 1);
+        assert_eq!(row.catalog_lists, 1);
+        assert_eq!(row.seed_lists, 1);
+        assert!(row.taxonomy_valid);
     }
 
     use super::*;

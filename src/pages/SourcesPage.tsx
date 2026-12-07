@@ -5,6 +5,7 @@ import {
   exploreSeeds,
   findSeedSites,
   getContextdevSettings,
+  getCoverageReport,
   getSourceStatuses,
   getSourceTotals,
   listLeadDirectories,
@@ -24,6 +25,7 @@ import { platform } from "../platform";
 import { cn } from "../lib/utils";
 import type {
   ContextDevSettings,
+  CoverageRow,
   CrawlProgress,
   LeadDirectory,
   SeedListView,
@@ -103,6 +105,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
   const [seedLists, setSeedLists] = useState<SeedListView[]>([]);
   const [totals, setTotals] = useState<SourceTotals | null>(null);
   const [statuses, setStatuses] = useState<SourceStatus[]>([]);
+  const [coverage, setCoverage] = useState<CoverageRow[]>([]);
   const [settings, setSettings] = useState<ContextDevSettings | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<CrawlProgress | null>(null);
@@ -110,7 +113,11 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
   const [sourceQuery, setSourceQuery] = useState("");
   const [sourceCategory, setSourceCategory] = useState("");
   const [showAllQueued, setShowAllQueued] = useState(false);
-  const [tab, setTab] = useState<"lists" | "sites">("lists");
+  const [coverageFilter, setCoverageFilter] = useState<
+    "all" | "covered" | "queue" | "uncovered" | "invalid"
+  >("all");
+  const [coverageQuery, setCoverageQuery] = useState("");
+  const [tab, setTab] = useState<"lists" | "sites" | "coverage">("lists");
   const [refreshKey, setRefreshKey] = useState(0);
 
   const refresh = useCallback(() => setRefreshKey((value) => value + 1), []);
@@ -123,16 +130,27 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
       listSeedLists(),
       getSourceTotals(),
       getSourceStatuses(),
+      getCoverageReport(),
       getContextdevSettings(),
     ])
-      .then(([nextDirectories, nextSeedLists, nextTotals, nextStatuses, nextSettings]) => {
-        if (!mounted) return;
-        setDirectories(nextDirectories);
-        setSeedLists(nextSeedLists);
-        setTotals(nextTotals);
-        setStatuses(nextStatuses);
-        setSettings(nextSettings);
-      })
+      .then(
+        ([
+          nextDirectories,
+          nextSeedLists,
+          nextTotals,
+          nextStatuses,
+          nextCoverage,
+          nextSettings,
+        ]) => {
+          if (!mounted) return;
+          setDirectories(nextDirectories);
+          setSeedLists(nextSeedLists);
+          setTotals(nextTotals);
+          setStatuses(nextStatuses);
+          setCoverage(nextCoverage);
+          setSettings(nextSettings);
+        },
+      )
       .catch((error) => {
         if (mounted) toast.error(String(error));
       });
@@ -190,6 +208,33 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
       ? `In archivio · ${status.archive.toLocaleString("it-IT")}`
       : "Disponibile";
   }
+
+  function coverageStatus(row: CoverageRow) {
+    if (!row.taxonomy_valid) return "invalid";
+    if (row.catalog_lists > 0) return "covered";
+    if (row.sites > 0) return "queue";
+    return "uncovered";
+  }
+
+  const coverageCounts = {
+    covered: coverage.filter((row) => row.taxonomy_valid && row.catalog_lists > 0).length,
+    queue: coverage.filter((row) => row.taxonomy_valid && row.catalog_lists === 0 && row.sites > 0)
+      .length,
+    uncovered: coverage.filter(
+      (row) => row.taxonomy_valid && row.catalog_lists === 0 && row.sites === 0,
+    ).length,
+    invalid: coverage.filter((row) => !row.taxonomy_valid).length,
+  };
+
+  const normalizedCoverageQuery = coverageQuery.trim().toLowerCase();
+  const coverageRows = coverage.filter((row) => {
+    if (coverageFilter !== "all" && coverageStatus(row) !== coverageFilter) return false;
+    if (!normalizedCoverageQuery) return true;
+    return [row.category, row.subcategory ?? ""]
+      .join(" ")
+      .toLowerCase()
+      .includes(normalizedCoverageQuery);
+  });
 
   const catalogNames = new Set(explorable.map((entry) => entry.name));
   const queuedSeedLists = seedLists
@@ -387,6 +432,18 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
         >
           Siti in coda <span className="text-faint">{totalSites.toLocaleString("it-IT")}</span>
         </button>
+        <button
+          type="button"
+          className={cn(
+            "border-b-2 px-3 py-2 text-xs font-semibold",
+            tab === "coverage"
+              ? "border-brand text-foreground"
+              : "border-transparent text-muted-foreground hover:text-foreground",
+          )}
+          onClick={() => setTab("coverage")}
+        >
+          Copertura <span className="text-faint">{coverage.length.toLocaleString("it-IT")}</span>
+        </button>
       </div>
 
       {busy && (
@@ -522,7 +579,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
             sono in Contatti e non dipendono da questa pagina.
           </p>
         </div>
-      ) : (
+      ) : tab === "sites" ? (
         <div className="flex flex-col gap-4 px-5 py-4">
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border border-border-soft bg-surface p-3 text-xs text-muted-foreground">
             <span>
@@ -684,6 +741,122 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
               </strong>
             )}
             .
+          </p>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-4 px-5 py-4">
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                ["all", `Tutte ${coverage.length}`],
+                ["covered", `Coperti ${coverageCounts.covered}`],
+                ["queue", `Solo coda ${coverageCounts.queue}`],
+                ["uncovered", `Scoperti ${coverageCounts.uncovered}`],
+                ["invalid", `Fuori tassonomia ${coverageCounts.invalid}`],
+              ] as const
+            ).map(([value, label]) => (
+              <Button
+                key={value}
+                type="button"
+                size="sm"
+                variant={coverageFilter === value ? "default" : "outline"}
+                onClick={() => setCoverageFilter(value)}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+
+          <div className="search-field">
+            <Icon name="search" size={16} className="search-field-icon" />
+            <Input
+              className="pl-9"
+              value={coverageQuery}
+              onChange={(event) => setCoverageQuery(event.currentTarget.value)}
+              placeholder="Cerca categoria o sottocategoria…"
+              aria-label="Cerca nella copertura"
+            />
+          </div>
+
+          <div className="overflow-x-auto rounded-lg border border-border-soft">
+            <table className="w-full min-w-[760px] border-collapse text-left text-xs">
+              <thead className="bg-surface text-[10px] tracking-wide text-faint uppercase">
+                <tr>
+                  <th className="px-3 py-2 font-semibold">Categoria</th>
+                  <th className="px-3 py-2 font-semibold">Sottocategoria</th>
+                  <th className="px-3 py-2 text-right font-semibold">Contatti</th>
+                  <th className="px-3 py-2 text-right font-semibold">Senza regione</th>
+                  <th className="px-3 py-2 text-right font-semibold">Siti</th>
+                  <th className="px-3 py-2 text-right font-semibold">Da leggere</th>
+                  <th className="px-3 py-2 text-right font-semibold">Catalogo</th>
+                  <th className="px-3 py-2 text-right font-semibold">Coda</th>
+                  <th className="px-3 py-2 font-semibold">Stato</th>
+                </tr>
+              </thead>
+              <tbody>
+                {coverageRows.map((row) => {
+                  const status = coverageStatus(row);
+                  return (
+                    <tr
+                      key={`${row.category}|${row.subcategory ?? ""}`}
+                      className={cn(
+                        "border-t border-border-soft",
+                        status === "uncovered" && "bg-warning/5",
+                        status === "invalid" && "bg-destructive/5",
+                      )}
+                    >
+                      <td className="px-3 py-2 text-muted-foreground">{row.category}</td>
+                      <td className="px-3 py-2 font-medium">{row.subcategory ?? "—"}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">
+                        {row.contacts.toLocaleString("it-IT")}
+                      </td>
+                      <td className="px-3 py-2 text-right tabular-nums">
+                        {row.without_region.toLocaleString("it-IT")}
+                      </td>
+                      <td className="px-3 py-2 text-right tabular-nums">
+                        {row.sites.toLocaleString("it-IT")}
+                      </td>
+                      <td className="px-3 py-2 text-right tabular-nums">
+                        {row.pending.toLocaleString("it-IT")}
+                      </td>
+                      <td className="px-3 py-2 text-right tabular-nums">{row.catalog_lists}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{row.seed_lists}</td>
+                      <td className="px-3 py-2">
+                        <Badge
+                          variant={
+                            status === "covered"
+                              ? "default"
+                              : status === "queue"
+                                ? "outline"
+                                : status === "uncovered"
+                                  ? "warning"
+                                  : "destructive"
+                          }
+                        >
+                          {status === "covered"
+                            ? "Coperto"
+                            : status === "queue"
+                              ? "Solo coda"
+                              : status === "uncovered"
+                                ? "Scoperto"
+                                : "Fuori tassonomia"}
+                        </Badge>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {coverageRows.length === 0 && (
+            <p className="m-0 text-xs text-muted-foreground">Nessuna riga corrisponde al filtro.</p>
+          )}
+
+          <p className="m-0 text-xs leading-relaxed text-muted-foreground">
+            Sola lettura: questa vista serve a decidere dove aggiungere fonti. Non avvia ricerche né
+            letture. «Coperto» = esiste un elenco nel catalogo; «Solo coda» = ci sono siti ma nessun
+            elenco; «Scoperto» = nessuna fonte.
           </p>
         </div>
       )}

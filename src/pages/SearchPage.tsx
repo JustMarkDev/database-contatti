@@ -11,6 +11,7 @@ import {
   listLeadDirectories,
   listSearchLeads,
   listSearchRuns,
+  listSeedLists,
   listSubcategoryCoverage,
   planLeadRequest,
   promoteSearchLeads,
@@ -48,6 +49,7 @@ import type {
   LeadPlan,
   SearchLeadView,
   SearchRunView,
+  SeedListView,
   SubcategoryCoverage,
 } from "../types";
 
@@ -205,6 +207,7 @@ type ChatEntry =
       knownSites: number;
       pending: number;
       sourceNames: string[];
+      seedListNames: string[];
     }
   | {
       id: number;
@@ -334,6 +337,9 @@ function ChatBubble({
         {entry.sourceNames.length > 0 && (
           <p className="search-chat-sources">Elenchi: {entry.sourceNames.join(", ")}</p>
         )}
+        {entry.seedListNames.length > 0 && (
+          <p className="search-chat-sources">Siti in coda: {entry.seedListNames.join(", ")}</p>
+        )}
         {confirming && activePlanId === entry.id && (
           <div className="search-chat-actions">
             <Button type="button" size="sm" onClick={() => onConfirm(entry)} disabled={promoting}>
@@ -427,6 +433,7 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
   const [regione, setRegione] = useState("");
 
   const [directories, setDirectories] = useState<LeadDirectory[]>([]);
+  const [seedLists, setSeedLists] = useState<SeedListView[]>([]);
   const [coverage, setCoverage] = useState<SubcategoryCoverage[]>([]);
   const [settings, setSettings] = useState<ContextDevSettings | null>(null);
 
@@ -471,13 +478,15 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
     };
     void Promise.all([
       listLeadDirectories(),
+      listSeedLists(),
       listSubcategoryCoverage(null),
       getContextdevSettings(),
       listSearchRuns(),
     ])
-      .then(([nextDirectories, nextCoverage, nextSettings, nextRuns]) => {
+      .then(([nextDirectories, nextSeedLists, nextCoverage, nextSettings, nextRuns]) => {
         if (!mounted.current) return;
         setDirectories(nextDirectories);
+        setSeedLists(nextSeedLists);
         setCoverage(nextCoverage);
         setSettings(nextSettings);
         setRuns(nextRuns);
@@ -529,6 +538,21 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
     return rows ?? coverage;
   }
 
+  function matchingSeedLists(
+    category: string | null | undefined,
+    subcategory: string | null | undefined,
+  ) {
+    if (!category || !subcategory) return [];
+    return seedLists
+      .filter(
+        (list) =>
+          list.list_name.startsWith("Base:") &&
+          list.category === category &&
+          list.subcategory === subcategory,
+      )
+      .map((list) => `${list.list_name} · ${list.total.toLocaleString("it-IT")} siti`);
+  }
+
   function push(entry: ChatEntryInput) {
     const next = { ...entry, id: ++entryId.current } as ChatEntry;
     setChatEntries((previous) => [...previous, next]);
@@ -563,6 +587,7 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
       const sourceNames = plan.source_ids
         .map((id) => directories.find((entry) => entry.id === id)?.name)
         .filter((name): name is string => Boolean(name));
+      const seedListNames = matchingSeedLists(plan.category, plan.subcategory);
       const entry = push({
         kind: "plan",
         plan,
@@ -570,6 +595,7 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
         knownSites: current?.sites ?? 0,
         pending: current?.pending ?? 0,
         sourceNames,
+        seedListNames,
       });
       setActivePlanId(entry.id);
       setPhase("confirm");
@@ -743,6 +769,7 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
     const sourceNames = sourceIds
       .map((id) => directories.find((entry) => entry.id === id)?.name)
       .filter((name): name is string => Boolean(name));
+    const seedListNames = matchingSeedLists(target.category, target.subcategory);
     push({ kind: "user", text: `Cerco ${target.subcategory} in ${regione || "tutta Italia"}` });
     const entry = push({
       kind: "plan",
@@ -751,6 +778,7 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
       knownSites: current?.sites ?? 0,
       pending: current?.pending ?? 0,
       sourceNames,
+      seedListNames,
     });
     setActivePlanId(entry.id);
     setPhase("confirm");

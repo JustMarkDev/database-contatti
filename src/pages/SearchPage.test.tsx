@@ -140,10 +140,24 @@ function defaultInvoke(command: string): Promise<unknown> {
     case "list_lead_directories":
       return Promise.resolve(catalog);
     case "list_seed_lists":
-      return Promise.resolve([]);
+      return Promise.resolve([
+        {
+          list_name: "Base: CAI",
+          total: 251,
+          pending: 251,
+          crawled: 0,
+          failed: 0,
+          without_site: 0,
+          to_verify: 0,
+          category: "Associazioni",
+          subcategory: "CAI",
+        },
+      ]);
     case "source_totals":
       return Promise.resolve({ sites: 0, pending: 0, leads: 0 });
     case "source_statuses":
+      return Promise.resolve([]);
+    case "coverage_report":
       return Promise.resolve([]);
     case "list_search_runs":
       return Promise.resolve([
@@ -260,7 +274,7 @@ describe("SearchPage", () => {
     await renderPage();
     await sendMessage("pro loco in Lombardia");
     expect(await screen.findByText(/CAI sezioni/)).toBeInTheDocument();
-    expect((await screen.findAllByText(/4 siti già noti/)).length).toBeGreaterThan(0);
+    expect(screen.getByText(/Base: CAI · 251 siti/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /Sì, procedi/ }));
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(

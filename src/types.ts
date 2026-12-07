@@ -209,6 +209,19 @@ export type SeedListView = {
   failed: number;
   without_site: number;
   to_verify: number;
+  category: string | null;
+  subcategory: string | null;
+};
+export type CoverageRow = {
+  category: string;
+  subcategory: string | null;
+  contacts: number;
+  without_region: number;
+  sites: number;
+  pending: number;
+  catalog_lists: number;
+  seed_lists: number;
+  taxonomy_valid: boolean;
 };
 export type SubcategoryCoverage = {
   category: string;
