@@ -36,6 +36,9 @@ const BlacklistPage = lazy(async () => ({
 const SearchPage = lazy(async () => ({
   default: (await import("./pages/SearchPage")).SearchPage,
 }));
+const SetupPage = lazy(async () => ({
+  default: (await import("./pages/SetupPage")).SetupPage,
+}));
 const SettingsPage = lazy(async () => ({
   default: (await import("./pages/SettingsPage")).SettingsPage,
 }));
@@ -77,7 +80,7 @@ function SidebarBrand({ overlay }: { overlay: boolean }) {
   return (
     <div className={cn("brand", overlay && "brand-overlay")}>
       <span className="brand-mark" aria-hidden="true">
-        <Icon name="contacts" strokeWidth={2} />
+        <img src="/brand-mark.svg" alt="" className="brand-logo" draggable={false} />
       </span>
       <div className="sidebar-copy group-data-[collapsible=icon]:hidden">
         <strong>Database Contatti</strong>
@@ -253,6 +256,21 @@ export default function App() {
               <SidebarMenu aria-label="Impostazioni generali">
                 <SidebarMenuItem>
                   <SidebarMenuButton
+                    isActive={activePage === "setup"}
+                    onClick={() => activatePage("setup")}
+                    title="Primo avvio"
+                    tooltip="Primo avvio"
+                    aria-label="Primo avvio"
+                    aria-current={activePage === "setup" ? "page" : undefined}
+                  >
+                    <Icon name="sparkle" />
+                    <span className="sidebar-copy group-data-[collapsible=icon]:hidden">
+                      Primo avvio
+                    </span>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+                <SidebarMenuItem>
+                  <SidebarMenuButton
                     isActive={activePage === "settings"}
                     onClick={() => activatePage("settings")}
                     title="Impostazioni"
@@ -321,7 +339,19 @@ export default function App() {
                   activePage === "search" ? <PageLoading name="della ricerca lead" /> : null
                 }
               >
-                <SearchPage active={activePage === "search"} onContactsChanged={reloadContacts} />
+                <SearchPage
+                  active={activePage === "search"}
+                  databaseTotal={databaseTotal}
+                  onContactsChanged={reloadContacts}
+                  onOpenContacts={() => activatePage("contacts")}
+                />
+              </Suspense>
+            )}
+            {loadedPages.has("setup") && (
+              <Suspense
+                fallback={activePage === "setup" ? <PageLoading name="del primo avvio" /> : null}
+              >
+                <SetupPage active={activePage === "setup"} onNavigate={activatePage} />
               </Suspense>
             )}
             {loadedPages.has("settings") && (

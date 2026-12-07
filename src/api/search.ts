@@ -4,6 +4,7 @@ import type {
   ChannelYield,
   ContextDevSettings,
   ContextDevUsage,
+  CoverageRow,
   DiscoveryReport,
   ExploreEstimate,
   LeadFilterOptions,
@@ -14,6 +15,8 @@ import type {
   SearchRunSummary,
   SearchRunView,
   SeedListView,
+  SourceStatus,
+  SourceTotals,
   SubcategoryCoverage,
   TypeSafeKeyView,
 } from "../types";
@@ -74,6 +77,12 @@ export const resetDirectoryCursors = (sourceIds: string[]) =>
 
 export const listSeedLists = () => invoke<SeedListView[]>("list_seed_lists");
 
+export const getSourceTotals = () => invoke<SourceTotals>("source_totals");
+
+export const getSourceStatuses = () => invoke<SourceStatus[]>("source_statuses");
+
+export const getCoverageReport = () => invoke<CoverageRow[]>("coverage_report");
+
 export const listSubcategoryCoverage = (regione: string | null) =>
   invoke<SubcategoryCoverage[]>("list_subcategory_coverage", { regione });
 
@@ -119,6 +128,13 @@ export const setContextdevSettings = (settings: ContextDevSettings) =>
 
 export const findSeedSites = (listName: string | null, limit: number) =>
   invoke<number>("find_seed_sites", { listName, limit });
+
+export const addSeedUrls = (
+  listName: string,
+  urls: string[],
+  category: string | null,
+  subcategory: string | null,
+) => invoke<number>("add_seed_urls", { listName, urls, category, subcategory });
 
 export const exportSearchLeadsTxt = (filters: LeadFilters, path: string) =>
   invoke<SearchExportReport>("export_search_leads_txt", { filters, path });

@@ -189,6 +189,18 @@ export type SearchRunView = {
   error: string | null;
   created_at: string;
 };
+export type SourceTotals = {
+  sites: number;
+  pending: number;
+  leads: number;
+};
+export type SourceStatus = {
+  source_id: string;
+  imported: number;
+  archive: number;
+  visited_pages: number;
+  completed_at: string | null;
+};
 export type SeedListView = {
   list_name: string;
   total: number;
@@ -197,6 +209,19 @@ export type SeedListView = {
   failed: number;
   without_site: number;
   to_verify: number;
+  category: string | null;
+  subcategory: string | null;
+};
+export type CoverageRow = {
+  category: string;
+  subcategory: string | null;
+  contacts: number;
+  without_region: number;
+  sites: number;
+  pending: number;
+  catalog_lists: number;
+  seed_lists: number;
+  taxonomy_valid: boolean;
 };
 export type SubcategoryCoverage = {
   category: string;
@@ -600,4 +625,4 @@ export type ReviewList = {
   reviews: Review[];
   total: number;
 };
-export type Page = "contacts" | "ai" | "blacklist" | "search" | "settings";
+export type Page = "contacts" | "ai" | "blacklist" | "search" | "setup" | "settings";

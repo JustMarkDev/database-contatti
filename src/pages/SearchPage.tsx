@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   cancelLeadCrawl,
   discoverByMaps,
@@ -6,18 +6,15 @@ import {
   exploreDirectory,
   exploreSeeds,
   exportSearchLeadsTxt,
-  findSeedSites,
   getContextdevSettings,
   getLeadFilterOptions,
   listLeadDirectories,
   listSearchLeads,
-  planLeadRequest,
-  listChannelYields,
   listSearchRuns,
   listSeedLists,
   listSubcategoryCoverage,
+  planLeadRequest,
   promoteSearchLeads,
-  resetDirectoryCursors,
 } from "../api/search";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -40,14 +37,16 @@ import {
 } from "../components/ui/table";
 import { loadExplorePrefs } from "../features/explorePrefs";
 import { platform } from "../platform";
+import { cn } from "../lib/utils";
+import { SourcesPage } from "./SourcesPage";
 import type {
-  ChannelYield,
   ContextDevSettings,
   CrawlProgress,
   FieldFilter,
   LeadFilterOptions,
   LeadFilters,
   LeadDirectory,
+  LeadPlan,
   SearchLeadView,
   SearchRunView,
   SeedListView,
@@ -56,7 +55,6 @@ import type {
 
 const PAGE_SIZE = 100;
 const MAX_SITES_PER_RUN = 500;
-const MAX_SITES_TO_FIND = 200;
 const REGIONI = [
   "Abruzzo",
   "Basilicata",
@@ -194,84 +192,221 @@ function leadSections(lead: SearchLeadView): DetailSection[] {
   ];
 }
 
-function Step({
-  title,
-  description,
-  children,
-}: {
-  title: string;
-  description: string;
-  children: ReactNode;
-}) {
-  return (
-    <section className="island-section search-section" aria-label={title}>
-      <header className="search-section-head">
-        <h2>{title}</h2>
-        <p>{description}</p>
-      </header>
-      {children}
-    </section>
-  );
-}
-
-function Panel({
-  title,
-  description,
-  children,
-  open = false,
-}: {
-  title: string;
-  description: string;
-  children: ReactNode;
-  open?: boolean;
-}) {
-  return (
-    <details className="search-panel" open={open}>
-      <summary>
-        <strong>{title}</strong>
-        <span>{description}</span>
-      </summary>
-      <div className="search-panel-body">{children}</div>
-    </details>
-  );
-}
-
-function SourceCard({
-  title,
-  meta,
-  note,
-  children,
-}: {
-  title: string;
-  meta?: string;
-  note?: string;
-  children: ReactNode;
-}) {
-  return (
-    <li className="search-source">
-      <div className="search-source-text">
-        <strong>{title}</strong>
-        {meta && <span className="search-source-meta">{meta}</span>}
-        {note && <p className="search-source-note">{note}</p>}
-      </div>
-      <div className="search-source-actions">{children}</div>
-    </li>
-  );
-}
+type Target = { category: string; subcategory: string };
 
 type RunTotals = { lead_count: number; page_count: number };
+
+type ChatEntry =
+  | { id: number; kind: "bot"; text: string }
+  | { id: number; kind: "user"; text: string }
+  | {
+      id: number;
+      kind: "plan";
+      plan: LeadPlan;
+      query: string;
+      knownSites: number;
+      pending: number;
+      sourceNames: string[];
+      seedListNames: string[];
+    }
+  | {
+      id: number;
+      kind: "result";
+      found: number;
+      pages: number;
+      cancelled: boolean;
+    }
+  | { id: number; kind: "error"; text: string };
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+type ChatEntryInput = DistributiveOmit<ChatEntry, "id">;
+
 const addTotals = (total: RunTotals, part: RunTotals | null): RunTotals => ({
   lead_count: total.lead_count + (part?.lead_count ?? 0),
   page_count: total.page_count + (part?.page_count ?? 0),
 });
 
-export function SearchPage({
-  active,
-  onContactsChanged,
+function emptyPlan(): LeadPlan {
+  return {
+    category: null,
+    subcategory: null,
+    regione: null,
+    source_ids: [],
+    web_query: "",
+  };
+}
+
+function isFieldActive(field: FieldFilter) {
+  return field.include.length > 0 || field.exclude.length > 0;
+}
+
+function activeFilterCount(filters: LeadFilters) {
+  return [
+    filters.kind,
+    filters.run,
+    filters.category,
+    filters.subcategory,
+    filters.regione,
+    filters.provincia,
+    filters.method,
+    filters.pec,
+    filters.stato,
+  ].filter(isFieldActive).length;
+}
+
+function ChatBubble({
+  entry,
+  activePlanId,
+  confirming,
+  onConfirm,
+  onManual,
+  onAdd,
+  promoting,
 }: {
-  active: boolean;
-  onContactsChanged: () => void;
+  entry: ChatEntry;
+  activePlanId: number | null;
+  confirming: boolean;
+  onConfirm: (entry: ChatEntry) => void;
+  onManual: () => void;
+  onAdd: () => void;
+  promoting: boolean;
 }) {
+  if (entry.kind === "user") {
+    return (
+      <div className="search-chat-bubble user">
+        <p>{entry.text}</p>
+      </div>
+    );
+  }
+  if (entry.kind === "bot") {
+    return (
+      <div className="search-chat-bubble bot">
+        <p>{entry.text}</p>
+      </div>
+    );
+  }
+  if (entry.kind === "error") {
+    return (
+      <div className="search-chat-bubble bot search-chat-error">
+        <p>{entry.text}</p>
+      </div>
+    );
+  }
+  if (entry.kind === "plan") {
+    const target = [entry.plan.subcategory, entry.plan.regione || "tutta Italia"].join(" · ");
+    const source =
+      entry.knownSites > 0
+        ? `${entry.knownSites.toLocaleString("it-IT")} siti già noti`
+        : "ricerca web";
+    const extra = entry.sourceNames.length
+      ? ` + ${entry.sourceNames.length} ${entry.sourceNames.length === 1 ? "elenco" : "elenchi"}`
+      : "";
+    return (
+      <div className="search-chat-bubble bot">
+        <p>
+          {entry.knownSites > 0 ? (
+            <>
+              Per «{entry.query}» ho{" "}
+              <strong>{entry.knownSites.toLocaleString("it-IT")} siti già noti</strong>. Leggo prima
+              quelli.
+            </>
+          ) : (
+            <>
+              Per «{entry.query}» non ho ancora siti o elenchi salvati in questa zona. Parto dalla
+              ricerca web e leggo i risultati. Non invento indirizzi.
+            </>
+          )}
+        </p>
+        <div className="search-chat-plan">
+          <div>
+            <span>Cosa cerco</span>
+            <b>{target}</b>
+          </div>
+          <div>
+            <span>Fonte</span>
+            <b>
+              {source}
+              {extra}
+            </b>
+          </div>
+          <div>
+            <span>Cosa faccio</span>
+            <b>leggo, estraggo, controllo</b>
+          </div>
+        </div>
+        {entry.sourceNames.length > 0 && (
+          <p className="search-chat-sources">Elenchi: {entry.sourceNames.join(", ")}</p>
+        )}
+        {entry.seedListNames.length > 0 && (
+          <p className="search-chat-sources">Siti in coda: {entry.seedListNames.join(", ")}</p>
+        )}
+        {confirming && activePlanId === entry.id && (
+          <div className="search-chat-actions">
+            <Button type="button" size="sm" onClick={() => onConfirm(entry)} disabled={promoting}>
+              <Icon name="sparkle" size={16} className="size-4" />
+              Sì, procedi
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={onManual}>
+              Modifica
+            </Button>
+          </div>
+        )}
+      </div>
+    );
+  }
+  return (
+    <div
+      className={cn(
+        "search-chat-bubble bot search-chat-result",
+        entry.found === 0 && "search-chat-empty",
+      )}
+    >
+      {entry.found > 0 ? (
+        <>
+          <strong className="search-chat-result-title">
+            {entry.found.toLocaleString("it-IT")} indirizzi nuovi
+          </strong>
+          <p className="search-chat-meta">
+            {entry.pages.toLocaleString("it-IT")} pagine lette. Li trovi nella tabella.
+            {entry.cancelled
+              ? " Esplorazione fermata: i contatti trovati finora sono salvati."
+              : ""}
+          </p>
+          <Button type="button" size="sm" onClick={onAdd} disabled={promoting}>
+            {promoting
+              ? "Aggiungo…"
+              : `Aggiungi ${entry.found.toLocaleString("it-IT")} al database`}
+          </Button>
+        </>
+      ) : (
+        <>
+          <strong className="search-chat-result-title">
+            {entry.cancelled ? "Esplorazione fermata." : "Non ho trovato nuovi indirizzi."}
+          </strong>
+          <p className="search-chat-meta">
+            {entry.cancelled
+              ? "I contatti trovati finora sono salvati."
+              : "Ho letto i siti disponibili e non ho trovato email verificabili. Non voglio inventarle."}
+          </p>
+          <div className="search-chat-actions">
+            <Button type="button" size="sm" variant="outline" onClick={onManual}>
+              Cambia zona o tipo
+            </Button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+type Props = {
+  active: boolean;
+  databaseTotal: number;
+  onContactsChanged: () => void;
+  onOpenContacts?: () => void;
+};
+
+export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenContacts }: Props) {
   const [filters, setFilters] = useState<LeadFilters>(emptyLeadFilters);
   const [searchText, setSearchText] = useState("");
   const [options, setOptions] = useState<LeadFilterOptions>(emptyOptions);
@@ -283,29 +418,33 @@ export function SearchPage({
   const [hasLoaded, setHasLoaded] = useState(false);
   const [selected, setSelected] = useState<SearchLeadView | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [promoting, setPromoting] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<CrawlProgress | null>(null);
-  const [promoting, setPromoting] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [view, setView] = useState<"search" | "sources">("search");
 
-  const [directories, setDirectories] = useState<LeadDirectory[] | null>(null);
-  const [seedLists, setSeedLists] = useState<SeedListView[]>([]);
-  const [settings, setSettings] = useState<ContextDevSettings | null>(null);
-  const [yields, setYields] = useState<ChannelYield[]>([]);
-
-  const [query, setQuery] = useState("");
-  const [target, setTarget] = useState<{ category: string; subcategory: string } | null>(null);
+  const [chatInput, setChatInput] = useState("");
+  const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
+  const [phase, setPhase] = useState<"idle" | "confirm" | "running" | "done">("idle");
+  const [activePlanId, setActivePlanId] = useState<number | null>(null);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [target, setTarget] = useState<Target | null>(null);
   const [regione, setRegione] = useState("");
-  const [webQuery, setWebQuery] = useState("");
+
+  const [directories, setDirectories] = useState<LeadDirectory[]>([]);
+  const [seedLists, setSeedLists] = useState<SeedListView[]>([]);
   const [coverage, setCoverage] = useState<SubcategoryCoverage[]>([]);
-  const mapsEnabled = settings?.maps_enabled ?? false;
+  const [settings, setSettings] = useState<ContextDevSettings | null>(null);
 
   const generation = useRef(0);
   const mounted = useRef(true);
   const searchTimer = useRef<number | null>(null);
-  const lastProgressRefresh = useRef(0);
+  const chatRef = useRef<HTMLDivElement | null>(null);
+  const entryId = useRef(0);
   const stopped = useRef(false);
+  const runRef = useRef(0);
 
-  const runLabels = useMemo(() => new Map(runs.map((run) => [run.id, run.label])), [runs]);
   const refresh = useCallback(() => setRefreshKey((value) => value + 1), []);
 
   useEffect(() => {
@@ -318,63 +457,56 @@ export function SearchPage({
   }, []);
 
   useEffect(() => {
+    if (!active) return;
     let unlisten: (() => void) | undefined;
     void platform
       .listen<CrawlProgress>("lead-crawl-progress", (event) => {
         if (!mounted.current) return;
         setProgress(event.payload.finished ? null : event.payload);
-        const now = Date.now();
-        if (event.payload.finished || now - lastProgressRefresh.current >= 2_000) {
-          lastProgressRefresh.current = now;
-          refresh();
-        }
+        if (event.payload.finished) refresh();
       })
       .then((cleanup) => {
         unlisten = cleanup;
       });
     return () => unlisten?.();
-  }, [refresh]);
+  }, [active, refresh]);
 
   useEffect(() => {
     if (!active) return;
     const report = (error: unknown) => {
       if (mounted.current) toast.error(String(error));
     };
-    if (!directories) {
-      void listLeadDirectories()
-        .then((catalog) => mounted.current && setDirectories(catalog))
-        .catch(report);
-    }
-  }, [active, directories]);
-
-  useEffect(() => {
-    if (!active) return;
-    const report = (error: unknown) => {
-      if (mounted.current) toast.error(String(error));
-    };
+    void Promise.all([
+      listLeadDirectories(),
+      listSeedLists(),
+      listSubcategoryCoverage(null),
+      getContextdevSettings(),
+      listSearchRuns(),
+    ])
+      .then(([nextDirectories, nextSeedLists, nextCoverage, nextSettings, nextRuns]) => {
+        if (!mounted.current) return;
+        setDirectories(nextDirectories);
+        setSeedLists(nextSeedLists);
+        setCoverage(nextCoverage);
+        setSettings(nextSettings);
+        setRuns(nextRuns);
+      })
+      .catch(report);
     void getLeadFilterOptions([])
       .then((value) => mounted.current && setOptions(value))
       .catch(report);
-    void listSearchRuns()
-      .then((value) => mounted.current && setRuns(value))
-      .catch(report);
-    void listSeedLists()
-      .then((value) => mounted.current && setSeedLists(value))
-      .catch(report);
-    void getContextdevSettings()
-      .then((value) => mounted.current && setSettings(value))
-      .catch(report);
-    void listSubcategoryCoverage(regione || null)
-      .then((value) => mounted.current && setCoverage(value))
-      .catch(report);
-    void listChannelYields()
-      .then((value) => mounted.current && setYields(value))
-      .catch(report);
-  }, [active, refreshKey, regione]);
+  }, [active, refreshKey]);
 
   useEffect(() => {
-    setOffset(0);
-  }, [filters]);
+    if (chatEntries.length > 0) return;
+    setChatEntries([
+      {
+        id: ++entryId.current,
+        kind: "bot",
+        text: "Ciao. Dimmi che tipo di enti cerchi e dove. Posso usare gli elenchi e i siti che conosco, oppure cercare sul web se non ne ho.",
+      },
+    ]);
+  }, [chatEntries.length]);
 
   useEffect(() => {
     if (!active) return;
@@ -395,245 +527,275 @@ export function SearchPage({
       });
   }, [active, filters, offset, refreshKey]);
 
-  async function perform(label: string, action: () => Promise<string | null>) {
-    setBusy(label);
-    try {
-      const message = await action();
-      if (mounted.current && message) toast.success(message);
-    } catch (error) {
-      if (mounted.current) toast.error(String(error));
-    } finally {
-      if (mounted.current) {
-        setBusy(null);
-        setProgress(null);
-        refresh();
-      }
-    }
+  useEffect(() => {
+    const chat = chatRef.current;
+    if (chat) chat.scrollTop = chat.scrollHeight;
+  }, [chatEntries.length, busy, progress]);
+
+  async function refreshCoverage(region: string | null) {
+    const rows = await listSubcategoryCoverage(region).catch(() => null);
+    if (rows) setCoverage(rows);
+    return rows ?? coverage;
   }
 
-  const runMessage = (summary: { lead_count: number; page_count: number }) =>
-    `${summary.lead_count.toLocaleString("it-IT")} lead` +
-    (summary.page_count ? `, ${summary.page_count.toLocaleString("it-IT")} pagine lette` : "");
-
-  const current = target
-    ? coverage.find(
-        (row) => row.category === target.category && row.subcategory === target.subcategory,
+  function matchingSeedLists(
+    category: string | null | undefined,
+    subcategory: string | null | undefined,
+  ) {
+    if (!category || !subcategory) return [];
+    return seedLists
+      .filter(
+        (list) =>
+          list.list_name.startsWith("Base:") &&
+          list.category === category &&
+          list.subcategory === subcategory,
       )
-    : undefined;
-  const isSchool = target?.category === "Istruzione";
-  const structuredDirectories = useMemo(
-    () => (directories ?? []).filter((entry) => entry.data_url),
-    [directories],
-  );
-  const resetTargets = useMemo(
-    () =>
-      (directories ?? []).filter(
-        (entry) =>
-          target !== null &&
-          !entry.data_url &&
-          entry.category === target.category &&
-          entry.subcategory === target.subcategory &&
-          (!regione || !entry.regions || entry.regions.includes(regione)),
-      ),
-    [directories, target, regione],
-  );
+      .map((list) => `${list.list_name} · ${list.total.toLocaleString("it-IT")} siti`);
+  }
 
-  async function understand() {
+  function push(entry: ChatEntryInput) {
+    const next = { ...entry, id: ++entryId.current } as ChatEntry;
+    setChatEntries((previous) => [...previous, next]);
+    return next;
+  }
+
+  async function planFor(query: string) {
     const trimmed = query.trim();
-    if (!trimmed) {
-      toast.error("Descrivi cosa cerchi.");
+    if (!trimmed || busy !== null) {
+      if (!trimmed) toast.error("Scrivi cosa vuoi trovare.");
       return;
     }
-    await perform("Capisco la richiesta", async () => {
+    setPhase("idle");
+    setActivePlanId(null);
+    push({ kind: "user", text: trimmed });
+    setChatInput("");
+    setBusy("Capisco la richiesta");
+    try {
       const plan = await planLeadRequest(trimmed);
       if (!plan.category || !plan.subcategory) {
-        toast.error("Non ho capito che tipo di ente cerchi: sceglilo dall'elenco.");
-        return null;
+        push({
+          kind: "error",
+          text: "Non ho capito che tipo di ente cerchi. Sceglilo qui sotto, oppure scrivilo in modo più semplice.",
+        });
+        setManualOpen(true);
+        return;
       }
-      setTarget({ category: plan.category, subcategory: plan.subcategory });
-      setRegione(plan.regione ?? "");
-      setWebQuery(plan.web_query.trim());
-      return null;
-    });
-  }
-
-  function pickTarget(value: string) {
-    const [category, subcategory] = value.split("|");
-    setTarget(value ? { category, subcategory } : null);
-    setWebQuery("");
-  }
-
-  async function findSites(list: SeedListView) {
-    const cap = settings?.max_credits_per_run ?? 0;
-    const batch = cap > 0 ? Math.min(MAX_SITES_TO_FIND, cap) : MAX_SITES_TO_FIND;
-    const confirmed = await confirmDialog({
-      title: `Cercare i siti di ${list.list_name}?`,
-      description: `${list.without_site.toLocaleString("it-IT")} enti senza sito: una ricerca web ciascuna, ≈ ${list.without_site.toLocaleString("it-IT")} crediti context.dev (con Google Maps acceso il costo di una ricerca non è documentato). Va avanti a lotti da ${batch.toLocaleString("it-IT")} finché gli enti finiscono; Ferma la interrompe.`,
-      actionLabel: "Cerca",
-    });
-    if (!confirmed) return;
-    stopped.current = false;
-    void perform(`Ricerca dei siti di ${list.list_name}`, async () => {
-      let found = 0;
-      let left = list.without_site;
-      while (!stopped.current) {
-        try {
-          found += await findSeedSites(list.list_name, batch);
-        } catch (error) {
-          if (String(error).includes("Nessun ente senza sito")) break;
-          throw error;
-        }
-        const rows = await listSeedLists();
-        const now = rows.find((row) => row.list_name === list.list_name)?.without_site ?? 0;
-        const progressed = now < left;
-        left = now;
-        if (!left || !progressed) break;
-      }
-      const rest = left ? ` · ${left.toLocaleString("it-IT")} ancora senza sito` : "";
-      return `${list.list_name}: ${found.toLocaleString("it-IT")} siti trovati da leggere${rest}`;
-    });
-  }
-
-  async function readBatch(limit: number) {
-    if (!target) return null;
-    const { pagesPerSite, schoolPdfs } = loadExplorePrefs();
-    try {
-      return await exploreSeeds({
-        listName: null,
-        category: target.category,
-        subcategory: target.subcategory,
-        regione: regione || null,
-        limit,
-        maxPages: pagesPerSite,
-        maxPdfs: schoolPdfs,
+      const rows = await listSubcategoryCoverage(plan.regione).catch(() => coverage);
+      const current = rows.find(
+        (row) => row.category === plan.category && row.subcategory === plan.subcategory,
+      );
+      const sourceNames = plan.source_ids
+        .map((id) => directories.find((entry) => entry.id === id)?.name)
+        .filter((name): name is string => Boolean(name));
+      const seedListNames = matchingSeedLists(plan.category, plan.subcategory);
+      const entry = push({
+        kind: "plan",
+        plan,
+        query: trimmed,
+        knownSites: current?.sites ?? 0,
+        pending: current?.pending ?? 0,
+        sourceNames,
+        seedListNames,
       });
+      setActivePlanId(entry.id);
+      setPhase("confirm");
     } catch (error) {
-      if (String(error).includes("Nessun sito")) return null;
-      throw error;
+      push({ kind: "error", text: String(error) });
+      toast.error(String(error));
+    } finally {
+      setBusy(null);
     }
   }
 
-  async function readSites() {
-    if (!target || !current) return;
+  async function readAllSites(plan: LeadPlan): Promise<RunTotals> {
+    if (!plan.category || !plan.subcategory) return { lead_count: 0, page_count: 0 };
     const { pagesPerSite, schoolPdfs } = loadExplorePrefs();
-    const perSite = 1 + pagesPerSite + (isSchool ? schoolPdfs : 0);
+    const perSite = 1 + pagesPerSite + (plan.category === "Istruzione" ? schoolPdfs : 0);
     const cap = settings?.max_credits_per_run ?? 0;
     const limit =
       cap > 0
         ? Math.min(MAX_SITES_PER_RUN, Math.max(1, Math.floor(cap / perSite)))
         : MAX_SITES_PER_RUN;
-    const confirmed = await confirmDialog({
-      title: `Leggere i siti: ${target.subcategory}?`,
-      description: `≈ ${current.pending.toLocaleString("it-IT")} siti, ≈ ${(current.pending * perSite).toLocaleString("it-IT")} crediti context.dev di norma (home + ${pagesPerSite - 1} pagine per sito; di più, fino a 10 pagine, sui siti che continuano a dare indirizzi nuovi). La lettura va avanti a lotti finché i siti finiscono; si ferma prima se premi Ferma o i crediti scendono alla riserva. I siti letti da meno di 30 giorni non si rileggono.`,
-      actionLabel: "Leggi",
-    });
-    if (!confirmed) return;
-    stopped.current = false;
-    void perform(`Lettura dei siti: ${target.subcategory}`, async () => {
-      let totals: RunTotals = { lead_count: 0, page_count: 0 };
-      let left = current.pending;
-      while (!stopped.current) {
-        const part = await readBatch(limit);
-        if (!part) {
-          left = 0;
-          break;
-        }
-        totals = addTotals(totals, part);
-        const rows = await listSubcategoryCoverage(regione || null);
-        const now = rows.find(
-          (row) => row.category === target.category && row.subcategory === target.subcategory,
-        )?.pending;
-        if (now === undefined || now >= left) break;
-        left = now;
-      }
-      const rest = left ? ` · ${left.toLocaleString("it-IT")} ancora da leggere` : "";
-      return `Lettura conclusa: ${runMessage(totals)}${rest}`;
-    });
-  }
-
-  async function findMoreSites() {
-    if (!target || !regione) return;
-    const entries = (directories ?? []).filter(
-      (entry) =>
-        !entry.data_url &&
-        entry.category === target.category &&
-        entry.subcategory === target.subcategory &&
-        (!entry.regions || entry.regions.includes(regione)),
-    );
-    const lists = entries.length
-      ? `Legge gli elenchi pubblici (${entries.map((entry) => entry.name).join(", ")}; 1 credito a pagina) e `
-      : "";
-    const confirmed = await confirmDialog({
-      title: `Cercare altri siti: ${target.subcategory}?`,
-      description: `${lists}cerca sul web «${target.subcategory}» in ${regione}: una ricerca per provincia, 1 credito ciascuna. I siti nuovi si aggiungono a quelli da leggere, poi premi Leggi i siti.`,
-      actionLabel: "Cerca",
-    });
-    if (!confirmed) return;
-    stopped.current = false;
-    void perform(`Ricerca di altri siti: ${target.subcategory}`, async () => {
-      let newSites = 0;
-      const problems: string[] = [];
-      const attempt = async (name: string, step: () => Promise<number>) => {
-        if (stopped.current) return;
-        try {
-          newSites += await step();
-        } catch (error) {
-          problems.push(`${name}: ${String(error)}`);
-        }
-      };
-      for (const entry of entries) {
-        await attempt(entry.name, async () => {
-          await exploreDirectory({ sourceId: entry.id });
-          return 0;
+    let totals: RunTotals = { lead_count: 0, page_count: 0 };
+    let left = Number.POSITIVE_INFINITY;
+    for (let index = 0; index < 50 && !stopped.current; index += 1) {
+      let part: RunTotals | null = null;
+      try {
+        part = await exploreSeeds({
+          listName: null,
+          category: plan.category,
+          subcategory: plan.subcategory,
+          regione: plan.regione || null,
+          limit,
+          maxPages: pagesPerSite,
+          maxPdfs: schoolPdfs,
+          maxCredits: cap,
         });
+      } catch (error) {
+        if (String(error).includes("Nessun sito")) return totals;
+        throw error;
       }
-      const scope = { category: target.category, subcategory: target.subcategory, regione };
-      const searchScope = {
+      totals = addTotals(totals, part);
+      const rows = await listSubcategoryCoverage(plan.regione || null).catch(() => null);
+      if (!rows) break;
+      const now =
+        rows.find((row) => row.category === plan.category && row.subcategory === plan.subcategory)
+          ?.pending ?? 0;
+      if (now === 0 || now >= left) break;
+      left = now;
+    }
+    return totals;
+  }
+
+  async function explorePlanSources(plan: LeadPlan) {
+    let leads = 0;
+    let pages = 0;
+    for (const sourceId of plan.source_ids) {
+      if (stopped.current) break;
+      try {
+        const summary = await exploreDirectory({ sourceId });
+        leads += summary.lead_count;
+        pages += summary.page_count;
+      } catch (error) {
+        push({ kind: "error", text: String(error) });
+      }
+    }
+    return { lead_count: leads, page_count: pages };
+  }
+
+  async function discoverWeb(plan: LeadPlan) {
+    if (!plan.category || !plan.subcategory) return;
+    const scope = {
+      category: plan.category,
+      subcategory: plan.subcategory,
+      regione: plan.regione || null,
+      maxCredits: settings?.max_credits_per_run ?? 0,
+    };
+    try {
+      await discoverBySearch({
         ...scope,
-        ...(webQuery.trim() ? { query: webQuery.trim() } : {}),
-      };
-      await attempt("Ricerca sul web", async () => (await discoverBySearch(searchScope)).accepted);
-      if (mapsEnabled) {
-        await attempt("Google Maps", async () => (await discoverByMaps(scope)).accepted);
+        ...(plan.web_query.trim() ? { query: plan.web_query.trim() } : {}),
+      });
+    } catch (error) {
+      push({ kind: "error", text: `Ricerca web: ${String(error)}` });
+    }
+    if (settings?.maps_enabled && !stopped.current) {
+      try {
+        await discoverByMaps(scope);
+      } catch (error) {
+        push({ kind: "error", text: `Google Maps: ${String(error)}` });
       }
-      if (problems.length > 0) toast.error(problems.join(" · "));
-      return `${newSites.toLocaleString("it-IT")} siti nuovi da leggere`;
-    });
+    }
   }
 
-  async function importDirectory(entry: LeadDirectory) {
-    const confirmed = await confirmDialog({
-      title: `Importare ${entry.name}?`,
-      description: `${entry.note} L'elenco è strutturato: non usa crediti context.dev.`,
-      actionLabel: "Importa",
-    });
-    if (!confirmed) return;
-    void perform(`Importo ${entry.name}`, async () => {
-      const summary = await exploreDirectory({ sourceId: entry.id });
-      return `${summary.lead_count.toLocaleString("it-IT")} indirizzi importati`;
-    });
+  async function runPlan(plan: LeadPlan, query: string) {
+    setBusy("Cerco i contatti");
+    setPhase("running");
+    setActivePlanId(null);
+    stopped.current = false;
+    runRef.current += 1;
+    let totals: RunTotals = { lead_count: 0, page_count: 0 };
+    let extra: RunTotals = { lead_count: 0, page_count: 0 };
+    try {
+      totals = await readAllSites(plan);
+      if (!stopped.current && totals.lead_count === 0 && plan.source_ids.length > 0) {
+        extra = await explorePlanSources(plan);
+        if (!stopped.current) {
+          totals = addTotals(totals, await readAllSites(plan));
+        }
+      }
+      if (!stopped.current && totals.lead_count + extra.lead_count === 0) {
+        await discoverWeb(plan);
+        if (!stopped.current) {
+          totals = addTotals(totals, await readAllSites(plan));
+        }
+      }
+      const found = totals.lead_count + extra.lead_count;
+      const pages = totals.page_count + extra.page_count;
+      push({
+        kind: "result",
+        found,
+        pages,
+        cancelled: stopped.current,
+      });
+      setPhase("done");
+      refresh();
+      if (found === 0) {
+        toast.warning(`Nessun nuovo indirizzo per «${query}».`);
+      } else {
+        toast.success(`${found.toLocaleString("it-IT")} indirizzi nuovi trovati.`);
+      }
+    } catch (error) {
+      push({ kind: "error", text: String(error) });
+      toast.error(String(error));
+      setPhase("idle");
+    } finally {
+      setBusy(null);
+      setProgress(null);
+    }
   }
 
-  async function resetCursors() {
-    if (!target) return;
-    const entries = resetTargets;
-    if (!entries.length) return;
-    const confirmed = await confirmDialog({
-      title: `Riparti da capo: ${target.subcategory}?`,
-      description: `Azzera il punto di ripresa di ${
-        entries.length === 1 ? "1 elenco" : `${entries.length} elenchi`
-      }: la prossima lettura ricomincia dalla prima pagina.`,
-      actionLabel: "Riparti",
+  async function confirmPlan(entry: ChatEntry) {
+    if (entry.kind !== "plan" || busy !== null) return;
+    await runPlan(entry.plan, entry.query);
+  }
+
+  async function manualSearch() {
+    if (!target) {
+      toast.error("Scegli il tipo di ente.");
+      setManualOpen(true);
+      return;
+    }
+    if (busy !== null) return;
+    const sourceIds = directories
+      .filter(
+        (entry) =>
+          entry.category === target.category &&
+          entry.subcategory === target.subcategory &&
+          (!regione || !entry.regions || entry.regions.includes(regione)),
+      )
+      .map((entry) => entry.id);
+    const plan: LeadPlan = {
+      ...emptyPlan(),
+      category: target.category,
+      subcategory: target.subcategory,
+      regione: regione || null,
+      source_ids: sourceIds,
+    };
+    const rows = await refreshCoverage(plan.regione);
+    const current = rows.find(
+      (row) => row.category === plan.category && row.subcategory === plan.subcategory,
+    );
+    const sourceNames = sourceIds
+      .map((id) => directories.find((entry) => entry.id === id)?.name)
+      .filter((name): name is string => Boolean(name));
+    const seedListNames = matchingSeedLists(target.category, target.subcategory);
+    push({ kind: "user", text: `Cerco ${target.subcategory} in ${regione || "tutta Italia"}` });
+    const entry = push({
+      kind: "plan",
+      plan,
+      query: target.subcategory,
+      knownSites: current?.sites ?? 0,
+      pending: current?.pending ?? 0,
+      sourceNames,
+      seedListNames,
     });
-    if (!confirmed) return;
-    void perform(`Riparto ${target.subcategory}`, async () => {
-      const removed = await resetDirectoryCursors(entries.map((entry) => entry.id));
-      return removed === 0
-        ? "Nessun elenco da azzerare"
-        : removed === 1
-          ? "1 elenco azzerato"
-          : `${removed} elenchi azzerati`;
-    });
+    setActivePlanId(entry.id);
+    setPhase("confirm");
+    setChatInput("");
+  }
+
+  function stop() {
+    stopped.current = true;
+    void cancelLeadCrawl();
+  }
+
+  function onSearchChange(value: string) {
+    setSearchText(value);
+    if (searchTimer.current) window.clearTimeout(searchTimer.current);
+    searchTimer.current = window.setTimeout(() => {
+      setFilters((previous) => ({ ...previous, query: value }));
+    }, 300);
   }
 
   async function addToDatabase() {
@@ -655,9 +817,7 @@ export function SearchPage({
         parts.push(`${report.skipped_blacklist.toLocaleString("it-IT")} in blacklist`);
       }
       if (report.unverified > 0) {
-        parts.push(
-          `${report.unverified.toLocaleString("it-IT")} in attesa di verifica del dominio`,
-        );
+        parts.push(`${report.unverified.toLocaleString("it-IT")} in attesa di verifica`);
       }
       toast.success(`Lead aggiunti al database: ${parts.join(", ")}`);
       onContactsChanged();
@@ -683,17 +843,27 @@ export function SearchPage({
     }
   }
 
-  function onSearchChange(value: string) {
-    setSearchText(value);
-    if (searchTimer.current) window.clearTimeout(searchTimer.current);
-    searchTimer.current = window.setTimeout(() => {
-      setFilters((previous) => ({ ...previous, query: value }));
-    }, 300);
+  function openManual() {
+    setManualOpen(true);
   }
+
+  const runLabels = useMemo(() => new Map(runs.map((run) => [run.id, run.label])), [runs]);
+  const confirming = phase === "confirm" && busy === null;
+  const working = busy !== null;
+  const activeFilters = activeFilterCount(filters);
 
   if (!active) return null;
 
-  const working = busy !== null;
+  if (view === "sources") {
+    return (
+      <SourcesPage
+        active={active}
+        databaseTotal={databaseTotal}
+        onBack={() => setView("search")}
+        onOpenContacts={onOpenContacts}
+      />
+    );
+  }
 
   return (
     <section className="content-island" aria-label="Cerca lead">
@@ -702,8 +872,8 @@ export function SearchPage({
           <div>
             <h1>Cerca lead</h1>
             <p className="topbar-description">
-              Cerca sul web o leggi gli elenchi pubblici con context.dev. I lead restano qui, con
-              gli stessi campi dei contatti, finché non li aggiungi al database.
+              Scrivi cosa cerchi: l'assistente sceglie dove guardare e ti mostra solo i contatti
+              nuovi. La tabella resta qui, con i filtri di sempre.
             </p>
           </div>
           <div className="header-metrics">
@@ -711,6 +881,10 @@ export function SearchPage({
               <span>Lead filtrati</span>
               <strong>{total.toLocaleString("it-IT")}</strong>
             </div>
+            <Button type="button" variant="outline" size="sm" onClick={() => setView("sources")}>
+              <Icon name="folder" size={16} className="size-4" />
+              Da dove cerco
+            </Button>
             <Button
               onClick={() => void addToDatabase()}
               disabled={working || promoting || total === 0}
@@ -722,75 +896,100 @@ export function SearchPage({
         </header>
       </div>
 
-      {working && (
-        <div className="island-section">
-          <Card className="import-progress" role="status">
-            <strong>{busy}</strong>
-            <span>
-              {progress
-                ? `${progress.done} di ${progress.total} siti, ${progress.leads.toLocaleString("it-IT")} lead, ${(progress.credits_used ?? 0).toLocaleString("it-IT")} crediti${progress.host ? ` · ${progress.host}` : ""}`
-                : "In corso…"}
-            </span>
-            {progress && (
-              <Progress
-                value={(progress.done / Math.max(1, progress.total)) * 100}
-                className="col-span-full w-full"
+      <div className="search-layout">
+        <aside className="search-chat" aria-label="Assistente">
+          <header className="search-chat-head">
+            <div>
+              <strong>Assistente</strong>
+              <span>{phase === "running" ? "sto cercando" : "pronto"}</span>
+            </div>
+            <Badge variant={phase === "running" ? "warning" : "default"}>
+              {phase === "running" ? "Al lavoro" : "Pronto"}
+            </Badge>
+          </header>
+          <div className="search-chat-body" ref={chatRef} aria-live="polite">
+            {chatEntries.map((entry) => (
+              <ChatBubble
+                key={entry.id}
+                entry={entry}
+                activePlanId={activePlanId}
+                confirming={confirming}
+                onConfirm={(value) => void confirmPlan(value)}
+                onManual={openManual}
+                onAdd={() => void addToDatabase()}
+                promoting={promoting}
               />
+            ))}
+            {working && (
+              <Card className="search-chat-progress" role="status">
+                <div className="search-chat-progress-head">
+                  <strong>{busy}</strong>
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="icon-sm"
+                    aria-label="Ferma esplorazione"
+                    title="Ferma esplorazione"
+                    onClick={stop}
+                  >
+                    <Icon name="stop" />
+                  </Button>
+                </div>
+                <span>
+                  {progress
+                    ? `${progress.done} di ${progress.total} siti, ${progress.leads.toLocaleString("it-IT")} lead${progress.host ? ` · ${progress.host}` : ""}`
+                    : "In corso…"}
+                </span>
+                {progress && (
+                  <Progress
+                    value={(progress.done / Math.max(1, progress.total)) * 100}
+                    className="w-full"
+                  />
+                )}
+              </Card>
             )}
-            <div className="import-progress-actions">
-              <Button
-                variant="destructive"
-                size="icon"
-                aria-label="Ferma esplorazione"
-                title="Ferma esplorazione"
-                onClick={() => {
-                  stopped.current = true;
-                  void cancelLeadCrawl();
-                }}
-              >
-                <Icon name="stop" />
-              </Button>
-            </div>
-          </Card>
-        </div>
-      )}
-
-      <Step
-        title="Cosa vuoi trovare?"
-        description="Scegli il tipo di ente, o scrivilo con parole tue e l'IA lo sceglie. L'app conosce già molti siti: li legge tutti e solo dopo ne cerca altri."
-      >
-        <div className="search-query-block">
-          <div className="search-query-row">
-            <div className="search-field">
-              <Icon name="search" size={16} className="search-field-icon" />
-              <Input
-                className="h-10 pl-9 text-sm"
-                value={query}
-                onChange={(event) => setQuery(event.currentTarget.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !working) void understand();
-                }}
-                placeholder="Scrivi cosa cerchi, per esempio i direttori artistici dei teatri della Lombardia"
-                aria-label="Descrizione della ricerca lead"
-              />
-            </div>
+          </div>
+          <div className="search-chat-composer">
+            <Input
+              value={chatInput}
+              onChange={(event) => setChatInput(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                  void planFor(chatInput);
+                }
+              }}
+              placeholder="Per esempio: pro loco in Lombardia"
+              aria-label="Messaggio per l'assistente"
+              disabled={working}
+            />
             <Button
-              className="h-10 px-4"
-              onClick={() => void understand()}
-              disabled={working || !query.trim()}
+              type="button"
+              onClick={() => void planFor(chatInput)}
+              disabled={working || !chatInput.trim()}
             >
-              <Icon name="sparkle" size={16} className="size-4" />
-              Cerca
+              Invia
             </Button>
           </div>
-          <div className="search-query-row">
-            <div className="search-select search-select-wide">
+          <details
+            className="search-manual"
+            open={manualOpen}
+            onToggle={(event) => setManualOpen(event.currentTarget.open)}
+          >
+            <summary>Preferisci scegliere tipo e regione?</summary>
+            <div className="search-manual-body">
               <SingleSelect
                 label="Tipo di ente"
                 placeholder="Scegli il tipo di ente…"
                 searchPlaceholder="Cerca un tipo di ente…"
                 value={target ? `${target.category}|${target.subcategory}` : ""}
-                onChange={pickTarget}
+                onChange={(value) => {
+                  if (!value) {
+                    setTarget(null);
+                    return;
+                  }
+                  const [category, subcategory] = value.split("|");
+                  setTarget({ category, subcategory });
+                }}
                 disabled={working}
                 options={coverage.map((row) => ({
                   value: `${row.category}|${row.subcategory}`,
@@ -799,342 +998,198 @@ export function SearchPage({
                   group: row.category,
                 }))}
               />
-            </div>
-            <div className="search-select">
               <SingleSelect
-                label="Regione da cercare"
+                label="Regione"
                 placeholder="Tutta Italia"
                 searchPlaceholder="Cerca una regione…"
                 value={regione}
-                onChange={(value) => {
-                  setRegione(value);
-                  setWebQuery("");
-                }}
+                onChange={setRegione}
                 disabled={working}
                 options={[
                   { value: "", label: "Tutta Italia" },
                   ...REGIONI.map((name) => ({ value: name, label: name })),
                 ]}
               />
-            </div>
-          </div>
-        </div>
-      </Step>
-
-      {structuredDirectories.length > 0 && (
-        <Step
-          title="Elenchi nazionali"
-          description="Fonti strutturate che coprono tutta l'Italia: l'import non usa crediti context.dev."
-        >
-          <ul className="search-sources" aria-label="Elenchi nazionali">
-            {structuredDirectories.map((entry) => (
-              <SourceCard
-                key={entry.id}
-                title={entry.name}
-                note={`${entry.publisher} · ${entry.note}`}
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => void manualSearch()}
+                disabled={working || !target}
               >
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void importDirectory(entry)}
-                  disabled={working}
-                  aria-label={`Importa ${entry.name}`}
-                >
-                  Importa elenco
-                </Button>
-              </SourceCard>
-            ))}
-          </ul>
-        </Step>
-      )}
+                Cerca
+              </Button>
+            </div>
+          </details>
+        </aside>
 
-      {target && current && (
-        <Step
-          title={`${target.subcategory} · ${regione || "tutta Italia"}`}
-          description="Quanti siti conosciamo e a che punto è la lettura."
-        >
-          <p aria-live="polite">
-            {current.sites.toLocaleString("it-IT")} siti noti ·{" "}
-            {current.crawled.toLocaleString("it-IT")} letti ·{" "}
-            {current.pending.toLocaleString("it-IT")} da leggere ·{" "}
-            {current.leads.toLocaleString("it-IT")} indirizzi trovati
-            {current.leads ? ` (${current.new_leads.toLocaleString("it-IT")} nuovi)` : ""}
-            {current.credits
-              ? ` · ${current.credits.toLocaleString("it-IT")} crediti${
-                  current.new_leads
-                    ? ` (${(current.credits / current.new_leads).toLocaleString("it-IT", { maximumFractionDigits: 1 })} per indirizzo nuovo)`
-                    : ""
-                }`
-              : ""}
-            {current.failed ? ` · ${current.failed.toLocaleString("it-IT")} non raggiungibili` : ""}
-            {current.to_verify
-              ? ` · ${current.to_verify.toLocaleString("it-IT")} da verificare`
-              : ""}
-          </p>
-          <Progress
-            value={((current.crawled + current.failed) / Math.max(1, current.sites)) * 100}
-            className="w-full"
-          />
-          <div className="actions-row">
-            <Button onClick={() => void readSites()} disabled={working || current.pending === 0}>
-              <Icon name="sparkle" size={16} className="size-4" />
-              Leggi i siti
-            </Button>
+        <div className="search-results" aria-label="Lead trovati">
+          <div className="search-results-head">
+            <div>
+              <h2>Lead trovati</h2>
+              <span>
+                {total.toLocaleString("it-IT")} in area di prova
+                {leads.length ? ` · ${offset + 1}–${Math.min(offset + leads.length, total)}` : ""}
+              </span>
+            </div>
             <Button
+              type="button"
               variant="outline"
-              onClick={() => void findMoreSites()}
-              disabled={working || current.pending > 0 || !regione}
-            >
-              Cerca altri siti
-            </Button>
-            <Button
-              variant="outline"
-              onClick={() => void resetCursors()}
-              disabled={working || resetTargets.length === 0}
-            >
-              Riparti da capo
-            </Button>
-          </div>
-          <p className="search-source-note">
-            {current.pending > 0
-              ? "Prima si leggono i siti già noti; poi si può cercarne altri."
-              : !regione
-                ? "Per cercare altri siti scegli una regione."
-                : "Cerca negli elenchi pubblici e sul web in questa regione (usa crediti)."}
-          </p>
-        </Step>
-      )}
-
-      {seedLists.some((list) => list.without_site > 0) && (
-        <Step
-          title="Trova i siti mancanti"
-          description="Enti noti solo per nome: la ricerca web trova il loro sito e lo controlla prima che tu lo legga."
-        >
-          <ul className="search-sources" aria-label="Enti senza sito">
-            {seedLists
-              .filter((list) => list.without_site > 0)
-              .map((list) => (
-                <SourceCard
-                  key={`find:${list.list_name}`}
-                  title={`${list.list_name}: enti senza sito`}
-                  note={`${list.without_site.toLocaleString("it-IT")} enti noti solo per nome: la ricerca web trova il sito e lo controlla prima di leggerlo`}
-                >
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void findSites(list)}
-                    disabled={working}
-                    aria-label={`Trova i siti di ${list.list_name}`}
-                  >
-                    Trova i siti
-                  </Button>
-                </SourceCard>
-              ))}
-          </ul>
-        </Step>
-      )}
-
-      {yields.length > 0 && (
-        <div className="island-section">
-          <Panel
-            title="Resa delle fonti di siti nuovi"
-            description="Crediti spesi per trovare e leggere i siti di ogni fonte, e indirizzi nuovi trovati."
-          >
-            <Table aria-label="Resa per fonte">
-              <TableHeader>
-                <TableRow>
-                  <TableHead>fonte</TableHead>
-                  <TableHead>siti</TableHead>
-                  <TableHead>crediti</TableHead>
-                  <TableHead>email nuove</TableHead>
-                  <TableHead>crediti per email</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {yields.map((row) => {
-                  const spent = row.discovery_credits + row.reading_credits;
-                  return (
-                    <TableRow key={row.channel}>
-                      <TableCell>{row.channel}</TableCell>
-                      <TableCell className="cell-num">
-                        {row.seeds.toLocaleString("it-IT")}
-                      </TableCell>
-                      <TableCell className="cell-num">{spent.toLocaleString("it-IT")}</TableCell>
-                      <TableCell className="cell-num">
-                        {row.new_emails.toLocaleString("it-IT")}
-                      </TableCell>
-                      <TableCell className="cell-num">
-                        {row.new_emails
-                          ? (spent / row.new_emails).toLocaleString("it-IT", {
-                              maximumFractionDigits: 1,
-                            })
-                          : "—"}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          </Panel>
-        </div>
-      )}
-
-      <div className="island-section search-section">
-        <header className="search-section-head">
-          <h2>Lead trovati</h2>
-          <p>
-            Filtra, controlla ed esporta i lead prima di aggiungerli al database. Il testo cerca
-            anche nel ruolo: per esempio «artistico» trova «direttore artistico» e «direzione
-            artistica».
-          </p>
-        </header>
-        <div className="filter-bar-row">
-          <div className="search-field" role="search">
-            <Icon name="search" size={16} className="search-field-icon" />
-            <Input
-              className="search-wide pl-9"
-              value={searchText}
-              onChange={(event) => onSearchChange(event.currentTarget.value)}
-              placeholder="Cerca email, ente, persona, ruolo, località…"
-              aria-label="Cerca nei lead"
-            />
-          </div>
-          <div className="actions-row">
-            <Button
-              variant="outline"
-              disabled={!total}
+              size="sm"
+              disabled={!total || working}
               title="Esporta solo mail ordinarie: PEC e indirizzi in blacklist restano fuori"
               onClick={() => void exportEmails()}
             >
               <Icon name="download" size={16} className="size-4 text-faint" />
               Esporta email
             </Button>
+          </div>
+          <div className="search-results-tools">
+            <div className="search-field" role="search">
+              <Icon name="search" size={16} className="search-field-icon" />
+              <Input
+                className="pl-9"
+                value={searchText}
+                onChange={(event) => onSearchChange(event.currentTarget.value)}
+                placeholder="Cerca email, ente, persona, ruolo, località…"
+                aria-label="Cerca nei lead"
+              />
+            </div>
             <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setFiltersOpen((value) => !value)}
+            >
+              Filtri{activeFilters > 0 ? ` (${activeFilters})` : ""}
+            </Button>
+            <Button
+              type="button"
               variant="ghost"
+              size="sm"
               onClick={() => {
                 setSearchText("");
                 setFilters(emptyLeadFilters());
               }}
             >
-              Azzera filtri
+              Azzera
             </Button>
           </div>
-        </div>
-        <div className="advanced-filters-grid">
-          <MultiFilter
-            label="Ricerca"
-            options={options.run}
-            value={filters.run}
-            onChange={(run) => setFilters({ ...filters, run })}
-            formatValue={(value) => runLabels.get(value) ?? value}
-          />
-          <MultiFilter
-            label="Categoria"
-            options={options.category}
-            value={filters.category}
-            onChange={(category) => setFilters({ ...filters, category })}
-          />
-          <MultiFilter
-            label="Sottocategoria"
-            options={options.subcategory}
-            value={filters.subcategory}
-            onChange={(subcategory) => setFilters({ ...filters, subcategory })}
-          />
-          <MultiFilter
-            label="Regione"
-            options={options.regione}
-            value={filters.regione}
-            onChange={(regione) => setFilters({ ...filters, regione })}
-          />
-          <MultiFilter
-            label="Provincia"
-            options={options.provincia}
-            value={filters.provincia}
-            onChange={(provincia) => setFilters({ ...filters, provincia })}
-          />
-          <MultiFilter
-            label="Metodo"
-            options={options.method}
-            value={filters.method}
-            onChange={(method) => setFilters({ ...filters, method })}
-            formatValue={formatMethod}
-          />
-          <MultiFilter
-            label="PEC"
-            options={options.pec}
-            value={filters.pec}
-            onChange={(pec) => setFilters({ ...filters, pec })}
-            formatValue={(value) => (value === "pec" ? "PEC" : "Mail ordinaria (standard)")}
-          />
-          <MultiFilter
-            label="Stato"
-            options={options.stato}
-            value={filters.stato}
-            onChange={(stato) => setFilters({ ...filters, stato })}
-            formatValue={formatStato}
-          />
+          <div className={cn("search-results-filters", filtersOpen && "open")}>
+            <MultiFilter
+              label="Ricerca"
+              options={options.run}
+              value={filters.run}
+              onChange={(run) => setFilters({ ...filters, run })}
+              formatValue={(value) => runLabels.get(value) ?? value}
+            />
+            <MultiFilter
+              label="Categoria"
+              options={options.category}
+              value={filters.category}
+              onChange={(category) => setFilters({ ...filters, category })}
+            />
+            <MultiFilter
+              label="Sottocategoria"
+              options={options.subcategory}
+              value={filters.subcategory}
+              onChange={(subcategory) => setFilters({ ...filters, subcategory })}
+            />
+            <MultiFilter
+              label="Regione"
+              options={options.regione}
+              value={filters.regione}
+              onChange={(regioneValue) => setFilters({ ...filters, regione: regioneValue })}
+            />
+            <MultiFilter
+              label="Provincia"
+              options={options.provincia}
+              value={filters.provincia}
+              onChange={(provincia) => setFilters({ ...filters, provincia })}
+            />
+            <MultiFilter
+              label="Metodo"
+              options={options.method}
+              value={filters.method}
+              onChange={(method) => setFilters({ ...filters, method })}
+              formatValue={formatMethod}
+            />
+            <MultiFilter
+              label="PEC"
+              options={options.pec}
+              value={filters.pec}
+              onChange={(pec) => setFilters({ ...filters, pec })}
+              formatValue={(value) => (value === "pec" ? "PEC" : "Mail ordinaria (standard)")}
+            />
+            <MultiFilter
+              label="Stato"
+              options={options.stato}
+              value={filters.stato}
+              onChange={(stato) => setFilters({ ...filters, stato })}
+              formatValue={formatStato}
+            />
+          </div>
+          <div className="search-results-table">
+            <div className="contacts-table-shell">
+              <div className="contacts-table-wrap">
+                <Table className="contacts-table" aria-label="Lead">
+                  <TableHeader>
+                    <TableRow>
+                      {LEAD_COLUMNS.map((column) => (
+                        <TableHead key={column}>{column}</TableHead>
+                      ))}
+                      <TableHead className="col-actions">azioni</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {leads.map((lead) => (
+                      <LeadRow key={lead.id} lead={lead} onOpen={setSelected} />
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            </div>
+            {loading && (
+              <p className="table-status" role="status">
+                Caricamento lead…
+              </p>
+            )}
+            {hasLoaded && !loading && leads.length === 0 && (
+              <p className="table-empty-state">
+                Scrivi cosa cerchi all'assistente per vedere i lead.
+              </p>
+            )}
+          </div>
+          <div className="search-results-foot">
+            <div>
+              <strong>Lead in area di prova</strong>
+              <span>
+                {total
+                  ? `${offset + 1}–${Math.min(offset + leads.length, total)} di ${total.toLocaleString("it-IT")}`
+                  : "Nessun risultato"}
+              </span>
+            </div>
+            <div className="actions-row">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}
+                disabled={loading || offset === 0}
+              >
+                Precedente
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setOffset((value) => value + PAGE_SIZE)}
+                disabled={loading || offset + leads.length >= total}
+              >
+                Successiva
+              </Button>
+            </div>
+          </div>
         </div>
       </div>
 
-      <div className="island-section island-section-flush">
-        <div className="contacts-table-shell">
-          <div className="contacts-table-wrap">
-            <Table className="contacts-table" aria-label="Lead">
-              <TableHeader>
-                <TableRow>
-                  {LEAD_COLUMNS.map((column) => (
-                    <TableHead key={column}>{column}</TableHead>
-                  ))}
-                  <TableHead className="col-actions">azioni</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {leads.map((lead) => (
-                  <LeadRow key={lead.id} lead={lead} onOpen={setSelected} />
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        </div>
-        {loading && (
-          <p className="table-status" role="status">
-            Caricamento lead…
-          </p>
-        )}
-        {hasLoaded && !loading && leads.length === 0 && (
-          <p className="table-empty-state">
-            {runs.length === 0
-              ? "Esplora un elenco o avvia una ricerca per vedere i lead."
-              : "Nessun lead corrisponde ai filtri."}
-          </p>
-        )}
-        <div className="table-toolbar">
-          <div>
-            <strong>Lead in area di prova</strong>
-            <span>
-              {total
-                ? `${offset + 1}–${Math.min(offset + leads.length, total)} di ${total.toLocaleString("it-IT")}`
-                : "Nessun risultato"}
-            </span>
-          </div>
-          <div className="actions-row">
-            <Button
-              variant="outline"
-              onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}
-              disabled={loading || offset === 0}
-            >
-              Precedente
-            </Button>
-            <Button
-              variant="outline"
-              onClick={() => setOffset((value) => value + PAGE_SIZE)}
-              disabled={loading || offset + leads.length >= total}
-            >
-              Successiva
-            </Button>
-          </div>
-        </div>
-      </div>
       <DetailsSheet
         title={selected?.email ?? null}
         description={
