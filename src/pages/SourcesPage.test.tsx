@@ -1,0 +1,207 @@
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import type { LeadDirectory } from "../types";
+import { SourcesPage } from "./SourcesPage";
+
+const {
+  addSeedUrls,
+  exploreDirectory,
+  exploreSeeds,
+  findSeedSites,
+  getContextdevSettings,
+  listLeadDirectories,
+  listSeedLists,
+  listSubcategoryCoverage,
+  setContextdevSettings,
+  confirmDialog,
+  toastSuccess,
+} = vi.hoisted(() => ({
+  addSeedUrls: vi.fn(),
+  exploreDirectory: vi.fn(),
+  exploreSeeds: vi.fn(),
+  findSeedSites: vi.fn(),
+  getContextdevSettings: vi.fn(),
+  listLeadDirectories: vi.fn(),
+  listSeedLists: vi.fn(),
+  listSubcategoryCoverage: vi.fn(),
+  setContextdevSettings: vi.fn(),
+  confirmDialog: vi.fn(),
+  toastSuccess: vi.fn(),
+}));
+
+vi.mock("../api/search", () => ({
+  addSeedUrls,
+  exploreDirectory,
+  exploreSeeds,
+  findSeedSites,
+  getContextdevSettings,
+  listLeadDirectories,
+  listSeedLists,
+  listSubcategoryCoverage,
+  setContextdevSettings,
+}));
+vi.mock("../components/ui/confirm-dialog", () => ({ confirmDialog }));
+vi.mock("../components/ui/toast", () => ({
+  toast: { success: toastSuccess, error: vi.fn(), warning: vi.fn(), info: vi.fn() },
+}));
+vi.mock("../platform", () => ({
+  platform: {
+    listen: () => Promise.resolve(() => {}),
+  },
+}));
+
+const directories: LeadDirectory[] = [
+  {
+    id: "dir-avis",
+    name: "AVIS: tutte le sedi in Italia",
+    publisher: "AVIS Nazionale",
+    landing_url: "https://www.avis.test/sedi/",
+    data_url: "https://www.avis.test/sedi.csv",
+    category: "Associazioni",
+    subcategory: "AVIS",
+    note: "Elenco nazionale delle sedi AVIS.",
+  },
+  {
+    id: "dir-cai",
+    name: "CAI: sezioni e sottosezioni",
+    publisher: "Club Alpino Italiano",
+    landing_url: "https://www.cai.test/sezioni/",
+    category: "Associazioni",
+    subcategory: "CAI",
+    note: "Elenco per regione.",
+    regions: ["Lombardia"],
+  },
+  {
+    id: "dir-caritas",
+    name: "Caritas diocesane",
+    publisher: "Caritas Italiana",
+    landing_url: "https://www.caritas.test/",
+    category: "Enti religiosi",
+    subcategory: "Caritas",
+    note: "Email e siti delle Caritas.",
+  },
+];
+
+const settings = { concurrency: 2, maps_enabled: false, reserve: 100, max_credits_per_run: 500 };
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  listLeadDirectories.mockResolvedValue(directories);
+  listSeedLists.mockResolvedValue([
+    {
+      list_name: "CAI: sezioni e sottosezioni",
+      total: 10,
+      pending: 4,
+      crawled: 5,
+      failed: 1,
+      without_site: 3,
+      to_verify: 0,
+    },
+  ]);
+  listSubcategoryCoverage.mockResolvedValue([
+    {
+      category: "Associazioni",
+      subcategory: "CAI",
+      sites: 10,
+      pending: 4,
+      crawled: 5,
+      failed: 1,
+      to_verify: 0,
+      leads: 8,
+      new_leads: 3,
+      credits: 20,
+    },
+  ]);
+  getContextdevSettings.mockResolvedValue(settings);
+  setContextdevSettings.mockResolvedValue({ ...settings, maps_enabled: true });
+  exploreDirectory.mockResolvedValue({
+    run_id: "run-1",
+    lead_count: 12,
+    page_count: 4,
+    pdf_found: 0,
+    errors: [],
+  });
+  exploreSeeds.mockResolvedValue({
+    run_id: "run-2",
+    lead_count: 6,
+    page_count: 3,
+    pdf_found: 0,
+    errors: [],
+  });
+  findSeedSites.mockResolvedValue(3);
+  addSeedUrls.mockResolvedValue(1);
+  confirmDialog.mockResolvedValue(true);
+});
+
+afterEach(cleanup);
+
+async function renderPage() {
+  render(<SourcesPage active={true} onNavigateSearch={vi.fn()} />);
+  await screen.findByText("AVIS: tutte le sedi in Italia");
+}
+
+describe("SourcesPage", () => {
+  it("renders nothing while inactive", () => {
+    const { container } = render(<SourcesPage active={false} onNavigateSearch={vi.fn()} />);
+    expect(container).toBeEmptyDOMElement();
+    expect(listLeadDirectories).not.toHaveBeenCalled();
+  });
+
+  it("imports a structured directory without a confirmation", async () => {
+    await renderPage();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Importa AVIS: tutte le sedi in Italia" }),
+    );
+    await waitFor(() => expect(exploreDirectory).toHaveBeenCalledWith({ sourceId: "dir-avis" }));
+    expect(toastSuccess).toHaveBeenCalledWith(
+      "AVIS: tutte le sedi in Italia: 12 indirizzi importati",
+    );
+  });
+
+  it("finds the sites of a seed list", async () => {
+    await renderPage();
+    await userEvent.click(screen.getByRole("button", { name: "Trova i siti" }));
+    await waitFor(() =>
+      expect(findSeedSites).toHaveBeenCalledWith("CAI: sezioni e sottosezioni", 200),
+    );
+  });
+
+  it("toggles Google Maps", async () => {
+    await renderPage();
+    await userEvent.click(screen.getByRole("button", { name: "Attiva" }));
+    await waitFor(() =>
+      expect(setContextdevSettings).toHaveBeenCalledWith({
+        ...settings,
+        maps_enabled: true,
+      }),
+    );
+  });
+
+  it("adds a manual URL to the reading queue", async () => {
+    await renderPage();
+    await userEvent.click(screen.getByRole("button", { name: "Aggiungi fonte" }));
+    const input = await screen.findByLabelText("URL della nuova fonte");
+    await userEvent.type(input, "https://www.example.test/elenco");
+    await userEvent.click(screen.getAllByRole("button", { name: "Aggiungi URL" })[0]);
+    await waitFor(() =>
+      expect(addSeedUrls).toHaveBeenCalledWith(
+        "Siti aggiunti",
+        ["https://www.example.test/elenco"],
+        null,
+        null,
+      ),
+    );
+  });
+
+  it("filters the explorable sources by text and category", async () => {
+    await renderPage();
+    await userEvent.type(screen.getByLabelText("Cerca una fonte"), "caritas");
+    expect(screen.getByText("Caritas diocesane")).toBeInTheDocument();
+    expect(screen.queryByText("CAI: sezioni e sottosezioni")).not.toBeInTheDocument();
+    await userEvent.clear(screen.getByLabelText("Cerca una fonte"));
+    await userEvent.selectOptions(screen.getByLabelText("Categoria della fonte"), "Associazioni");
+    expect(screen.getByText("CAI: sezioni e sottosezioni")).toBeInTheDocument();
+    expect(screen.queryByText("Caritas diocesane")).not.toBeInTheDocument();
+  });
+});

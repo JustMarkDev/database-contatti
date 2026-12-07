@@ -120,6 +120,13 @@ export const setContextdevSettings = (settings: ContextDevSettings) =>
 export const findSeedSites = (listName: string | null, limit: number) =>
   invoke<number>("find_seed_sites", { listName, limit });
 
+export const addSeedUrls = (
+  listName: string,
+  urls: string[],
+  category: string | null,
+  subcategory: string | null,
+) => invoke<number>("add_seed_urls", { listName, urls, category, subcategory });
+
 export const exportSearchLeadsTxt = (filters: LeadFilters, path: string) =>
   invoke<SearchExportReport>("export_search_leads_txt", { filters, path });
 

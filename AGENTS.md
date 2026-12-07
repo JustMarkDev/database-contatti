@@ -31,5 +31,5 @@ release. Add a tool name to select part of the graph. For example, run
 <!--VITE PLUS END-->
 
 ## Commenti
-Non aggiungere commenti nel codice. Niente commenti esplicativi, TODO o note inline; lascia solo direttive tecniche indispensabili già presenti.
 
+Non aggiungere commenti nel codice. Niente commenti esplicativi, TODO o note inline; lascia solo direttive tecniche indispensabili già presenti.
