@@ -222,6 +222,11 @@
     height: 17px;
     flex-basis: 17px;
   }
+  .brand-logo {
+    display: block;
+    width: 20px;
+    height: 20px;
+  }
   .brand strong {
     display: block;
     font-size: 0.875rem;
@@ -289,6 +294,9 @@
   }
   [data-slot="sidebar"][data-collapsible="icon"] .sidebar-header-toggle {
     margin-left: 0;
+  }
+  [data-slot="sidebar"][data-collapsible="icon"] [data-slot="sidebar-menu"] {
+    align-items: center;
   }
   @media (max-width: 767px) {
     .sidebar-header-toggle {

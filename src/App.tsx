@@ -80,7 +80,7 @@ function SidebarBrand({ overlay }: { overlay: boolean }) {
   return (
     <div className={cn("brand", overlay && "brand-overlay")}>
       <span className="brand-mark" aria-hidden="true">
-        <Icon name="contacts" strokeWidth={2} />
+        <img src="/brand-mark.svg" alt="" className="brand-logo" draggable={false} />
       </span>
       <div className="sidebar-copy group-data-[collapsible=icon]:hidden">
         <strong>Database Contatti</strong>
