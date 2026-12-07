@@ -875,6 +875,7 @@ pub fn run() {
             lead_crawl::list_seed_lists,
             lead_crawl::list_subcategory_coverage,
             lead_crawl::source_totals,
+            lead_crawl::source_statuses,
             lead_crawl::reset_directory_cursors,
             lead_crawl::delete_seed_list,
             lead_crawl::add_contact_seeds,

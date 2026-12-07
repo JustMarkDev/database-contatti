@@ -5,6 +5,7 @@ import {
   exploreSeeds,
   findSeedSites,
   getContextdevSettings,
+  getSourceStatuses,
   getSourceTotals,
   listLeadDirectories,
   listSeedLists,
@@ -26,6 +27,7 @@ import type {
   CrawlProgress,
   LeadDirectory,
   SeedListView,
+  SourceStatus,
   SourceTotals,
 } from "../types";
 
@@ -100,6 +102,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
   const [directories, setDirectories] = useState<LeadDirectory[] | null>(null);
   const [seedLists, setSeedLists] = useState<SeedListView[]>([]);
   const [totals, setTotals] = useState<SourceTotals | null>(null);
+  const [statuses, setStatuses] = useState<SourceStatus[]>([]);
   const [settings, setSettings] = useState<ContextDevSettings | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<CrawlProgress | null>(null);
@@ -119,13 +122,15 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
       listLeadDirectories(),
       listSeedLists(),
       getSourceTotals(),
+      getSourceStatuses(),
       getContextdevSettings(),
     ])
-      .then(([nextDirectories, nextSeedLists, nextTotals, nextSettings]) => {
+      .then(([nextDirectories, nextSeedLists, nextTotals, nextStatuses, nextSettings]) => {
         if (!mounted) return;
         setDirectories(nextDirectories);
         setSeedLists(nextSeedLists);
         setTotals(nextTotals);
+        setStatuses(nextStatuses);
         setSettings(nextSettings);
       })
       .catch((error) => {
@@ -164,7 +169,28 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
       .includes(normalizedQuery);
   });
   const seedByName = new Map(seedLists.map((row) => [row.list_name, row]));
+  const statusById = new Map(statuses.map((row) => [row.source_id, row]));
   const manual = seedLists.find((row) => row.list_name === MANUAL_LIST);
+
+  function sourceStatusLabel(entry: LeadDirectory, importable: boolean) {
+    const status = statusById.get(entry.id);
+    if (!status) return importable ? "Mai importato" : "Disponibile";
+    if (status.imported > 0) {
+      return `Già importato · ${status.imported.toLocaleString("it-IT")}`;
+    }
+    if (importable) {
+      return status.archive > 0
+        ? `In archivio · ${status.archive.toLocaleString("it-IT")}`
+        : "Mai importato";
+    }
+    if (status.visited_pages > 0) {
+      return `Letto · ${status.visited_pages.toLocaleString("it-IT")} pagine`;
+    }
+    return status.archive > 0
+      ? `In archivio · ${status.archive.toLocaleString("it-IT")}`
+      : "Disponibile";
+  }
+
   const catalogNames = new Set(explorable.map((entry) => entry.name));
   const queuedSeedLists = seedLists
     .filter((row) => row.list_name !== MANUAL_LIST && !catalogNames.has(row.list_name))
@@ -428,7 +454,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
                   type={{ label: "CSV · gratis", free: true }}
                   description={entry.note}
                   coverage={coverageLabel(entry)}
-                  status="Import diretto"
+                  status={sourceStatusLabel(entry, true)}
                   action={
                     <Button
                       type="button"
@@ -460,7 +486,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
                     type={{ label: "Elenco" }}
                     description={entry.note}
                     coverage={coverageLabel(entry)}
-                    status="Disponibile"
+                    status={sourceStatusLabel(entry, false)}
                     action={
                       <div className="flex flex-wrap justify-end gap-1.5">
                         {seed && seed.without_site > 0 && (

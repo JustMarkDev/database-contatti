@@ -143,6 +143,8 @@ function defaultInvoke(command: string): Promise<unknown> {
       return Promise.resolve([]);
     case "source_totals":
       return Promise.resolve({ sites: 0, pending: 0, leads: 0 });
+    case "source_statuses":
+      return Promise.resolve([]);
     case "list_search_runs":
       return Promise.resolve([
         {

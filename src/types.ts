@@ -194,6 +194,13 @@ export type SourceTotals = {
   pending: number;
   leads: number;
 };
+export type SourceStatus = {
+  source_id: string;
+  imported: number;
+  archive: number;
+  visited_pages: number;
+  completed_at: string | null;
+};
 export type SeedListView = {
   list_name: string;
   total: number;

@@ -14,6 +14,7 @@ import type {
   SearchRunSummary,
   SearchRunView,
   SeedListView,
+  SourceStatus,
   SourceTotals,
   SubcategoryCoverage,
   TypeSafeKeyView,
@@ -76,6 +77,8 @@ export const resetDirectoryCursors = (sourceIds: string[]) =>
 export const listSeedLists = () => invoke<SeedListView[]>("list_seed_lists");
 
 export const getSourceTotals = () => invoke<SourceTotals>("source_totals");
+
+export const getSourceStatuses = () => invoke<SourceStatus[]>("source_statuses");
 
 export const listSubcategoryCoverage = (regione: string | null) =>
   invoke<SubcategoryCoverage[]>("list_subcategory_coverage", { regione });

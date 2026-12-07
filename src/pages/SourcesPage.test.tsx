@@ -10,6 +10,7 @@ const {
   exploreSeeds,
   findSeedSites,
   getContextdevSettings,
+  getSourceStatuses,
   getSourceTotals,
   listLeadDirectories,
   listSeedLists,
@@ -22,6 +23,7 @@ const {
   exploreSeeds: vi.fn(),
   findSeedSites: vi.fn(),
   getContextdevSettings: vi.fn(),
+  getSourceStatuses: vi.fn(),
   getSourceTotals: vi.fn(),
   listLeadDirectories: vi.fn(),
   listSeedLists: vi.fn(),
@@ -36,6 +38,7 @@ vi.mock("../api/search", () => ({
   exploreSeeds,
   findSeedSites,
   getContextdevSettings,
+  getSourceStatuses,
   getSourceTotals,
   listLeadDirectories,
   listSeedLists,
@@ -109,6 +112,10 @@ beforeEach(() => {
     },
   ]);
   getSourceTotals.mockResolvedValue({ sites: 10, pending: 4, leads: 8 });
+  getSourceStatuses.mockResolvedValue([
+    { source_id: "dir-avis", imported: 12, archive: 1200, visited_pages: 0, completed_at: null },
+    { source_id: "dir-cai", imported: 0, archive: 340, visited_pages: 0, completed_at: null },
+  ]);
   getContextdevSettings.mockResolvedValue(settings);
   setContextdevSettings.mockResolvedValue({ ...settings, maps_enabled: true });
   exploreDirectory.mockResolvedValue({
@@ -153,6 +160,12 @@ describe("SourcesPage", () => {
     await userEvent.click(screen.getByRole("button", { name: /Siti in coda/ }));
     expect(screen.getByText("Base: Comune")).toBeInTheDocument();
     expect(screen.getByText(/Siti, non contatti/)).toBeInTheDocument();
+  });
+
+  it("shows imported and archive counts per source", async () => {
+    await renderPage();
+    expect(screen.getByText("Già importato · 12")).toBeInTheDocument();
+    expect(screen.getByText("In archivio · 340")).toBeInTheDocument();
   });
 
   it("imports a structured directory without a confirmation", async () => {

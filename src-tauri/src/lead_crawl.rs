@@ -10,7 +10,7 @@ use crate::{SearchRunSummary, open_db};
 use futures::StreamExt;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::Emitter;
 
@@ -314,6 +314,118 @@ pub(crate) fn source_totals_for(db: &Connection) -> Result<SourceTotals, String>
 #[tauri::command]
 pub(crate) async fn source_totals(app: tauri::AppHandle) -> Result<SourceTotals, String> {
     crate::database::blocking(move || source_totals_for(&*open_db(&app)?)).await
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SourceStatus {
+    pub(crate) source_id: String,
+    pub(crate) imported: i64,
+    pub(crate) archive: i64,
+    pub(crate) visited_pages: i64,
+    pub(crate) completed_at: Option<String>,
+}
+
+pub(crate) fn source_statuses_for(db: &Connection) -> Result<Vec<SourceStatus>, String> {
+    let mut imported = HashMap::new();
+    let mut statement = db
+        .prepare(
+            "SELECT r.source_id, COUNT(DISTINCT cs.contact_id)
+             FROM contact_sources cs
+             JOIN search_runs r ON cs.source_file = 'cerca-lead/' || r.id
+             WHERE r.source_id IS NOT NULL
+             GROUP BY r.source_id",
+        )
+        .map_err(|error| error.to_string())?;
+    for row in statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|error| error.to_string())?
+    {
+        let (source_id, count) = row.map_err(|error| error.to_string())?;
+        imported.insert(source_id, count);
+    }
+    drop(statement);
+
+    let mut archive = Vec::new();
+    let mut statement = db
+        .prepare(
+            "SELECT category, subcategory, regione, COUNT(*)
+             FROM contacts
+             GROUP BY category, subcategory, regione",
+        )
+        .map_err(|error| error.to_string())?;
+    for row in statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?
+    {
+        archive.push(row.map_err(|error| error.to_string())?);
+    }
+    drop(statement);
+
+    let mut crawl = HashMap::new();
+    let mut statement = db
+        .prepare(
+            "SELECT source_id,
+                    COALESCE(SUM(json_array_length(visited_json)), 0),
+                    MAX(completed_at)
+             FROM directory_crawl_state
+             GROUP BY source_id",
+        )
+        .map_err(|error| error.to_string())?;
+    for row in statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?
+    {
+        let (source_id, pages, completed_at) = row.map_err(|error| error.to_string())?;
+        crawl.insert(source_id, (pages, completed_at));
+    }
+    drop(statement);
+
+    Ok(DIRECTORIES
+        .iter()
+        .map(|entry| {
+            let archive_count = archive
+                .iter()
+                .filter(|(category, subcategory, regione, _)| {
+                    category.as_str() == entry.category
+                        && subcategory.as_deref() == Some(entry.subcategory)
+                        && entry.regions.is_none_or(|regions| {
+                            regione
+                                .as_deref()
+                                .is_some_and(|region| regions.contains(&region))
+                        })
+                })
+                .map(|(_, _, _, count)| count)
+                .sum();
+            let (visited_pages, completed_at) = crawl.get(entry.id).cloned().unwrap_or((0, None));
+            SourceStatus {
+                source_id: entry.id.to_owned(),
+                imported: imported.get(entry.id).copied().unwrap_or(0),
+                archive: archive_count,
+                visited_pages,
+                completed_at,
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub(crate) async fn source_statuses(app: tauri::AppHandle) -> Result<Vec<SourceStatus>, String> {
+    crate::database::blocking(move || source_statuses_for(&*open_db(&app)?)).await
 }
 
 #[tauri::command]
@@ -1941,6 +2053,52 @@ mod tests {
         assert_eq!(totals.sites, 3);
         assert_eq!(totals.pending, 3);
         assert_eq!(totals.leads, 1);
+    }
+
+    #[test]
+    fn source_statuses_tracks_imported_archive_and_crawl() {
+        let db = Connection::open_in_memory().unwrap();
+        setup_schema(&db).unwrap();
+        let now = "2026-10-01T00:00:00Z";
+        let record = RunRecord {
+            kind: "directory",
+            query_text: "CAI",
+            source_id: Some("dir-cai"),
+            seed_count: 1,
+            now,
+        };
+        let run = create_run(&db, &record, "completed").unwrap();
+        db.execute(
+            "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,
+                validation_notes,source_file,category,subcategory,contact_kind,paese,
+                classification_method,classification_confidence,classification_evidence,
+                needs_review,regione)
+             VALUES('c1','x@example.test','x','example.test','test','valid','[]','x',
+                'Associazioni','CAI','non_determinato','Italia','source',1,'[]',0,'Lombardia')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO contact_sources(id,contact_id,source_file,source_url)
+             VALUES('s1','c1',?1,'https://www.cai.test/')",
+            params![format!("cerca-lead/{run}")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO directory_crawl_state(source_id,host,prefix,queue_json,visited_json,updated_at,completed_at)
+             VALUES('dir-cai','www.cai.test','','[]','[\"a\",\"b\"]',?1,?1)",
+            params![now],
+        )
+        .unwrap();
+        let statuses = source_statuses_for(&db).unwrap();
+        let cai = statuses
+            .iter()
+            .find(|status| status.source_id == "dir-cai")
+            .unwrap();
+        assert_eq!(cai.imported, 1);
+        assert_eq!(cai.archive, 1);
+        assert_eq!(cai.visited_pages, 2);
+        assert_eq!(cai.completed_at.as_deref(), Some(now));
     }
 
     use super::*;
