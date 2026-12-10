@@ -1149,23 +1149,12 @@ describe("App orchestration", () => {
     ).toBeInTheDocument();
   });
 
-  it("turns Google Maps discovery on from Settings", async () => {
-    invoke.mockImplementation((command: string, args?: { settings?: unknown }) => {
-      if (command === "set_contextdev_settings") return Promise.resolve(args?.settings);
-      return defaultInvoke(command);
-    });
+  it("leaves Google Maps discovery to the sources page", async () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Impostazioni"));
-    const maps = await screen.findByLabelText(
-      "Cerca i siti anche su Google Maps (costo da misurare)",
-    );
-    expect(maps).not.toBeChecked();
-    await userEvent.click(maps);
-    expect(invoke).toHaveBeenCalledWith("set_contextdev_settings", {
-      settings: { concurrency: 2, maps_enabled: true, reserve: 100, max_credits_per_run: 500 },
-    });
-    await waitFor(() => expect(maps).toBeChecked());
+    await screen.findByText("Impostazioni avanzate");
+    expect(screen.queryByText(/Google Maps/)).not.toBeInTheDocument();
   });
 
   it("gates blacklist clearing behind two confirmations", async () => {

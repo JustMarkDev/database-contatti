@@ -305,10 +305,14 @@ function AiProvidersCard({ active }: { active: boolean }) {
                     ok: opencode.installed,
                   },
                   ...(opencode.version ? [{ label: `v${opencode.version}`, ok: true }] : []),
-                  {
-                    label: opencode.authenticated ? "Autenticato" : "Non autenticato",
-                    ok: opencode.authenticated,
-                  },
+                  ...(opencode.installed
+                    ? [
+                        {
+                          label: opencode.authenticated ? "Abbonamento" : "Modelli gratis",
+                          ok: true,
+                        },
+                      ]
+                    : []),
                   { label: `${opencode.models.length} modelli`, ok: opencode.models.length > 0 },
                 ]
               : []
@@ -383,7 +387,6 @@ function AiProvidersCard({ active }: { active: boolean }) {
         </ProviderRow>
         <ProviderRow
           name="Jev (TypeSafe)"
-          error={typesafe?.error}
           badges={
             typesafe
               ? [
@@ -392,7 +395,6 @@ function AiProvidersCard({ active }: { active: boolean }) {
                     ok: Boolean(key?.configured),
                   },
                   ...(key?.from_env ? [{ label: "Da TYPESAFE_API_KEY", ok: true }] : []),
-                  { label: typesafe.available ? "Pronto" : "Non pronto", ok: typesafe.available },
                 ]
               : []
           }
@@ -531,21 +533,6 @@ function ContextdevCard({ active }: { active: boolean }) {
           />
           {contextdev && (
             <>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="flex h-8 items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={contextdev.maps_enabled}
-                    onChange={(event) =>
-                      void saveContextdev({
-                        ...contextdev,
-                        maps_enabled: event.currentTarget.checked,
-                      })
-                    }
-                  />
-                  Cerca i siti anche su Google Maps (costo da misurare)
-                </label>
-              </div>
               <details className="settings-advanced">
                 <summary>Impostazioni avanzate</summary>
                 <div className="grid gap-3 sm:grid-cols-2">

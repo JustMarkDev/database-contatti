@@ -96,7 +96,13 @@ describe("SetupPage", () => {
 
   it("shows the completed state and opens Cerca lead", async () => {
     detectOpencode.mockResolvedValue(
-      status({ installed: true, authenticated: true, version: "2.4.5" }),
+      status({
+        available: true,
+        installed: true,
+        authenticated: false,
+        version: "2.4.5",
+        models: [{ id: "opencode/big-pickle-free", variants: [] }],
+      }),
     );
     detectTypesafe.mockResolvedValue({
       available: true,

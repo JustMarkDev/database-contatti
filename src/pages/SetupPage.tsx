@@ -75,7 +75,7 @@ export function SetupPage({ active, onNavigate }: Props) {
 
   const done: Record<ServiceKey, boolean> = {
     typesafe: Boolean(typesafeKey?.configured || typesafe?.available),
-    opencode: Boolean(opencode?.installed && opencode?.authenticated),
+    opencode: Boolean(opencode?.available),
     contextdev: Boolean(contextdevKey?.configured),
   };
   const completed = Object.values(done).filter(Boolean).length;
@@ -137,13 +137,15 @@ export function SetupPage({ active, onNavigate }: Props) {
     try {
       const status = await detectOpencode();
       setOpencode(status);
-      if (status.installed && status.authenticated) {
-        toast.success("OpenCode è installato e autenticato.");
+      if (status.available) {
+        toast.success(
+          status.authenticated
+            ? "OpenCode è pronto con il tuo abbonamento."
+            : "OpenCode è pronto con i modelli gratis.",
+        );
         setStep(3);
       } else if (status.installed) {
-        toast.warning(
-          "OpenCode è installato ma non risulta autenticato. Apri OpenCode, accedi e riprova.",
-        );
+        toast.warning(status.error ?? "OpenCode è installato ma non trova modelli. Riprova.");
       } else {
         toast.warning(
           "OpenCode non risulta ancora installato. Completa l'installazione e riprova.",
@@ -333,29 +335,29 @@ export function SetupPage({ active, onNavigate }: Props) {
             {step === 2 && (
               <>
                 <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
-                  OpenCode legge i siti e capisce la richiesta. Apri l'installazione, accedi e torna
-                  qui: lo rilevo io, senza terminale.
+                  OpenCode legge i siti e capisce la richiesta. Installalo e torna qui: lo rilevo
+                  io, senza terminale. I modelli gratis funzionano anche senza accedere.
                 </p>
                 <div className="mt-4 rounded-lg border border-border-soft bg-surface p-3">
                   <div className="flex items-center justify-between gap-3">
                     <strong className="text-[13px] font-semibold">OpenCode</strong>
-                    <Badge
-                      variant={
-                        opencode?.installed && opencode?.authenticated ? "default" : "warning"
-                      }
-                    >
-                      {opencode?.installed && opencode?.authenticated
-                        ? "Pronto"
+                    <Badge variant={opencode?.available ? "default" : "warning"}>
+                      {opencode?.available
+                        ? opencode.authenticated
+                          ? "Abbonamento"
+                          : "Modelli gratis"
                         : opencode?.installed
-                          ? "Da autenticare"
+                          ? "Nessun modello"
                           : "Non installato"}
                     </Badge>
                   </div>
                   <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
                     {opencode?.installed
-                      ? opencode?.authenticated
-                        ? `Installato${opencode.version ? ` (v${opencode.version})` : ""} e autenticato.`
-                        : "Installato. Apri OpenCode, accedi e premi Ricontrolla."
+                      ? opencode.available
+                        ? opencode.authenticated
+                          ? `Installato${opencode.version ? ` (v${opencode.version})` : ""}, con abbonamento.`
+                          : `Installato${opencode.version ? ` (v${opencode.version})` : ""}. Usa i modelli gratis; accedi a OpenCode solo se hai un abbonamento.`
+                        : (opencode.error ?? "Installato, ma nessun modello disponibile.")
                       : "Scarica OpenCode dal sito ufficiale e completa l'accesso."}
                   </p>
                 </div>

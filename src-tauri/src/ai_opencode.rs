@@ -54,6 +54,16 @@ fn binary_path() -> Option<PathBuf> {
     find_opencode_in(&dirs, cfg!(windows))
 }
 
+fn opencode_command(binary: &PathBuf) -> Command {
+    let mut command = Command::new(binary);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
 pub(crate) fn find_opencode_in(dirs: &[PathBuf], windows: bool) -> Option<PathBuf> {
     if !windows {
         return dirs
@@ -85,7 +95,7 @@ pub(crate) fn parse_version_output(stdout: &str) -> Option<String> {
 }
 
 fn read_version(binary: &PathBuf) -> Option<String> {
-    let output = Command::new(binary).arg("--version").output().ok()?;
+    let output = opencode_command(binary).arg("--version").output().ok()?;
     output.status.success().then_some(())?;
     parse_version_output(&format!(
         "{}{}",
@@ -131,7 +141,7 @@ pub(crate) fn auth_output_authenticated(stdout: &str) -> bool {
 fn list_models(binary: &PathBuf) -> Result<Vec<OpenCodeModelInfo>, String> {
     let mut last_error = None;
     for args in [&["models", "--standalone"][..], &["models"][..]] {
-        let output = Command::new(binary)
+        let output = opencode_command(binary)
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -154,7 +164,7 @@ fn list_models(binary: &PathBuf) -> Result<Vec<OpenCodeModelInfo>, String> {
 }
 
 fn check_authenticated(binary: &PathBuf) -> bool {
-    Command::new(binary)
+    opencode_command(binary)
         .args(["auth", "list", "--standalone"])
         .output()
         .ok()
@@ -195,13 +205,11 @@ fn inspect_opencode() -> OpenCodeStatus {
         Some(error)
     } else if models.is_empty() {
         Some("Nessun modello OpenCode disponibile".to_owned())
-    } else if !authenticated {
-        Some("OpenCode non risulta autenticato (`opencode auth login`)".to_owned())
     } else {
         None
     };
     OpenCodeStatus {
-        available: !models.is_empty() && authenticated,
+        available: !models.is_empty(),
         installed: true,
         authenticated,
         models,
@@ -314,7 +322,7 @@ impl OpenCodeProvider {
     fn complete_blocking(&self, request: InferenceRequest) -> Result<String, ProviderError> {
         let message = format!("{}\n\n{}", request.system_prompt, request.user_prompt);
         let model_arg = model_run_arg(&self.model, self.effort.as_deref());
-        let mut command = Command::new(&self.binary);
+        let mut command = opencode_command(&self.binary);
         command.args([
             "run",
             "--standalone",
