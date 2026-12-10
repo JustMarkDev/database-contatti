@@ -427,52 +427,72 @@ pub(crate) fn refresh_builtin_deterministic_catalog(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?
     };
-    for (id, email, denomination, source_url, category, subcategory) in contacts {
-        let matched = crate::deterministic_rules::evaluate_compiled(
-            &compiled,
-            crate::deterministic_rules::DeterministicEvidence {
-                email: &email,
-                denomination: denomination.as_deref(),
-                source_url: source_url.as_deref(),
-            },
-        )
-        .ok()
-        .flatten();
-        let target = matched.map(|matched| {
-            let sub = matched
-                .result
-                .subcategory
-                .or_else(|| crate::taxonomy::fallback_subcategory(matched.result.category));
-            (matched.result.category, sub)
-        });
-        match target {
-            Some((new_category, new_subcategory))
-                if new_category == category && new_subcategory == subcategory.as_deref() => {}
-            Some((new_category, new_subcategory)) => {
-                db.execute(
-                    "UPDATE contacts SET category=?1,subcategory=?2,
-                        category_id=(SELECT id FROM categories WHERE name=?1),
-                        subcategory_id=(SELECT s.id FROM subcategories s JOIN categories c ON c.id=s.category_id
-                                        WHERE c.name=?1 AND s.name=?2)
-                     WHERE id=?3",
-                    params![new_category, new_subcategory, id],
-                )
-                .map_err(|error| error.to_string())?;
-            }
-            None => {
-                db.execute(
-                    "UPDATE contacts SET category='Varie',subcategory=NULL,
-                        category_id=(SELECT id FROM categories WHERE name='Varie'),subcategory_id=NULL,
-                        classification_method='legacy',classification_confidence=0,
-                        classification_hash=NULL,classification_state='unprocessed',
-                        classification_state_reason=NULL
-                     WHERE id=?1",
-                    params![id],
-                )
-                .map_err(|error| error.to_string())?;
+    db.execute_batch(
+        "DROP TABLE IF EXISTS temp.deterministic_refresh;
+         CREATE TEMP TABLE deterministic_refresh(
+             id TEXT PRIMARY KEY,
+             category TEXT,
+             subcategory TEXT
+         );",
+    )
+    .map_err(|error| error.to_string())?;
+    {
+        let mut stage = db
+            .prepare(
+                "INSERT INTO temp.deterministic_refresh(id,category,subcategory) VALUES(?1,?2,?3)",
+            )
+            .map_err(|error| error.to_string())?;
+        for (id, email, denomination, source_url, category, subcategory) in contacts {
+            let matched = crate::deterministic_rules::evaluate_compiled(
+                &compiled,
+                crate::deterministic_rules::DeterministicEvidence {
+                    email: &email,
+                    denomination: denomination.as_deref(),
+                    source_url: source_url.as_deref(),
+                },
+            )
+            .ok()
+            .flatten();
+            let target = matched.map(|matched| {
+                let sub = matched
+                    .result
+                    .subcategory
+                    .or_else(|| crate::taxonomy::fallback_subcategory(matched.result.category));
+                (matched.result.category, sub)
+            });
+            match target {
+                Some((new_category, new_subcategory))
+                    if new_category == category && new_subcategory == subcategory.as_deref() => {}
+                Some((new_category, new_subcategory)) => {
+                    stage
+                        .execute(params![id, new_category, new_subcategory])
+                        .map_err(|error| error.to_string())?;
+                }
+                None => {
+                    stage
+                        .execute(params![id, Option::<&str>::None, Option::<&str>::None])
+                        .map_err(|error| error.to_string())?;
+                }
             }
         }
     }
+    db.execute_batch(
+        "UPDATE contacts SET category=r.category,subcategory=r.subcategory,
+             category_id=(SELECT id FROM categories WHERE name=r.category),
+             subcategory_id=(SELECT s.id FROM subcategories s JOIN categories c ON c.id=s.category_id
+                             WHERE c.name=r.category AND s.name=r.subcategory)
+         FROM temp.deterministic_refresh r
+         WHERE contacts.id=r.id AND r.category IS NOT NULL;
+         UPDATE contacts SET category='Varie',subcategory=NULL,
+             category_id=(SELECT id FROM categories WHERE name='Varie'),subcategory_id=NULL,
+             classification_method='legacy',classification_confidence=0,
+             classification_hash=NULL,classification_state='unprocessed',
+             classification_state_reason=NULL
+         FROM temp.deterministic_refresh r
+         WHERE contacts.id=r.id AND r.category IS NULL;
+         DROP TABLE temp.deterministic_refresh;",
+    )
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 

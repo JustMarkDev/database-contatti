@@ -327,13 +327,29 @@ pub(crate) struct AutoTopup {
 }
 
 #[derive(Debug, Deserialize, serde::Serialize)]
+pub(crate) struct Plan {
+    pub(crate) name: String,
+    pub(crate) concurrent_requests: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
 pub(crate) struct Usage {
     pub(crate) credits_remaining: i64,
     pub(crate) next_refill: Option<Refill>,
     pub(crate) auto_topup: AutoTopup,
+    #[serde(default)]
+    pub(crate) plan: Option<Plan>,
 }
 
 impl Usage {
+    pub(crate) fn concurrency(&self) -> Option<usize> {
+        self.plan
+            .as_ref()
+            .and_then(|plan| plan.concurrent_requests)
+            .filter(|limit| *limit > 0)
+            .map(|limit| limit.min(MAX_CONCURRENCY))
+    }
+
     pub(crate) fn spend_guard(&self) -> Result<(), String> {
         if self.auto_topup.enabled && self.auto_topup.monthly_budget_credits.is_none() {
             return Err("Auto-Topup di context.dev è attivo senza budget mensile: disattivalo o imposta un budget nel pannello context.dev prima di avviare la ricerca.".to_owned());
@@ -745,9 +761,12 @@ pub(crate) struct UsageView {
 
 #[tauri::command]
 pub(crate) async fn get_contextdev_usage(app: tauri::AppHandle) -> Result<UsageView, String> {
-    let (key, settings) = crate::database::blocking(move || {
-        let db = crate::open_db(&app)?;
-        Ok((resolve_key(&db)?, load_settings(&db)?))
+    let (key, settings) = crate::database::blocking({
+        let app = app.clone();
+        move || {
+            let db = crate::open_db(&app)?;
+            Ok((resolve_key(&db)?, load_settings(&db)?))
+        }
     })
     .await?;
     let key = key.ok_or_else(|| "Chiave context.dev mancante".to_owned())?;
@@ -755,6 +774,10 @@ pub(crate) async fn get_contextdev_usage(app: tauri::AppHandle) -> Result<UsageV
         .usage()
         .await
         .map_err(|error| error.to_string())?;
+    if let Some(detected) = usage.concurrency() {
+        crate::database::blocking(move || remember_concurrency(&*crate::open_db(&app)?, detected))
+            .await?;
+    }
     let problem = usage.budget(&settings, 0).err();
     Ok(UsageView { usage, problem })
 }
@@ -773,7 +796,15 @@ const RUN_CAP_KEY: &str = "contextdev_max_credits_per_run";
 const DEFAULT_RESERVE: u64 = 100;
 const DEFAULT_MAX_CREDITS_PER_RUN: u64 = 500;
 const DEFAULT_CONCURRENCY: usize = 2;
-const MAX_CONCURRENCY: usize = 100;
+const MAX_CONCURRENCY: usize = 500;
+
+pub(crate) fn remember_concurrency(db: &rusqlite::Connection, value: usize) -> Result<(), String> {
+    crate::ai_registry::save_setting(
+        db,
+        CONCURRENCY_KEY,
+        &value.clamp(1, MAX_CONCURRENCY).to_string(),
+    )
+}
 
 pub(crate) fn concurrency(db: &rusqlite::Connection) -> Result<usize, String> {
     Ok(crate::ai_registry::load_setting(db, CONCURRENCY_KEY)?
@@ -1018,7 +1049,37 @@ mod tests {
                 .contains("insufficienti")
         );
         assert!(unbounded.budget(&settings(0, 0), 0).is_err());
+        assert_eq!(off.concurrency(), None);
         assert_eq!(off.next_refill.unwrap().credits, 1000);
+
+        let with_plan = |plan: &str| -> Usage {
+            serde_json::from_str(&format!(
+                r#"{{"credits_remaining":900,"next_refill":null,"auto_topup":{{"enabled":false,"monthly_budget_credits":null}},"plan":{plan}}}"#
+            ))
+            .unwrap()
+        };
+        let pro =
+            with_plan(r#"{"name":"Pro","concurrent_requests":100,"requests_per_minute":null}"#);
+        assert_eq!(pro.concurrency(), Some(100));
+        assert_eq!(pro.plan.as_ref().unwrap().name, "Pro");
+        assert_eq!(
+            with_plan(r#"{"name":"Scale","concurrent_requests":500,"requests_per_minute":null}"#)
+                .concurrency(),
+            Some(500)
+        );
+        assert_eq!(
+            with_plan(
+                r#"{"name":"Enterprise","concurrent_requests":5000,"requests_per_minute":null}"#
+            )
+            .concurrency(),
+            Some(MAX_CONCURRENCY)
+        );
+        assert_eq!(
+            with_plan(r#"{"name":"Free","concurrent_requests":null,"requests_per_minute":30}"#)
+                .concurrency(),
+            None
+        );
+        assert_eq!(with_plan("null").concurrency(), None);
     }
 
     #[test]

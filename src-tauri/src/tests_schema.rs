@@ -2795,6 +2795,17 @@ fn avis_catalog_and_cei_migration_canonicalises_legacy_labels() {
         [],
     )
     .unwrap();
+    db.execute(
+        "INSERT INTO contacts(
+            id,email,email_local_part,email_domain,email_tld,status,validation_notes,
+            source_file,category,subcategory,contact_kind,paese,classification_method,
+            classification_state
+         ) VALUES('contact-det-stale','mario@example.test','mario','example.test','test',
+                  'valid','[]','fixture','Associazioni','Volontariato / solidarietà',
+                  'istituzionale','Italia','deterministic','classified')",
+        [],
+    )
+    .unwrap();
     crate::schema::migrate_avis_catalog_and_cei_labels(&db).expect("cleanup migration");
     let subcategory = |sql: &str, id: &str| -> String {
         db.query_row(sql, params![id], |row| row.get(0)).unwrap()
@@ -2826,6 +2837,43 @@ fn avis_catalog_and_cei_migration_canonicalises_legacy_labels() {
             "contact-cei"
         ),
         "Diocesi / curia"
+    );
+    let avis_link: String = db
+        .query_row(
+            "SELECT c.name||'/'||s.name FROM contacts t
+             JOIN categories c ON c.id=t.category_id
+             JOIN subcategories s ON s.id=t.subcategory_id
+             WHERE t.id='contact-avis-det'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(avis_link, "Associazioni/AVIS");
+    let stale: (String, Option<String>, Option<i64>, String, String) = db
+        .query_row(
+            "SELECT category,subcategory,subcategory_id,classification_method,classification_state
+             FROM contacts WHERE id='contact-det-stale'",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        stale,
+        (
+            "Varie".to_owned(),
+            None,
+            None,
+            "legacy".to_owned(),
+            "unprocessed".to_owned()
+        )
     );
     let linked: String = db
         .query_row(

@@ -63,7 +63,18 @@ pub(crate) async fn open_context(
         .await
         .map_err(|error| error.to_string())?;
     let budget = usage.budget(&settings, request_cap)?;
-    ContextDev::new(key, settings.concurrency, Some(budget))
+    let concurrency = match usage.concurrency() {
+        Some(detected) => {
+            let app = app.clone();
+            crate::database::blocking(move || {
+                crate::contextdev::remember_concurrency(&*open_db(&app)?, detected)
+            })
+            .await?;
+            detected
+        }
+        None => settings.concurrency,
+    };
+    ContextDev::new(key, concurrency, Some(budget))
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

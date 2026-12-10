@@ -58,12 +58,6 @@ import type {
   TypeSafeStatus,
 } from "../types";
 
-const CONTEXTDEV_PLANS = [
-  { value: 2, label: "Free (2 richieste insieme)" },
-  { value: 10, label: "Developer (10)" },
-  { value: 100, label: "Pro (100)" },
-];
-
 function opencodeProvider(id: string) {
   const slash = id.indexOf("/");
   return slash === -1 ? "opencode" : id.slice(0, slash);
@@ -497,6 +491,16 @@ function ContextdevCard({ active }: { active: boolean }) {
                     label: `${usage.usage.credits_remaining.toLocaleString("it-IT")} crediti rimasti`,
                     ok: !usage.problem,
                   },
+                  ...(usage.usage.plan
+                    ? [
+                        {
+                          label: usage.usage.plan.concurrent_requests
+                            ? `Piano ${usage.usage.plan.name}: ${usage.usage.plan.concurrent_requests.toLocaleString("it-IT")} richieste in parallelo`
+                            : `Piano ${usage.usage.plan.name}`,
+                          ok: true,
+                        },
+                      ]
+                    : []),
                   ...(usage.usage.next_refill
                     ? [
                         {
@@ -528,27 +532,7 @@ function ContextdevCard({ active }: { active: boolean }) {
           {contextdev && (
             <>
               <div className="grid gap-3 sm:grid-cols-2">
-                <label className="flex flex-col gap-1 text-sm">
-                  Piano context.dev
-                  <Select
-                    value={String(contextdev.concurrency)}
-                    onValueChange={(value) =>
-                      void saveContextdev({ ...contextdev, concurrency: Number(value) })
-                    }
-                  >
-                    <SelectTrigger aria-label="Piano context.dev">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {CONTEXTDEV_PLANS.map((plan) => (
-                        <SelectItem key={plan.value} value={String(plan.value)}>
-                          {plan.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </label>
-                <label className="flex h-8 items-center gap-2 self-end text-sm">
+                <label className="flex h-8 items-center gap-2 text-sm">
                   <input
                     type="checkbox"
                     checked={contextdev.maps_enabled}

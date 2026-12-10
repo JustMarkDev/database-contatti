@@ -246,6 +246,7 @@ export type ContextDevUsage = {
     credits_remaining: number;
     next_refill: { at: string; credits: number } | null;
     auto_topup: { enabled: boolean; monthly_budget_credits: number | null };
+    plan?: { name: string; concurrent_requests: number | null } | null;
   };
   problem: string | null;
 };

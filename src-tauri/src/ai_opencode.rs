@@ -37,29 +37,42 @@ fn binary_path() -> Option<PathBuf> {
     }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     let user_bin = home.map(|home| PathBuf::from(home).join(".opencode/bin"));
-    for path in user_bin.iter().map(|dir| dir.join("opencode")).chain(
-        [
-            "/opt/homebrew/bin/opencode",
-            "/usr/local/bin/opencode",
-            "/usr/bin/opencode",
-        ]
-        .map(PathBuf::from),
-    ) {
-        if path.is_file() {
-            return Some(path);
-        }
-    }
+    let fixed = if cfg!(windows) {
+        Vec::new()
+    } else {
+        ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+            .map(PathBuf::from)
+            .to_vec()
+    };
     let search =
         std::env::var_os("PATH").map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>());
-    user_bin
+    let dirs = user_bin
         .into_iter()
+        .chain(fixed)
         .chain(search.into_iter().flatten())
-        .flat_map(|dir| {
-            ["opencode", "opencode.exe", "opencode.cmd"]
-                .into_iter()
-                .map(move |name| dir.join(name))
-        })
-        .find(|path| path.is_file())
+        .collect::<Vec<_>>();
+    find_opencode_in(&dirs, cfg!(windows))
+}
+
+pub(crate) fn find_opencode_in(dirs: &[PathBuf], windows: bool) -> Option<PathBuf> {
+    if !windows {
+        return dirs
+            .iter()
+            .map(|dir| dir.join("opencode"))
+            .find(|path| path.is_file());
+    }
+    dirs.iter().find_map(|dir| {
+        let exe = dir.join("opencode.exe");
+        if exe.is_file() {
+            return Some(exe);
+        }
+        let shim = dir.join("opencode.cmd");
+        if !shim.is_file() {
+            return None;
+        }
+        let npm_exe = dir.join("node_modules/opencode-ai/bin/opencode.exe");
+        Some(if npm_exe.is_file() { npm_exe } else { shim })
+    })
 }
 
 pub(crate) fn parse_version_output(stdout: &str) -> Option<String> {
@@ -512,6 +525,39 @@ mod tests {
         assert!(is_effort_allowed(&variants, "high"));
         assert!(is_effort_allowed(&variants, "max"));
         assert!(!is_effort_allowed(&variants, "minimal"));
+    }
+
+    #[test]
+    fn windows_lookup_skips_shell_shims_and_prefers_real_executables() {
+        let root = std::env::temp_dir().join(format!("opencode-lookup-{}", uuid::Uuid::new_v4()));
+        let npm = root.join("npm");
+        let bun = root.join("bun");
+        std::fs::create_dir_all(npm.join("node_modules/opencode-ai/bin")).unwrap();
+        std::fs::create_dir_all(&bun).unwrap();
+        std::fs::write(npm.join("opencode"), "#!/bin/sh").unwrap();
+        std::fs::write(npm.join("opencode.cmd"), "@ECHO off").unwrap();
+        std::fs::write(npm.join("node_modules/opencode-ai/bin/opencode.exe"), "MZ").unwrap();
+        std::fs::write(bun.join("opencode.exe"), "MZ").unwrap();
+
+        assert_eq!(
+            find_opencode_in(&[npm.clone(), bun.clone()], true),
+            Some(npm.join("node_modules/opencode-ai/bin/opencode.exe"))
+        );
+        std::fs::remove_file(npm.join("node_modules/opencode-ai/bin/opencode.exe")).unwrap();
+        assert_eq!(
+            find_opencode_in(&[npm.clone(), bun.clone()], true),
+            Some(npm.join("opencode.cmd"))
+        );
+        std::fs::remove_file(npm.join("opencode.cmd")).unwrap();
+        assert_eq!(
+            find_opencode_in(&[npm.clone(), bun.clone()], true),
+            Some(bun.join("opencode.exe"))
+        );
+        assert_eq!(
+            find_opencode_in(std::slice::from_ref(&npm), false),
+            Some(npm.join("opencode"))
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
