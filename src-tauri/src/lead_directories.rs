@@ -118,9 +118,84 @@ const fn directory_with_prefix(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+const fn directory_under(
+    id: &'static str,
+    name: &'static str,
+    publisher: &'static str,
+    landing_url: &'static str,
+    prefix: &'static str,
+    category: &'static str,
+    subcategory: &'static str,
+    note: &'static str,
+) -> LeadDirectory {
+    LeadDirectory {
+        prefix: Some(prefix),
+        ..directory(
+            id,
+            name,
+            publisher,
+            landing_url,
+            category,
+            subcategory,
+            note,
+        )
+    }
+}
+
 const RELIGIOSI: &str = "Enti religiosi";
+const PRO_LOCO_CATEGORY: &str = "Turismo e promozione territoriale";
 
 pub(crate) const DIRECTORIES: &[LeadDirectory] = &[
+    directory_under(
+        "dir-salesiani-case-italia",
+        "Salesiani: case in Italia",
+        "Salesiani Don Bosco Italia",
+        "https://www.donboscoitalia.it/case/?ordr=title",
+        "/casa/",
+        RELIGIOSI,
+        "Salesiani",
+        "Tutte le case salesiane delle sei ispettorie italiane: ogni scheda ha l'email della casa.",
+    ),
+    directory_under(
+        "dir-salesiani-nordest",
+        "Salesiani Nord Est: case",
+        "Ispettoria Salesiana San Marco",
+        "https://www.salesianinordest.it/dove-siamo",
+        "/case/",
+        RELIGIOSI,
+        "Salesiani",
+        "Case di Veneto, Friuli Venezia Giulia e Trentino Alto Adige con email della comunità.",
+    ),
+    directory(
+        "dir-cnos-fap-rete",
+        "CNOS-FAP: rete dei centri di formazione",
+        "Federazione CNOS-FAP",
+        "https://www.cnos-fap.it/sites/default/files/rapporti/rete-scuole-tecniche.pdf",
+        "Istruzione",
+        "Formazione professionale",
+        "Elenco PDF dei centri di formazione professionale salesiani con email e recapiti.",
+    ),
+    directory_in_regions(
+        "dir-proloco-lazio-2024",
+        "Pro Loco del Lazio: elenco regionale 2024",
+        "Regione Lazio",
+        "https://regione.lazio.it/sites/default/files/documentazione/2024/TUR-DD-G11748-10-09-2024-Allegato-1.pdf",
+        &["Lazio"],
+        PRO_LOCO_CATEGORY,
+        "Pro Loco",
+        "Elenco regionale in PDF con comune, indirizzo, email e sito di ogni Pro Loco.",
+    ),
+    directory_in_regions(
+        "dir-proloco-lazio-2018",
+        "Pro Loco del Lazio: elenco regionale 2018",
+        "Regione Lazio",
+        "https://regione.lazio.it/sites/default/files/documentazione/TUR_DD_G15861_06_12_2018_Allegato1_Elenco_regionale_Pro_Loco_del_Lazio.pdf",
+        &["Lazio"],
+        PRO_LOCO_CATEGORY,
+        "Pro Loco",
+        "Elenco precedente: recupera email di Pro Loco non presenti nel 2024.",
+    ),
     directory(
         "dir-cai",
         "CAI: sezioni e sottosezioni",

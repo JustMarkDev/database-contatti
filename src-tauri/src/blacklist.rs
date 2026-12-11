@@ -515,7 +515,9 @@ pub(crate) fn import_blacklist_files_transaction(
     inject_before_commit: bool,
 ) -> Result<BlacklistImportReport, String> {
     let import_start = std::time::Instant::now();
-    let tx = db.transaction().map_err(|err| err.to_string())?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
     let completed_imports = {
         let mut statement = tx
             .prepare(
@@ -535,6 +537,7 @@ pub(crate) fn import_blacklist_files_transaction(
     let mut duplicates = 0;
     let mut invalid = 0;
     let mut removed_contacts = 0;
+    let mut skipped_files = Vec::new();
     for file in files {
         let source_hash = crate::imports::sha256_hex(&file.bytes);
         let completed_import_key = (file.relative_path.clone(), source_hash.clone());
@@ -545,6 +548,7 @@ pub(crate) fn import_blacklist_files_transaction(
                 file.relative_path,
                 &source_hash[..8.min(source_hash.len())]
             );
+            skipped_files.push(display_name(&file));
             continue;
         }
         let parsed = match parse_file(&file) {
@@ -598,6 +602,7 @@ pub(crate) fn import_blacklist_files_transaction(
         invalid,
         removed_contacts,
         failed_files: Vec::new(),
+        skipped_files,
     })
 }
 
@@ -613,6 +618,7 @@ pub(crate) async fn import_blacklist_paths(
             invalid: 0,
             removed_contacts: 0,
             failed_files: Vec::new(),
+            skipped_files: Vec::new(),
         };
         let requested = paths.len();
         for path in paths {
@@ -642,6 +648,7 @@ pub(crate) async fn import_blacklist_paths(
                     total.duplicates += report.duplicates;
                     total.invalid += report.invalid;
                     total.removed_contacts += report.removed_contacts;
+                    total.skipped_files.extend(report.skipped_files);
                 }
                 Err(error) => {
                     eprintln!("[blacklist][errore] {error}");

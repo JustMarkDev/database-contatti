@@ -51,7 +51,7 @@ type Props = {
   active: boolean;
   refreshKey: number;
   busy: boolean;
-  setBusy: (value: boolean) => void;
+  setBusy: (value: string | false) => void;
   onSummary: (total: number, blacklist: number, reviewCount: number) => void;
   onExport: (report: ExportReport) => void;
 };
@@ -225,17 +225,17 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
     await refreshRef.current("preserve");
   }, []);
   useEffect(() => {
-    if (!active || busy) return;
+    if (!active) return;
     if (!hasLoaded.current) {
       void refresh("boot");
       return;
     }
-    if (lastLoadedRefreshKey.current !== refreshKey) {
-      void refresh("preserve");
-      return;
-    }
     if (lastLoadedFilters.current !== filters) {
       void refresh("filters");
+      return;
+    }
+    if (!busy && lastLoadedRefreshKey.current !== refreshKey) {
+      void refresh("preserve");
     }
   }, [active, busy, filters, refresh, refreshKey]);
   useEffect(() => {
@@ -285,7 +285,7 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
     if (importing.current) return;
     importing.current = true;
     completedBatchesFiles.current = 0;
-    setBusy(true);
+    setBusy("Importazione contatti in corso");
     try {
       while (importQueue.current.length > 0) {
         const paths = importQueue.current.shift() ?? [];
@@ -301,9 +301,18 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
           const current = await importContactPaths(paths);
           completedBatchesFiles.current += current.files.length;
           await refresh();
-          toast.success("Importazione completata", {
-            description: `${current.new_canonical_contacts.toLocaleString("it-IT")} nuovi contatti, ${current.existing_contacts_updated.toLocaleString("it-IT")} aggiornati; ${current.candidate_occurrences.toLocaleString("it-IT")} occorrenze candidate riconciliate da ${current.files.length} file.`,
-          });
+          const skipped = current.files.filter((file) =>
+            file.warnings.some((warning) => warning.startsWith("File già importato")),
+          ).length;
+          if (current.files.length > 0 && skipped === current.files.length) {
+            toast.info("Nessun file nuovo da importare", {
+              description: `${skipped.toLocaleString("it-IT")} file erano già stati importati con lo stesso contenuto: i loro contatti sono già nel database.`,
+            });
+          } else {
+            toast.success("Importazione completata", {
+              description: `${current.new_canonical_contacts.toLocaleString("it-IT")} nuovi contatti, ${current.existing_contacts_updated.toLocaleString("it-IT")} aggiornati; ${current.candidate_occurrences.toLocaleString("it-IT")} occorrenze candidate riconciliate da ${current.files.length - skipped} file${skipped > 0 ? ` (${skipped} già importati, saltati)` : ""}.`,
+            });
+          }
         } catch (error) {
           if (String(error).includes("Importazione annullata")) {
             importQueue.current = [];
@@ -518,7 +527,9 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
               <Card className="import-progress" role="status">
                 <strong>{importPaused ? "Importazione in pausa" : "Importazione in corso"}</strong>
                 <span>
-                  {displayProcessed} di {displayTotal} file
+                  {progress.phase === "finalizing"
+                    ? "Aggiornamento conteggi e indici…"
+                    : `${displayProcessed} di ${displayTotal} file`}
                   {queuedBatches > 0 ? ` (+${queuedBatches} in coda)` : ""}
                 </span>
                 <Progress value={progressPercent} className="col-span-full w-full" />

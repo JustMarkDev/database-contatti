@@ -661,6 +661,7 @@ struct BlacklistImportReport {
     invalid: usize,
     removed_contacts: usize,
     failed_files: Vec<String>,
+    skipped_files: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

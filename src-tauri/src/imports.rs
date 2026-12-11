@@ -588,14 +588,6 @@ pub(crate) async fn import_contact_files_inner(
                  WHERE ec.routing_status<>'routing_ok' AND NOT EXISTS (
                      SELECT 1 FROM verification_events ve
                      WHERE ve.candidate_id=ec.id AND ve.method='suppression'
-                 )
-                 UNION
-                 SELECT DISTINCT cs.import_id
-                 FROM contact_sources cs
-                 JOIN contacts c ON c.id=cs.contact_id
-                 WHERE cs.import_id IS NOT NULL AND NOT EXISTS (
-                     SELECT 1 FROM quality_score_snapshots q
-                     WHERE q.contact_id=c.id AND q.score_version='initial-v1'
                  )",
             ).map_err(|error| error.to_string())?;
             let rows = statement
@@ -850,7 +842,7 @@ pub(crate) async fn import_contact_files_inner(
             .ok_or_else(|| "Connessione import non disponibile".to_owned())?;
         let saved_result = tauri::async_runtime::spawn_blocking(move || {
             let mut db = db_for_file;
-            let tx = db.transaction().map_err(|err| err.to_string())?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|err| err.to_string())?;
             persist_domain_verification_results(&tx, &fresh_dns_results)?;
             let now = chrono::Utc::now().to_rfc3339();
             let attempt_id = new_contact_id();
@@ -1202,6 +1194,18 @@ pub(crate) async fn import_contact_files_inner(
         .take()
         .ok_or_else(|| "Connessione import non disponibile".to_owned())?;
     let deriv_start = std::time::Instant::now();
+    if !completed_import_ids.is_empty() {
+        let _ = app.emit(
+            "import-progress",
+            ImportProgress {
+                phase: "finalizing".to_owned(),
+                file: None,
+                processed_files: total_files,
+                total_files,
+                imported,
+            },
+        );
+    }
     println!(
         "[import][derivation:start] touched_imports={}",
         completed_import_ids.len()
@@ -1211,7 +1215,9 @@ pub(crate) async fn import_contact_files_inner(
             return Ok::<(), String>(());
         }
         let mut db = db_for_derivation;
-        let tx = db.transaction().map_err(|error| error.to_string())?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
         derive_imported_contacts(&tx, &completed_import_ids)?;
         tx.commit().map_err(|error| error.to_string())
     })

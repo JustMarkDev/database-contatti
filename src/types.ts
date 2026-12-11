@@ -599,6 +599,7 @@ export type BlacklistReport = {
   invalid: number;
   removed_contacts: number;
   failed_files: string[];
+  skipped_files: string[];
 };
 export type BlacklistEntry = {
   email: string;

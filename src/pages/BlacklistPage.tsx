@@ -28,7 +28,7 @@ import type { BlacklistEntry, ExportReport } from "../types";
 type Props = {
   active: boolean;
   busy: boolean;
-  setBusy: (value: boolean) => void;
+  setBusy: (value: string | false) => void;
   count: number;
   onCount: (value: number) => void;
   onContactsChanged: () => void;
@@ -53,6 +53,7 @@ export function BlacklistPage({
   const [newEmail, setNewEmail] = useState("");
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
   const generation = useRef(0);
   const mounted = useRef(true);
   const scroll = useScrollActivity();
@@ -90,20 +91,27 @@ export function BlacklistPage({
       window.clearTimeout(timer);
       if (generation.current === current) generation.current += 1;
     };
-  }, [active, count, offset, onCount, query]);
+  }, [active, count, offset, onCount, query, reloadKey]);
   async function importFiles() {
     const selected = await platform.openFiles({
       multiple: true,
       filters: [{ name: "Blacklist", extensions: ["csv", "txt"] }],
     });
     if (!selected) return;
-    setBusy(true);
+    setBusy("Importazione blacklist in corso");
     try {
       const next = await importBlacklistPaths(Array.isArray(selected) ? selected : [selected]);
       setOffset(0);
       onCount(count + next.inserted);
-      generation.current += 1;
+      setReloadKey((value) => value + 1);
       onContactsChanged();
+      const skippedFiles = next.skipped_files ?? [];
+      if (skippedFiles.length > 0) {
+        toast.info(
+          `${skippedFiles.length.toLocaleString("it-IT")} file già importati in blacklist: saltati`,
+          { description: skippedFiles.join("\n") },
+        );
+      }
       toast.success(
         `Importazione completata: ${next.inserted.toLocaleString("it-IT")} indirizzi validi e unici aggiunti alla blacklist.`,
         {

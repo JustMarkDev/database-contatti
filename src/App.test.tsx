@@ -1600,6 +1600,37 @@ describe("App orchestration", () => {
     expect(screen.getByText("info@example.it")).toBeInTheDocument();
   });
 
+  it("searches contacts and shows the running activity while an import is in progress", async () => {
+    openFiles.mockResolvedValue(["slow.csv"]);
+    const running = deferred<never>();
+    invoke.mockImplementation((command: string) => {
+      if (command === "import_contact_paths") return running.promise;
+      return defaultInvoke(command);
+    });
+    render(<App />);
+    await screen.findByText("info@example.it");
+    await userEvent.click(screen.getByRole("button", { name: /Importa contatti/ }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Seleziona file" }));
+    expect(await screen.findByText("Importazione contatti in corso")).toBeInTheDocument();
+    await userEvent.type(
+      screen.getByPlaceholderText("Cerca email, file, categoria, località…"),
+      "avis",
+    );
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "list_contacts",
+        expect.objectContaining({ filters: expect.objectContaining({ query: "avis" }) }),
+      ),
+    );
+    await act(async () => {
+      running.reject(new Error("Importazione annullata"));
+      await running.promise.catch(() => {});
+    });
+    await waitFor(() =>
+      expect(screen.queryByText("Importazione contatti in corso")).not.toBeInTheDocument(),
+    );
+  });
+
   it("keeps the import busy until the backend confirms cancellation", async () => {
     openFiles.mockResolvedValue(["slow.csv"]);
     const running = deferred<never>();

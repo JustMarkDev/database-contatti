@@ -1,5 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { Loading03Icon } from "@hugeicons/core-free-icons";
 import { Toaster, toast } from "./components/ui/toast";
 import { ConfirmDialogHost } from "./components/ui/confirm-dialog";
 import {
@@ -132,9 +134,30 @@ function SidebarBrand({ overlay }: { overlay: boolean }) {
   );
 }
 
-function SidebarStatus({ contacts, blacklist }: { contacts: number; blacklist: number }) {
+function SidebarStatus({
+  contacts,
+  blacklist,
+  activity,
+}: {
+  contacts: number;
+  blacklist: number;
+  activity: string | null;
+}) {
   return (
     <div className="sidebar-status group-data-[collapsible=icon]:hidden">
+      {activity && (
+        <p className="sidebar-activity" role="status" aria-live="polite">
+          <HugeiconsIcon
+            icon={Loading03Icon}
+            size={14}
+            strokeWidth={1.5}
+            color="currentColor"
+            aria-hidden="true"
+            className="animate-spin"
+          />
+          <span>{activity}</span>
+        </p>
+      )}
       <dl>
         <div>
           <dt>Contatti</dt>
@@ -167,7 +190,9 @@ export default function App() {
   const [activePage, setActivePage] = useState<Page>("contacts");
 
   const [loadedPages, setLoadedPages] = useState<Set<DeferredPage>>(() => new Set());
-  const [busy, setBusy] = useState(false);
+  const [activity, setActivity] = useState<string | null>(null);
+  const busy = activity !== null;
+  const setBusy = useCallback((value: string | false) => setActivity(value || null), []);
   const [databaseTotal, setDatabaseTotal] = useState(0);
   const [blacklistCount, setBlacklistCount] = useState(0);
   const [reviewCount, setReviewCount] = useState(0);
@@ -254,7 +279,11 @@ export default function App() {
             </SidebarGroup>
           </SidebarContent>
           <SidebarFooter>
-            <SidebarStatus contacts={databaseTotal} blacklist={blacklistCount} />
+            <SidebarStatus
+              contacts={databaseTotal}
+              blacklist={blacklistCount}
+              activity={activity}
+            />
           </SidebarFooter>
         </Sidebar>
         <SidebarInset>

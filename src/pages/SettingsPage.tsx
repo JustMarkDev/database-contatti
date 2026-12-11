@@ -98,7 +98,7 @@ type Tab = "services" | "credits" | "data";
 type Props = {
   active: boolean;
   busy: boolean;
-  setBusy: (value: boolean) => void;
+  setBusy: (value: string | false) => void;
   databaseTotal: number;
   blacklistCount: number;
   onSummary: (contacts: number, blacklist: number, reviewCount: number) => void | Promise<void>;
@@ -731,7 +731,7 @@ export function SettingsPage({
       });
       if (!path) return;
 
-      setBusy(true);
+      setBusy("Backup in corso");
       const toastId = toast.loading("Creo il backup…");
       try {
         const report = await exportDatabaseBackup(path);
@@ -772,7 +772,7 @@ export function SettingsPage({
       });
       if (!confirmed) return;
 
-      setBusy(true);
+      setBusy("Ripristino database in corso");
       const toastId = toast.loading("Ripristino il database…");
       try {
         const report = await importDatabaseBackup(filePath);
@@ -803,7 +803,7 @@ export function SettingsPage({
 
   async function clearDatabase() {
     if (!(await confirmDestructiveAction("database"))) return;
-    setBusy(true);
+    setBusy("Eliminazione contatti in corso");
     const toastId = toast.loading("Elimino i contatti…");
     try {
       await clearContacts();
@@ -819,7 +819,7 @@ export function SettingsPage({
 
   async function clearBlacklistEntries() {
     if (!(await confirmDestructiveAction("blacklist"))) return;
-    setBusy(true);
+    setBusy("Eliminazione blacklist in corso");
     const toastId = toast.loading("Elimino la blacklist…");
     try {
       await clearBlacklist();

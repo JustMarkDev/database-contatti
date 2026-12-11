@@ -1272,7 +1272,11 @@ pub(crate) async fn crawl_host(
         state.crawl.retry_later = true;
         return state.crawl;
     }
-    let mut home = settings.context.scrape_html(&seed).await;
+    let mut home = if is_pdf_url(&seed) {
+        settings.context.scrape_markdown(&seed).await
+    } else {
+        settings.context.scrape_html(&seed).await
+    };
     state.crawl.credits += page_credits(&home);
     if let (Err(error), Some(rest)) = (&home, seed.strip_prefix("https://"))
         && error.is_access_error()

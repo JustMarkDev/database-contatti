@@ -65,6 +65,16 @@ fn opencode_command(binary: &PathBuf) -> Command {
     command
 }
 
+const NPM_WINDOWS_EXECUTABLES: [&str; 7] = [
+    "node_modules/opencode-ai/bin/opencode.exe",
+    "node_modules/opencode-ai/node_modules/opencode-windows-x64/bin/opencode.exe",
+    "node_modules/opencode-ai/node_modules/opencode-windows-x64-baseline/bin/opencode.exe",
+    "node_modules/opencode-ai/node_modules/opencode-windows-arm64/bin/opencode.exe",
+    "node_modules/opencode-windows-x64/bin/opencode.exe",
+    "node_modules/opencode-windows-x64-baseline/bin/opencode.exe",
+    "node_modules/opencode-windows-arm64/bin/opencode.exe",
+];
+
 pub(crate) fn find_opencode_in(dirs: &[PathBuf], windows: bool) -> Option<PathBuf> {
     if !windows {
         return dirs
@@ -81,8 +91,11 @@ pub(crate) fn find_opencode_in(dirs: &[PathBuf], windows: bool) -> Option<PathBu
         if !shim.is_file() {
             return None;
         }
-        let npm_exe = dir.join("node_modules/opencode-ai/bin/opencode.exe");
-        Some(if npm_exe.is_file() { npm_exe } else { shim })
+        let npm_exe = NPM_WINDOWS_EXECUTABLES
+            .iter()
+            .map(|relative| dir.join(relative))
+            .find(|candidate| candidate.is_file());
+        Some(npm_exe.unwrap_or(shim))
     })
 }
 
@@ -339,13 +352,18 @@ impl OpenCodeProvider {
             .env("OPENCODE_CONFIG_CONTENT", SANDBOX_CONFIG)
             .current_dir(std::env::temp_dir());
         command
-            .arg(&message)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|error| {
             ProviderError::unavailable(format!("Impossibile avviare OpenCode: {error}"))
         })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = stdin.write_all(message.as_bytes());
+            });
+        }
         let stdout = child
             .stdout
             .take()

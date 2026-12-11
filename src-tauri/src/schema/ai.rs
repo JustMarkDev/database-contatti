@@ -1016,6 +1016,16 @@ pub(crate) fn migrate_coverage_indexes(db: &Connection) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+pub(crate) fn migrate_candidate_email_nocase_indexes(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_candidates_comparison_nocase
+             ON email_candidates(comparison_key COLLATE NOCASE);
+         CREATE INDEX IF NOT EXISTS idx_candidates_canonical_nocase
+             ON email_candidates(canonical_email COLLATE NOCASE);",
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub(crate) fn migrate_directory_crawl_state(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS directory_crawl_state (
