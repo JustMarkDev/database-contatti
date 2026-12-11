@@ -5,12 +5,15 @@ function assertEqual(actual, expected, label) {
 }
 
 async function openPage(label) {
-  const inSidebar = await page.evaluate(
-    (name) => Boolean(document.querySelector(`[aria-label="${name}"]`)),
-    label,
-  );
-  if (!inSidebar) await page.click('[aria-label="Apri menu"]');
-  await page.click(`[aria-label="${label}"]`);
+  const target = `[aria-label="${label}"]`;
+  if (await page.evaluate((sel) => Boolean(document.querySelector(sel)), target)) {
+    await page.click(target);
+    return;
+  }
+  try {
+    await page.click('[aria-label="Apri menu"]');
+  } catch {}
+  await page.click(target);
 }
 
 await openPage("Contatti");

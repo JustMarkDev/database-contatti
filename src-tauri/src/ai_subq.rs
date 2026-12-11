@@ -18,7 +18,7 @@ const RATE_WINDOW: Duration = Duration::from_secs(60);
 const REQUESTS_PER_WINDOW: usize = 1_150;
 const TOKENS_PER_WINDOW: u64 = 5_800_000;
 pub const SNAP_CONTACT_BATCH: usize = 8;
-pub const SUBCATEGORY_STRONG_CONFIDENCE: f64 = 0.95;
+pub const SUBCATEGORY_STRONG_CONFIDENCE: f64 = 0.85;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpendPolicy {

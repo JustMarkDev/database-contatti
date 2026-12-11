@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const DEFAULT_MODEL: &str = "subq-snap-1.3";
@@ -56,6 +57,8 @@ struct TuneConfig {
     rules: bool,
     subrule: bool,
     geo_hint: bool,
+    details: bool,
+    fewshot: bool,
 }
 
 impl TuneConfig {
@@ -101,6 +104,8 @@ impl TuneConfig {
         let rules = !flags.contains(&"norules");
         let subrule = !flags.contains(&"nosubrule");
         let geo_hint = flags.contains(&"geo");
+        let details = flags.contains(&"details");
+        let fewshot = flags.contains(&"fewshot");
         Ok(Self {
             name,
             batch: batch.max(1),
@@ -114,6 +119,8 @@ impl TuneConfig {
             rules,
             subrule,
             geo_hint,
+            details,
+            fewshot,
         })
     }
 }
@@ -352,6 +359,8 @@ fn build_batch_state(
     subcategory_categories: Option<&[String]>,
     include_all_subcategories: bool,
     rules: Option<&str>,
+    details: bool,
+    fewshot: bool,
 ) -> Value {
     let contacts = chunk
         .iter()
@@ -386,6 +395,12 @@ fn build_batch_state(
         && let Some(object) = state.as_object_mut()
     {
         object.insert("rules".to_owned(), Value::String(rules.to_owned()));
+    }
+    if details && let Some(object) = state.as_object_mut() {
+        object.insert("details".to_owned(), taxonomy_details_blob());
+    }
+    if fewshot && let Some(object) = state.as_object_mut() {
+        object.insert("examples".to_owned(), few_shot_blob());
     }
     state
 }
@@ -422,6 +437,119 @@ fn gold_geo_map() -> HashMap<String, (Option<String>, Option<String>)> {
         }
     }
     map
+}
+
+fn taxonomy_details_blob() -> Value {
+    static CACHE: OnceLock<Value> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let db = open_bench_db();
+            let mut statement = db
+                .prepare(
+                    "SELECT level,parent_semantic_key,semantic_key,display_name,definition,synonyms,inclusions,exclusions
+                     FROM taxonomy_entries
+                     WHERE taxonomy_version_id=(SELECT id FROM taxonomy_versions WHERE status='active')",
+                )
+                .expect("taxonomy details");
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                })
+                .expect("taxonomy details rows");
+            let mut categories = Map::new();
+            let mut subcategories = Map::new();
+            for row in rows {
+                let (level, parent, key, display_name, definition, synonyms, inclusions, exclusions) =
+                    row.expect("taxonomy detail");
+                let definition = serde_json::from_str::<Value>(&definition)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("it")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                value.as_object().and_then(|object| {
+                                    object
+                                        .values()
+                                        .next()
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                            })
+                    })
+                    .unwrap_or_default();
+                let list = |value: &str| {
+                    serde_json::from_str::<Vec<String>>(value)
+                        .unwrap_or_default()
+                        .join("; ")
+                };
+                let synonyms = list(&synonyms);
+                let inclusions = list(&inclusions);
+                let exclusions = list(&exclusions);
+                let mut parts = Vec::new();
+                if definition != display_name && !definition.is_empty() {
+                    parts.push(definition);
+                }
+                if !synonyms.is_empty() {
+                    parts.push(format!("sinonimi: {synonyms}"));
+                }
+                if !inclusions.is_empty() {
+                    parts.push(format!("include: {inclusions}"));
+                }
+                if !exclusions.is_empty() {
+                    parts.push(format!("esclude: {exclusions}"));
+                }
+                if parts.is_empty() {
+                    continue;
+                }
+                let text = parts.join(" | ");
+                if level == "category" {
+                    categories.insert(key, Value::String(text));
+                } else if let Some(parent) = parent {
+                    let entry = subcategories
+                        .entry(parent)
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(object) = entry.as_object_mut() {
+                        object.insert(key, Value::String(text));
+                    }
+                }
+            }
+            json!({
+                "categories": categories,
+                "subcategories": subcategories,
+            })
+        })
+        .clone()
+}
+
+fn few_shot_blob() -> Value {
+    static CACHE: OnceLock<Value> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            json!({
+                "teatro": ["Teatro Regio di Parma", "Teatro Comunale di Modena"],
+                "circoloricreativoarci": ["Casa del Popolo di Modena", "Circolo ARCI Reggio"],
+                "avis": ["AVIS Provinciale di Verona"],
+                "unitalsi": ["Unitalsi Sezione di Padova"],
+                "universitàaltaformazione": ["Conservatorio di Parma", "Accademia di Belle Arti di Venezia"],
+                "secondariadiprimogrado": ["Scuola Media Galileo Galilei, Parma"],
+                "parrocchia": ["Parrocchia di San Giovanni, Parma"],
+                "chiesa": ["Monastero delle Clarisse, Parma"],
+                "comune": ["Comune di Parma"],
+                "consorzioentepubblico": ["Consorzio di Bonifica, Parma"]
+            })
+        })
+        .clone()
 }
 
 fn tag_for(id: &str) -> String {
@@ -656,6 +784,8 @@ async fn run_chunk(
         Some(&[]),
         false,
         config.rules.then_some(crate::ai_cascade::CATEGORY_RULES),
+        config.details,
+        false,
     );
     let questions =
         build_batch_questions(&chunk, &criteria, config.isolate, &places, config.geo_hint);
@@ -764,6 +894,8 @@ async fn run_chunk(
         Some(&sub_categories),
         false,
         config.subrule.then_some(SUBCATEGORY_RULES),
+        config.details,
+        config.fewshot,
     );
     let local_slots = slots
         .iter()
@@ -863,6 +995,8 @@ struct Summary {
     rules: bool,
     subrule: bool,
     geo_hint: bool,
+    details: bool,
+    fewshot: bool,
     labeled_cases: usize,
     subcategory_cases: usize,
     wall_ms: f64,
@@ -1199,6 +1333,8 @@ fn summarize(
         rules: config.rules,
         subrule: config.subrule,
         geo_hint: config.geo_hint,
+        details: config.details,
+        fewshot: config.fewshot,
         labeled_cases: labeled.len(),
         subcategory_cases: subcategory_cases.len(),
         wall_ms,

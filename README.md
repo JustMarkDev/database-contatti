@@ -566,7 +566,7 @@ ignorate. I luoghi univoci dal gazetteer si risolvono in locale
 (anche nel passo deterministico, senza consumare token; queste scritture sono
 registrate nella run e il rollback le annulla) e Snap riceve campi
 compatti (`Domain`, `Local`, `Denominazione`). La sottocategoria si applica
-solo con confidenza ≥ 0.95; sotto quella soglia resta vuota e il contatto
+solo con confidenza ≥ 0.85; sotto quella soglia resta vuota e il contatto
 mantiene la sola categoria. Il secondo passaggio
 usa campi più ricchi (indirizzo, sito, telefono).
 OpenCode Muse Spark 1.3

@@ -500,7 +500,7 @@ fn geography_cases() -> Vec<ReviewedCase> {
             "geo-porto-la-spezia",
             "Autorità Portuale della Spezia",
             "Pubblica amministrazione",
-            Some("Altro ente pubblico"),
+            Some("Consorzio / Ente pubblico"),
             "istituzionale",
             "Italia",
             Some("La Spezia"),
