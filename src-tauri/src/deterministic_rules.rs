@@ -1348,7 +1348,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_gaps_resolve_without_jev() {
+    fn audit_gaps_resolve_without_snap() {
         let hit = |email: &str| {
             evaluate(
                 &catalog(),

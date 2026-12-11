@@ -38,7 +38,6 @@ import {
 import { loadExplorePrefs } from "../features/explorePrefs";
 import { platform } from "../platform";
 import { cn } from "../lib/utils";
-import { SourcesPage } from "./SourcesPage";
 import type {
   ContextDevSettings,
   CrawlProgress,
@@ -294,52 +293,25 @@ function ChatBubble({
   }
   if (entry.kind === "plan") {
     const target = [entry.plan.subcategory, entry.plan.regione || "tutta Italia"].join(" · ");
-    const source =
+    const sources = [
       entry.knownSites > 0
         ? `${entry.knownSites.toLocaleString("it-IT")} siti già noti`
-        : "ricerca web";
-    const extra = entry.sourceNames.length
-      ? ` + ${entry.sourceNames.length} ${entry.sourceNames.length === 1 ? "elenco" : "elenchi"}`
-      : "";
+        : "ricerca web",
+      ...entry.sourceNames,
+      ...entry.seedListNames,
+    ];
     return (
       <div className="search-chat-bubble bot">
-        <p>
-          {entry.knownSites > 0 ? (
-            <>
-              Per «{entry.query}» ho{" "}
-              <strong>{entry.knownSites.toLocaleString("it-IT")} siti già noti</strong>. Leggo prima
-              quelli.
-            </>
-          ) : (
-            <>
-              Per «{entry.query}» non ho ancora siti o elenchi salvati in questa zona. Parto dalla
-              ricerca web e leggo i risultati. Non invento indirizzi.
-            </>
-          )}
-        </p>
         <div className="search-chat-plan">
           <div>
-            <span>Cosa cerco</span>
+            <span>Cerco</span>
             <b>{target}</b>
           </div>
           <div>
-            <span>Fonte</span>
-            <b>
-              {source}
-              {extra}
-            </b>
-          </div>
-          <div>
-            <span>Cosa faccio</span>
-            <b>leggo, estraggo, controllo</b>
+            <span>Da</span>
+            <b>{sources.join(", ")}</b>
           </div>
         </div>
-        {entry.sourceNames.length > 0 && (
-          <p className="search-chat-sources">Elenchi: {entry.sourceNames.join(", ")}</p>
-        )}
-        {entry.seedListNames.length > 0 && (
-          <p className="search-chat-sources">Siti in coda: {entry.seedListNames.join(", ")}</p>
-        )}
         {confirming && activePlanId === entry.id && (
           <div className="search-chat-actions">
             <Button type="button" size="sm" onClick={() => onConfirm(entry)} disabled={promoting}>
@@ -367,10 +339,7 @@ function ChatBubble({
             {entry.found.toLocaleString("it-IT")} indirizzi nuovi
           </strong>
           <p className="search-chat-meta">
-            {entry.pages.toLocaleString("it-IT")} pagine lette. Li trovi nella tabella.
-            {entry.cancelled
-              ? " Esplorazione fermata: i contatti trovati finora sono salvati."
-              : ""}
+            {entry.pages.toLocaleString("it-IT")} pagine lette{entry.cancelled ? " · fermata" : ""}
           </p>
           <Button type="button" size="sm" onClick={onAdd} disabled={promoting}>
             {promoting
@@ -383,11 +352,9 @@ function ChatBubble({
           <strong className="search-chat-result-title">
             {entry.cancelled ? "Esplorazione fermata." : "Non ho trovato nuovi indirizzi."}
           </strong>
-          <p className="search-chat-meta">
-            {entry.cancelled
-              ? "I contatti trovati finora sono salvati."
-              : "Ho letto i siti disponibili e non ho trovato email verificabili. Non voglio inventarle."}
-          </p>
+          {entry.cancelled && (
+            <p className="search-chat-meta">I contatti trovati finora sono salvati.</p>
+          )}
           <div className="search-chat-actions">
             <Button type="button" size="sm" variant="outline" onClick={onManual}>
               Cambia zona o tipo
@@ -401,12 +368,10 @@ function ChatBubble({
 
 type Props = {
   active: boolean;
-  databaseTotal: number;
   onContactsChanged: () => void;
-  onOpenContacts?: () => void;
 };
 
-export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenContacts }: Props) {
+export function SearchPage({ active, onContactsChanged }: Props) {
   const [filters, setFilters] = useState<LeadFilters>(emptyLeadFilters);
   const [searchText, setSearchText] = useState("");
   const [options, setOptions] = useState<LeadFilterOptions>(emptyOptions);
@@ -422,7 +387,6 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<CrawlProgress | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [view, setView] = useState<"search" | "sources">("search");
 
   const [chatInput, setChatInput] = useState("");
   const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
@@ -503,7 +467,7 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
       {
         id: ++entryId.current,
         kind: "bot",
-        text: "Ciao. Dimmi che tipo di enti cerchi e dove. Posso usare gli elenchi e i siti che conosco, oppure cercare sul web se non ne ho.",
+        text: "Che enti cerchi, e dove?",
       },
     ]);
   }, [chatEntries.length]);
@@ -575,7 +539,7 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
       if (!plan.category || !plan.subcategory) {
         push({
           kind: "error",
-          text: "Non ho capito che tipo di ente cerchi. Sceglilo qui sotto, oppure scrivilo in modo più semplice.",
+          text: "Non ho capito il tipo di ente. Sceglilo qui sotto.",
         });
         setManualOpen(true);
         return;
@@ -801,7 +765,7 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
   async function addToDatabase() {
     const confirmed = await confirmDialog({
       title: "Aggiungere i lead al database?",
-      description: `${total.toLocaleString("it-IT")} indirizzi filtrati entrano in Contatti (PEC comprese, segnate come PEC). Gli indirizzi in blacklist sono saltati. I lead trasferiti escono da questa lista.`,
+      description: `${total.toLocaleString("it-IT")} indirizzi filtrati passano in Contatti. Quelli in blacklist vengono saltati.`,
       actionLabel: "Aggiungi al database",
     });
     if (!confirmed) return;
@@ -854,37 +818,15 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
 
   if (!active) return null;
 
-  if (view === "sources") {
-    return (
-      <SourcesPage
-        active={active}
-        databaseTotal={databaseTotal}
-        onBack={() => setView("search")}
-        onOpenContacts={onOpenContacts}
-      />
-    );
-  }
-
   return (
-    <section className="content-island" aria-label="Cerca lead">
+    <section className="content-island content-island-fill" aria-label="Cerca lead">
       <div className="island-section island-section-header">
         <header className="topbar">
           <div>
             <h1>Cerca lead</h1>
-            <p className="topbar-description">
-              Scrivi cosa cerchi: l'assistente sceglie dove guardare e ti mostra solo i contatti
-              nuovi. La tabella resta qui, con i filtri di sempre.
-            </p>
+            <p className="topbar-description">Trova contatti nuovi su siti ed elenchi pubblici.</p>
           </div>
           <div className="header-metrics">
-            <div aria-live="polite">
-              <span>Lead filtrati</span>
-              <strong>{total.toLocaleString("it-IT")}</strong>
-            </div>
-            <Button type="button" variant="outline" size="sm" onClick={() => setView("sources")}>
-              <Icon name="folder" size={16} className="size-4" />
-              Da dove cerco
-            </Button>
             <Button
               onClick={() => void addToDatabase()}
               disabled={working || promoting || total === 0}
@@ -899,13 +841,8 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
       <div className="search-layout">
         <aside className="search-chat" aria-label="Assistente">
           <header className="search-chat-head">
-            <div>
-              <strong>Assistente</strong>
-              <span>{phase === "running" ? "sto cercando" : "pronto"}</span>
-            </div>
-            <Badge variant={phase === "running" ? "warning" : "default"}>
-              {phase === "running" ? "Al lavoro" : "Pronto"}
-            </Badge>
+            <strong>Assistente</strong>
+            {phase === "running" && <Badge variant="warning">Al lavoro</Badge>}
           </header>
           <div className="search-chat-body" ref={chatRef} aria-live="polite">
             {chatEntries.map((entry) => (
@@ -975,7 +912,7 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
             open={manualOpen}
             onToggle={(event) => setManualOpen(event.currentTarget.open)}
           >
-            <summary>Preferisci scegliere tipo e regione?</summary>
+            <summary>Scegli tipo e regione</summary>
             <div className="search-manual-body">
               <SingleSelect
                 label="Tipo di ente"
@@ -1024,13 +961,9 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
 
         <div className="search-results" aria-label="Lead trovati">
           <div className="search-results-head">
-            <div>
-              <h2>Lead trovati</h2>
-              <span>
-                {total.toLocaleString("it-IT")} in area di prova
-                {leads.length ? ` · ${offset + 1}–${Math.min(offset + leads.length, total)}` : ""}
-              </span>
-            </div>
+            <h2 aria-live="polite">
+              Lead trovati <span>{total.toLocaleString("it-IT")}</span>
+            </h2>
             <Button
               type="button"
               variant="outline"
@@ -1154,20 +1087,15 @@ export function SearchPage({ active, databaseTotal, onContactsChanged, onOpenCon
               </p>
             )}
             {hasLoaded && !loading && leads.length === 0 && (
-              <p className="table-empty-state">
-                Scrivi cosa cerchi all'assistente per vedere i lead.
-              </p>
+              <p className="table-empty-state">Nessun lead. Chiedi all'assistente.</p>
             )}
           </div>
           <div className="search-results-foot">
-            <div>
-              <strong>Lead in area di prova</strong>
-              <span>
-                {total
-                  ? `${offset + 1}–${Math.min(offset + leads.length, total)} di ${total.toLocaleString("it-IT")}`
-                  : "Nessun risultato"}
-              </span>
-            </div>
+            <span>
+              {total
+                ? `${offset + 1}–${Math.min(offset + leads.length, total)} di ${total.toLocaleString("it-IT")}`
+                : "Nessun risultato"}
+            </span>
             <div className="actions-row">
               <Button
                 variant="outline"

@@ -13,7 +13,7 @@ i dati applicativi sono conservati in SQLite.
   candidati separati e motivi di quarantena/soppressione;
 - filtri inclusivi/esclusivi, ricerca e paginazione a blocchi di 100 righe;
 - blacklist persistente, applicata anche ai contatti già presenti;
-- arricchimento con passo deterministico, poi Cascade Jev (TypeSafe) e
+- arricchimento con passo deterministico, poi Cascade SubQ Snap e
   escalation OpenCode Muse Spark 1.3 solo sui gap di tassonomia; apply automatico
   di etichette e geografia, revisione manuale solo per i gap, con pausa/ripresa;
 - esportazione CSV progressiva, senza caricare l'intero database in memoria.
@@ -21,7 +21,7 @@ i dati applicativi sono conservati in SQLite.
 ## Dati e privacy
 
 Il database dei contatti rimane sul computer. La classificazione IA invia batch
-di contatti a TypeSafe Jev e, solo per i gap di tassonomia, a OpenCode Muse Spark 1.3.
+di contatti a SubQ Snap e, solo per i gap di tassonomia, a OpenCode Muse Spark 1.3.
 Nella pagina **Cerca lead** i siti si leggono e si trovano con
 [context.dev](https://context.dev) (chiave nelle Impostazioni oppure variabile
 `CONTEXT_DEV_API_KEY`): context.dev riceve gli indirizzi delle pagine da leggere,
@@ -33,7 +33,7 @@ ancora presenti nel database) e, solo se il punteggio locale non trova pagine, i
 link di una pagina vanno al modello OpenCode scelto nelle Impostazioni, eseguito
 senza strumenti né permessi: il testo dei siti non può fargli leggere file o
 aprire URL. La classificazione dei siti nuovi invia titolo, descrizione e
-indirizzo del sito a TypeSafe Jev. I domini dei contatti diventano siti da
+indirizzo del sito a SubQ Snap. I domini dei contatti diventano siti da
 leggere solo quando lo chiedi con **Aggiungi dai contatti**.
 La validazione dei domini esegue invece richieste DNS, che possono essere
 visibili al resolver DNS configurato sul sistema.
@@ -56,7 +56,7 @@ deve rispettare il GDPR e le norme sulle comunicazioni commerciali (base
 giuridica, informativa, opposizione). Il software è fornito senza garanzie,
 secondo la licenza MIT.
 
-I backup esportati non contengono le chiavi API (TypeSafe, context.dev); il ripristino
+I backup esportati non contengono le chiavi API (SubQ, context.dev); il ripristino
 conserva quelle del database sostituito. Prima di ripristinare, il database attivo
 viene salvato come `contatti.sqlite3.pre-restore` nella cartella dati.
 
@@ -130,7 +130,7 @@ bun run test:performance
 
 I tempi dipendono dalla macchina e vanno confrontati sulla stessa build e sullo
 stesso hardware. Il benchmark live della cascade
-Jev→Muse Spark (API TypeSafe + OpenCode autenticato) si esegue con:
+Snap→Muse Spark (API SubQ + OpenCode autenticato) si esegue con:
 
 ```sh
 bun run test:cascade
@@ -138,13 +138,38 @@ bun run test:cascade
 
 Simula l'arricchimento reale: contatti SQLite + `contact_sources`, contesto via
 `classification_source_context`, apply tassonomia/geografia sul percorso di produzione,
-metriche separate per fill/replace (category, subcategory) e fill geo (`comune`).
-Di default usa 100 casi recensiti. Opzionale: `CASCADE_BENCH_LIMIT=16` o
-`CASCADE_BENCH_LIMIT=all`. Escalation di default: OpenCode Muse Spark 1.3 (`xhigh`).
-Modello ed effort si possono cambiare con `CASCADE_BENCH_ESCALATION_MODEL` e
-`CASCADE_BENCH_ESCALATION_EFFORT`.
+metriche separate per fill/replace (category, subcategory), geografia
+(`comune`, `provincia`, `regione`). Di default usa 100 casi recensiti.
+Opzionale: `CASCADE_BENCH_LIMIT=16` o `CASCADE_BENCH_LIMIT=all`.
+`CASCADE_BENCH_CORPUS=extended` usa il corpus esteso (varianti fuzzer,
+tassonomia evoluta, geografia e casi avvelenati). Escalation di default:
+OpenCode Muse Spark 1.3 (`xhigh`). Modello ed effort si possono cambiare con
+`CASCADE_BENCH_ESCALATION_MODEL` e `CASCADE_BENCH_ESCALATION_EFFORT`.
 
-Richiede `TYPESAFE_API_KEY` e il provider di escalation autenticato.
+Il benchmark di taratura Snap misura separatamente accuratezza, copertura,
+calibrazione, token, latenza, etichette generiche (`Varie`, `Altro …`,
+`none_fit`) e geografia per batch, prompt, tassonomia e soglie diverse:
+
+```sh
+SNAP_TUNE_CONFIGS='b8:8:8:slim:labels:all:window:none' bun run test:snap-tuning
+```
+
+Di default usa il corpus esteso; `SNAP_TUNE_CORPUS=reviewed` torna ai casi
+recensiti. `SNAP_TUNE_LEGACY_TAXONOMY=1` rimuove le voci aggiunte nel tempo
+(AVIS, Unitalsi, Circolo ricreativo / ARCI) per misurare l'effetto della
+tassonomia attuale sulle etichette generiche. `SNAP_TUNE_CONFIGS` accetta
+`batch:concorrenza:profilo:prompt:sottocategorie:ordine:flag`; i flag
+`norules`, `nosubrule` e `geo` isolano le varianti del prompt. I risultati per
+caso e il riepilogo JSON finiscono in `src-tauri/target/snap-tuning/`. Le
+configurazioni predefinite esplorano lotti da 1 a 16, prompt con o senza
+sottocategorie, campi slim/full e tre ordini (corpus, mescolato globale,
+mescolato a finestre da 32).
+
+Le chiamate Snap passano da un limitatore globale per client: 1.150 richieste
+al minuto e 5,8 milioni di token al minuto, sotto i limiti del piano (1.200 e
+6M). Se il limite viene raggiunto, la chiamata attende invece di ricevere 429.
+
+Richiede `SUBQ_API_KEY` e il provider di escalation autenticato.
 
 Per creare gli installer e i pacchetti di produzione:
 
@@ -440,7 +465,7 @@ crediti spesi e crediti per indirizzo nuovo.
 **Siti nuovi.** Tutti i canali passano dallo stesso filtro: si scartano i siti
 già noti (in qualunque lista, sito di un contatto o dominio email di un
 contatto), social, portali e provider; il resto viene classificato con le
-regole deterministiche e poi con Jev a lotti. Solo una classificazione sicura
+regole deterministiche e poi con Snap a lotti. Solo una classificazione sicura
 (confidenza ≥ 0,8) diventa un sito da leggere; il resto resta **da verificare**
 e non si legge. I canali sono:
 
@@ -511,14 +536,23 @@ oratorio), anche nella parte locale (`prolocomilo@`, `biblioteca.samassi@`);
 della Salute sono **Ministero / Ente statale**, non forze dell'ordine. Un nuovo
 catalogo sostituisce i risultati deterministici precedenti. Per i codici scuola la provincia del codice vale
 solo se il contatto non ha già una geografia: i codici precedono le province
-più recenti (BT, MB, Sud Sardegna, Roma Capitale). Poi Cascade Jev sui contatti restanti (soglia di
-confidenza 0.8). Jev valuta i contatti a
-lotti di 32 (un lotto della run è una sola richiesta del primo passaggio): la
+più recenti (BT, MB, Sud Sardegna, Roma Capitale). Poi Cascade Snap sui contatti restanti (soglia di
+confidenza 0.6). Snap valuta i contatti a
+lotti di 32, mescolati in modo stabile prima di formare i gruppi da 8: così
+contatti della stessa categoria non finiscono tutti nello stesso gruppo e il
+modello non si lascia trascinare dalle etichette vicine. La
 tassonomia è nello state una sola volta, il primo passaggio chiede solo la
 categoria (e geografia ambigua), la domanda sul gap solo quando nessuna
-categoria chiusa va bene (`none_fit`), e la sottocategoria Jev solo se la
-categoria è già abbastanza confidente da applicare. Le domande di follow-up
-inviano solo i contatti interessati. Se Jev resta sotto soglia ma la sua
+categoria chiusa va bene (`none_fit`), e la sottocategoria Snap per ogni
+contatto con categoria abbastanza confidente (≥ 0.5), non solo per i segmenti
+ad alto valore. Lo state contiene le regole di confine tra Associazioni,
+Cultura, Sanità, Enti religiosi e Istruzione; la domanda di sottocategoria
+contiene le regole per ARCI, università/alta formazione, scuola media,
+parrocchia e consorzi, così le etichette generiche (`Altro …`, `Varie`)
+restano meno frequenti. La geografia preferisce il comune della denominazione
+o dell'indirizzo e ignora le vie (es. `Via Roma`) e i comuni in conflitto.
+Le domande di follow-up
+inviano solo i contatti interessati. Se Snap resta sotto soglia ma la sua
 categoria coincide con quella già presente (confidenza ≥ 0.6), la categoria è
 **confermata**: il contatto resta `classified` con i suoi valori. I comuni candidati vengono dal campo Comune quando
 c'è, altrimenti dal testo delle altre fonti (email, denominazione, indirizzo),
@@ -530,28 +564,28 @@ posta (`gmail.com`, `virgilio.it`, `pec.it`, …) non sono mai luoghi, e alcune
 parole comuni che sono anche comuni (`lettere`, `poli`, `pero`, `dello`, …) sono
 ignorate. I luoghi univoci dal gazetteer si risolvono in locale
 (anche nel passo deterministico, senza consumare token; queste scritture sono
-registrate nella run e il rollback le annulla) e Jev riceve campi
-compatti (`Domain`, `Local`, `Denominazione`). La sottocategoria a pagamento
-parte solo sui segmenti ad alto valore (scuole, PA, enti, …) nella fascia di
-confidenza media; i casi facili restano categoria-only. Il secondo passaggio
+registrate nella run e il rollback le annulla) e Snap riceve campi
+compatti (`Domain`, `Local`, `Denominazione`). La sottocategoria si applica
+solo con confidenza ≥ 0.95; sotto quella soglia resta vuota e il contatto
+mantiene la sola categoria. Il secondo passaggio
 usa campi più ricchi (indirizzo, sito, telefono).
 OpenCode Muse Spark 1.3
-interviene solo quando Jev segnala un **gap di tassonomia**: serve un'etichetta
-nuova fuori dal catalogo chiuso, che Jev non può inventare (noul gap ≥ 0.55). Se
+interviene solo quando Snap segnala un **gap di tassonomia**: serve un'etichetta
+nuova fuori dal catalogo chiuso, che Snap non può inventare (noul gap ≥ 0.55). Se
 la categoria chiusa è troppo debole o assente senza gap, il contatto resta senza
 modifica (insufficiente), senza Muse Spark.
 Le escalation Muse Spark vanno in lotti da al massimo 4 contatti, fino a 2 lotti in
 parallelo. Se la prima escalation Muse Spark non restituisce un risultato strutturale
-valido, il contatto ripassa solo su Muse Spark (`xhigh`), senza richiamare Jev. Il feed
-live indica se ogni modifica arriva da Jev, Muse Spark o Muse Spark (retry). Categoria,
+valido, il contatto ripassa solo su Muse Spark (`xhigh`), senza richiamare Snap. Il feed
+live indica se ogni modifica arriva da Snap, Muse Spark o Muse Spark (retry). Categoria,
 sottocategoria e geografia (campi vuoti) si applicano subito. I **gap di
 tassonomia** restano in attesa di approvazione o rifiuto.
 Un comune, una provincia o una regione con più valori separati da `|` (fonti in
-conflitto) conta come da risolvere: il passo deterministico e la geografia Jev
+conflitto) conta come da risolvere: il passo deterministico e la geografia Snap
 lo sostituiscono con un solo luogo e registrano il valore precedente, quindi il
 rollback lo ripristina. Il passo deterministico lo fa solo se il luogo della
 regola è una delle opzioni elencate; altrimenti le fonti sono davvero in
-conflitto e il contatto passa a Jev. Nomi alternativi dello stesso luogo
+conflitto e il contatto passa a Snap. Nomi alternativi dello stesso luogo
 (Florence/Firenze, Roma Capitale/Roma) non contano come conflitto. La macroarea non si scrive mai: il database la calcola
 dalla regione, quindi cambia insieme a lei e resta vuota finché la regione ha più
 valori.
@@ -561,15 +595,15 @@ alla UI: l'arricchimento continua in background.
 
 - **Ferma** porta la run da `running` a `pausing`, quindi a `paused`;
 - **Riprendi** ripete il passo deterministico sui contatti ancora in coda (le
-  regole nuove evitano chiamate Jev), poi continua dalla coda persistita;
-- un limite del provider mette la run in attesa e riprova da sola: TypeSafe
+  regole nuove evitano chiamate Snap), poi continua dalla coda persistita;
+- un limite del provider mette la run in attesa e riprova da sola: SubQ
   con rate limit o sovraccarico (HTTP 429/503/529, o 5xx con messaggio di
-  carico), timeout/trasporto verso Jev, oppure il limite di OpenCode/Pi.
-  In questi casi **non** si passa a Muse Spark: si aspetta che Jev torni
-  disponibile. Jev ritenta in locale con backoff breve; se il limite resta,
-  la run aspetta (circa 45s per TypeSafe, 5 minuti per OpenCode) e riparte
+  carico), timeout/trasporto verso Snap, oppure il limite di OpenCode/Pi.
+  In questi casi **non** si passa a Muse Spark: si aspetta che Snap torni
+  disponibile. Snap ritenta in locale con backoff breve; se il limite resta,
+  la run aspetta (circa 45s per SubQ, 5 minuti per OpenCode) e riparte
   senza toccare la coda. Dopo tante attese senza progresso, oppure con
-  credito TypeSafe esaurito / accesso negato (402/403), la run va in pausa:
+  credito SubQ esaurito / accesso negato (402/403), la run va in pausa:
   basta **Riprendi** (dopo aver ricaricato il credito se serve);
 - se il database è momentaneamente occupato da altre operazioni, la run attende
   30 secondi e riparte dalla coda (fino a 20 volte) invece di fallire;
@@ -597,8 +631,8 @@ versione e aggiorna quei contatti in una sola operazione.
 che `opencode auth login` sia stato eseguito e che `opencode models --standalone`
 elenchi `opencode-go/muse-spark-1.3-contributor`. OpenCode v1 non è più supportato.
 
-**TypeSafe/Jev non disponibile.** Impostare la API key nella pagina IA oppure la
-variabile d'ambiente `TYPESAFE_API_KEY`, poi riprovare.
+**SubQ Snap non disponibile.** Impostare la API key nella pagina IA oppure la
+variabile d'ambiente `SUBQ_API_KEY`, poi riprovare.
 
 **Validazione DNS lenta o incerta.** Controllare connettività, VPN, firewall e
 resolver DNS. Un esito DNS non prova che una casella esista; indica soltanto le
@@ -631,7 +665,7 @@ Il backend Rust in `src-tauri/src/` separa database e migrazioni (`database.rs`,
 `schema/`, con le migrazioni raggruppate per area), contatti ed export
 (`contacts.rs`, `imports.rs`), parsing e validazione (`parsing.rs`), blacklist
 (`blacklist.rs`) e IA (`ai_commands.rs`, `ai_enrichment.rs`, `ai_runs/`,
-`ai_opencode.rs`, `ai_typesafe.rs`, `ai_cascade.rs`,
+`ai_opencode.rs`, `ai_subq.rs`, `ai_cascade.rs`,
 `ai_selection.rs`). `lib.rs` compone i moduli e registra i comandi pubblici.
 Ogni comando che usa SQLite o il disco è `async` e passa da
 `database::blocking`, così non blocca il thread dell'interfaccia né i worker

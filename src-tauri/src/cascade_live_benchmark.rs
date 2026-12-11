@@ -6,9 +6,9 @@ use crate::ai_runs::{
     apply_geography_result, apply_taxonomy_result, classification_source_context,
 };
 use crate::ai_selection::{
-    PROVIDER_CASCADE, PROVIDER_OPENCODE, ProviderSelection, TYPESAFE_DEFAULT_MODEL,
+    PROVIDER_CASCADE, PROVIDER_OPENCODE, ProviderSelection, SUBQ_DEFAULT_MODEL,
 };
-use crate::ai_typesafe::{TypeSafeClient, resolve_api_key};
+use crate::ai_subq::{SubqClient, resolve_api_key};
 use crate::benchmark::{ReviewedCase, reviewed_corpus};
 use crate::contacts::insert_contact_record;
 use crate::normalize_key;
@@ -31,11 +31,11 @@ fn bench_selection() -> ProviderSelection {
         .unwrap_or_else(|_| DEFAULT_OPENCODE_ESCALATION_EFFORT.to_owned());
     ProviderSelection {
         provider: PROVIDER_CASCADE.to_owned(),
-        model: TYPESAFE_DEFAULT_MODEL.to_owned(),
+        model: SUBQ_DEFAULT_MODEL.to_owned(),
         escalation_provider: Some(PROVIDER_OPENCODE.to_owned()),
         escalation_model: Some(escalation_model),
         escalation_effort: Some(escalation_effort),
-        jev_model: TYPESAFE_DEFAULT_MODEL.to_owned(),
+        decision_model: SUBQ_DEFAULT_MODEL.to_owned(),
         ..ProviderSelection::default()
     }
     .normalize()
@@ -236,16 +236,25 @@ fn seed_contact(
 fn read_contact_snapshot(
     db: &Connection,
     contact_id: &str,
-) -> (String, Option<String>, Option<String>, String) {
+) -> (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+) {
     db.query_row(
-        "SELECT category, subcategory, comune, classification_state FROM contacts WHERE id=?1",
+        "SELECT category, subcategory, comune, provincia, regione, classification_state FROM contacts WHERE id=?1",
         params![contact_id],
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
             ))
         },
     )
@@ -280,14 +289,45 @@ fn same_label(left: Option<&str>, right: Option<&str>) -> bool {
     }
 }
 
+fn place_parents(
+    catalog: &[crate::gazetteer::Place],
+    city: &str,
+) -> (Option<String>, Option<String>) {
+    let wanted = crate::gazetteer::norm(city);
+    let Some(place) = catalog.iter().find(|place| {
+        place.level == "municipality"
+            && (crate::gazetteer::norm(&place.name) == wanted
+                || place
+                    .aliases
+                    .iter()
+                    .any(|alias| crate::gazetteer::norm(alias) == wanted))
+    }) else {
+        return (None, None);
+    };
+    let provincia = place
+        .parents
+        .iter()
+        .find(|(level, _)| level == "province" || level == "canton")
+        .map(|(_, name)| name.clone());
+    let regione = place
+        .parents
+        .iter()
+        .find(|(level, _)| level == "region")
+        .map(|(_, name)| name.clone());
+    (provincia, regione)
+}
+
 #[tokio::test]
-#[ignore = "live cascade enrichment benchmark; needs TYPESAFE_API_KEY and Pi or OpenCode. Run: bun run test:cascade"]
-async fn cascade_jev_luna_live_benchmark() {
-    let api_key = resolve_api_key(None).expect("TYPESAFE_API_KEY must be set");
+#[ignore = "live cascade enrichment benchmark; needs SUBQ_API_KEY and Pi or OpenCode. Run: bun run test:cascade"]
+async fn cascade_snap_luna_live_benchmark() {
+    let api_key = resolve_api_key(None).expect("SUBQ_API_KEY must be set");
     let selection = bench_selection();
     let generative = bench_generative(&selection);
 
-    let corpus = reviewed_corpus();
+    let corpus = match std::env::var("CASCADE_BENCH_CORPUS").as_deref() {
+        Ok("extended") => crate::benchmark_extended::extended_corpus(),
+        _ => reviewed_corpus(),
+    };
     let limit = match std::env::var("CASCADE_BENCH_LIMIT") {
         Ok(value) if value.eq_ignore_ascii_case("all") || value == "0" => corpus.len(),
         Ok(value) => value
@@ -324,9 +364,9 @@ async fn cascade_jev_luna_live_benchmark() {
     let (taxonomy, display_names, labels) = taxonomy_fixture();
     let it_gazetteer = crate::gazetteer::catalog(&db, "Italia").expect("it gazetteer");
     let ch_gazetteer = crate::gazetteer::catalog(&db, "Svizzera").unwrap_or_default();
-    let typesafe = TypeSafeClient::new(
+    let subq = SubqClient::new(
         api_key,
-        selection.jev_model.clone(),
+        selection.decision_model.clone(),
         Duration::from_secs(120),
     );
 
@@ -335,6 +375,8 @@ async fn cascade_jev_luna_live_benchmark() {
     let mut subcategory_fill = FieldScore::default();
     let mut subcategory_replace = FieldScore::default();
     let mut geo_fill = FieldScore::default();
+    let mut geo_provincia = FieldScore::default();
+    let mut geo_regione = FieldScore::default();
     let mut escalated = 0usize;
     let mut conflict_ok = 0usize;
     let mut conflict_n = 0usize;
@@ -345,7 +387,7 @@ async fn cascade_jev_luna_live_benchmark() {
     let mut rtts = Vec::new();
     let mut total_input_tokens = 0u64;
     let mut total_output_tokens = 0u64;
-    let mut total_jev_calls = 0u64;
+    let mut total_snap_calls = 0u64;
     let started_all = Instant::now();
 
     for chunk in seeded.chunks(32) {
@@ -366,7 +408,7 @@ async fn cascade_jev_luna_live_benchmark() {
 
         let started = Instant::now();
         let (raw, results) = call_cascade_batch_unified(
-            &typesafe,
+            &subq,
             generative.as_ref(),
             &items,
             &it_gazetteer,
@@ -383,28 +425,28 @@ async fn cascade_jev_luna_live_benchmark() {
         let wall_ms = started.elapsed().as_secs_f64() * 1_000.0;
 
         let envelope = serde_json::from_str::<serde_json::Value>(&raw).ok();
-        if let Some(jev_rtt) = envelope
+        if let Some(snap_rtt) = envelope
             .as_ref()
-            .and_then(|value| value.pointer("/cascade/jev_rtt"))
+            .and_then(|value| value.pointer("/cascade/snap_rtt"))
         {
-            println!("[jev_rtt] {jev_rtt}");
-            if let Some(mean) = jev_rtt.get("mean_ms").and_then(|v| v.as_f64()) {
+            println!("[snap_rtt] {snap_rtt}");
+            if let Some(mean) = snap_rtt.get("mean_ms").and_then(|v| v.as_f64()) {
                 rtts.push(mean);
             }
         }
-        if let Some(jev_usage) = envelope
+        if let Some(snap_usage) = envelope
             .as_ref()
-            .and_then(|value| value.pointer("/cascade/jev_usage"))
+            .and_then(|value| value.pointer("/cascade/snap_usage"))
         {
-            println!("[jev_usage] {jev_usage}");
-            if let Some(input) = jev_usage.get("input_tokens").and_then(|v| v.as_u64()) {
+            println!("[snap_usage] {snap_usage}");
+            if let Some(input) = snap_usage.get("input_tokens").and_then(|v| v.as_u64()) {
                 total_input_tokens += input;
             }
-            if let Some(output) = jev_usage.get("output_tokens").and_then(|v| v.as_u64()) {
+            if let Some(output) = snap_usage.get("output_tokens").and_then(|v| v.as_u64()) {
                 total_output_tokens += output;
             }
-            if let Some(calls) = jev_usage.get("calls").and_then(|v| v.as_u64()) {
-                total_jev_calls += calls;
+            if let Some(calls) = snap_usage.get("calls").and_then(|v| v.as_u64()) {
+                total_snap_calls += calls;
             }
         }
         let escalated_ids = envelope
@@ -446,7 +488,8 @@ async fn cascade_jev_luna_live_benchmark() {
                 None => eprintln!("missing {}", case.id),
             }
 
-            let (after_cat, after_sub, after_comune, state) = read_contact_snapshot(&db, case.id);
+            let (after_cat, after_sub, after_comune, after_provincia, after_regione, state) =
+                read_contact_snapshot(&db, case.id);
             let kinds = change_kinds(&db, case.id);
 
             if case.category == "__conflict__" {
@@ -486,6 +529,22 @@ async fn cascade_jev_luna_live_benchmark() {
                         .as_deref()
                         .is_some_and(|value| value.eq_ignore_ascii_case(gold_geo));
                     geo_fill.record(geo_ok);
+                    let catalog = if case.country == "Svizzera" {
+                        &ch_gazetteer
+                    } else {
+                        &it_gazetteer
+                    };
+                    let (gold_provincia, gold_regione) = place_parents(catalog, gold_geo);
+                    if let Some(gold_provincia) = gold_provincia {
+                        geo_provincia.record(after_provincia.as_deref().is_some_and(|value| {
+                            crate::gazetteer::norm(value) == crate::gazetteer::norm(&gold_provincia)
+                        }));
+                    }
+                    if let Some(gold_regione) = gold_regione {
+                        geo_regione.record(after_regione.as_deref().is_some_and(|value| {
+                            crate::gazetteer::norm(value) == crate::gazetteer::norm(&gold_regione)
+                        }));
+                    }
                 }
             }
 
@@ -538,11 +597,11 @@ async fn cascade_jev_luna_live_benchmark() {
         "cases": cases.len(),
         "elapsed_ms": started_all.elapsed().as_millis(),
         "escalation_rate": escalated as f64 / cases.len().max(1) as f64,
-        "jev_rtt_mean_ms": if rtts.is_empty() { json!(null) } else { json!(rtts.iter().sum::<f64>() / rtts.len() as f64) },
-        "jev_usage": {
+        "snap_rtt_mean_ms": if rtts.is_empty() { json!(null) } else { json!(rtts.iter().sum::<f64>() / rtts.len() as f64) },
+        "snap_usage": {
             "input_tokens": total_input_tokens,
             "output_tokens": total_output_tokens,
-            "calls": total_jev_calls,
+            "calls": total_snap_calls,
             "input_tokens_per_contact": if cases.is_empty() { 0.0 } else { total_input_tokens as f64 / cases.len() as f64 },
             "estimated_input_usd": total_input_tokens as f64 / 1_000_000.0 * 0.042,
         },
@@ -551,6 +610,8 @@ async fn cascade_jev_luna_live_benchmark() {
         "subcategory_fill": { "correct": subcategory_fill.correct, "attempted": subcategory_fill.attempted, "rate": subcategory_fill.rate() },
         "subcategory_replace": { "correct": subcategory_replace.correct, "attempted": subcategory_replace.attempted, "rate": subcategory_replace.rate() },
         "geo_comune_fill": { "correct": geo_fill.correct, "attempted": geo_fill.attempted, "rate": geo_fill.rate() },
+        "geo_provincia_fill": { "correct": geo_provincia.correct, "attempted": geo_provincia.attempted, "rate": geo_provincia.rate() },
+        "geo_regione_fill": { "correct": geo_regione.correct, "attempted": geo_regione.attempted, "rate": geo_regione.rate() },
         "conflict_quality": if conflict_n == 0 { json!(null) } else { json!(conflict_ok as f64 / conflict_n as f64) },
         "taxonomy_gap_quality": if gap_n == 0 { json!(null) } else { json!(gap_ok as f64 / gap_n as f64) },
         "insufficient_quality": if insufficient_n == 0 { json!(null) } else { json!(insufficient_ok as f64 / insufficient_n as f64) },

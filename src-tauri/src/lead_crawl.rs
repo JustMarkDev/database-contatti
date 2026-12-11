@@ -43,38 +43,91 @@ pub(crate) fn start_job() -> Result<RunningGuard, String> {
 pub(crate) async fn open_context(
     app: &tauri::AppHandle,
     request_cap: u64,
+    tags: &[&str],
 ) -> Result<ContextDev, String> {
-    let (key, settings) = crate::database::blocking({
+    let (auth, settings, quota) = crate::database::blocking({
         let app = app.clone();
         move || {
             let db = open_db(&app)?;
             Ok((
                 crate::contextdev::resolve_key(&db)?,
                 crate::contextdev::load_settings(&db)?,
+                crate::contextdev::load_keyless_quota(&db)?,
             ))
         }
     })
     .await?;
-    let key = key.ok_or_else(|| {
-        "Imposta la chiave context.dev nelle Impostazioni per leggere i siti.".to_owned()
-    })?;
-    let usage = ContextDev::new(key.clone(), 1, None)?
-        .usage()
-        .await
-        .map_err(|error| error.to_string())?;
-    let budget = usage.budget(&settings, request_cap)?;
-    let concurrency = match usage.concurrency() {
-        Some(detected) => {
-            let app = app.clone();
-            crate::database::blocking(move || {
-                crate::contextdev::remember_concurrency(&*open_db(&app)?, detected)
-            })
-            .await?;
-            detected
-        }
-        None => settings.concurrency,
+    let keyless = settings.keyless_first.then_some(quota);
+    let mut all_tags = vec!["database-contatti"];
+    all_tags.extend_from_slice(tags);
+    let Some(auth) = auth else {
+        let Some(quota) = keyless else {
+            return Err(
+                "Aggiungi la chiave API context.dev nelle Impostazioni, oppure attiva le letture gratuite."
+                    .to_owned(),
+            );
+        };
+        return Ok(ContextDev::new(None, 1, Some(0))?
+            .with_keyless(quota)
+            .with_tags(&all_tags));
     };
-    ContextDev::new(key, concurrency, Some(budget))
+    let probe = ContextDev::new(Some(auth), 1, None)?;
+    let usage = probe.usage().await.map_err(|error| error.to_string());
+    let auth = probe.into_key();
+    let (budget, concurrency) = match usage {
+        Ok(usage) => {
+            let budget = match (usage.budget(&settings, request_cap), keyless) {
+                (Ok(budget), _) => budget,
+                (Err(_), Some(_)) => 0,
+                (Err(problem), None) => return Err(problem),
+            };
+            let concurrency = match usage.concurrency() {
+                Some(detected) => {
+                    let app = app.clone();
+                    crate::database::blocking(move || {
+                        crate::contextdev::remember_concurrency(&*open_db(&app)?, detected)
+                    })
+                    .await?;
+                    detected
+                }
+                None => settings.concurrency,
+            };
+            (budget, concurrency)
+        }
+        Err(_) if keyless.is_some() => (0, settings.concurrency),
+        Err(problem) => return Err(problem),
+    };
+    let context = ContextDev::new(auth, concurrency, Some(budget))?.with_tags(&all_tags);
+    Ok(match keyless {
+        Some(quota) => context.with_keyless(quota),
+        None => context,
+    })
+}
+
+pub(crate) async fn close_context(
+    app: &tauri::AppHandle,
+    context: &ContextDev,
+    run_id: Option<&str>,
+) -> Result<(), String> {
+    let quota = context.keyless_quota();
+    let free_reads = context.keyless_used() as i64;
+    let run_id = run_id.map(str::to_owned);
+    let app = app.clone();
+    crate::database::blocking(move || {
+        let db = open_db(&app)?;
+        if let Some(quota) = quota {
+            crate::contextdev::save_keyless_quota(&db, &quota)?;
+        }
+        if let Some(run_id) = run_id {
+            db.execute(
+                "UPDATE search_runs SET keyless_requests=keyless_requests+?2 WHERE id=?1",
+                params![run_id, free_reads],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -627,7 +680,7 @@ const PROVIDER_LABELS: [&str; 18] = [
 ];
 
 pub(crate) fn is_provider_domain(domain: &str) -> bool {
-    crate::ai_typesafe::is_consumer_mail_domain(domain)
+    crate::ai_subq::is_consumer_mail_domain(domain)
         || domain
             .split('.')
             .any(|label| PROVIDER_LABELS.contains(&label))
@@ -1026,7 +1079,7 @@ pub(crate) async fn host_leads(
         let domain = lead.email().rsplit('@').next().unwrap_or("").to_lowercase();
         if let Some(context) = &directory_context {
             lead.context.fill_from(context);
-        } else if same_site(&domain, host) || crate::ai_typesafe::is_consumer_mail_domain(&domain) {
+        } else if same_site(&domain, host) || crate::ai_subq::is_consumer_mail_domain(&domain) {
             lead.context.fill_from(&seed.context);
             if lead.context.organization.is_none() {
                 lead.context.organization = seed.name.clone();
@@ -1139,8 +1192,8 @@ pub(crate) async fn host_leads(
         Ok(described) => {
             leads.retain(|_, lead| {
                 let domain = lead.email().rsplit('@').next().unwrap_or("").to_lowercase();
-                let foreign = !same_site(&domain, host)
-                    && !crate::ai_typesafe::is_consumer_mail_domain(&domain);
+                let foreign =
+                    !same_site(&domain, host) && !crate::ai_subq::is_consumer_mail_domain(&domain);
                 !(foreign
                     && described
                         .get(&lead.email().to_lowercase())
@@ -1202,7 +1255,7 @@ pub(crate) async fn crawl_urls(
     let label = job.label.clone();
     let (kind, source_id) = (job.kind, job.source_id.clone());
     let (ai_model, ai_effort) = (job.ai_model.clone(), job.ai_effort.clone());
-    let context = open_context(&app, job.max_credits).await?;
+    let context = open_context(&app, job.max_credits, &["crawl", kind]).await?;
     let concurrency = context.concurrency();
     let cursor_source = job.source_id.clone();
     let cursors = if job.directory.is_some() {
@@ -1447,9 +1500,16 @@ pub(crate) async fn crawl_urls(
         (None, true) => "cancelled",
     };
     let run_credits = context.credits_used();
+    close_context(&app, &context, Some(&run_id)).await?;
+    let finished_source = cursor_source
+        .clone()
+        .filter(|_| halted.is_none() && !cancelled);
     crate::database::blocking(move || {
         let db = open_db(&finish_app)?;
         finish_run(&db, &finish_run_id, status, page_count, pdf_found, &errors)?;
+        if let Some(source_id) = finished_source.as_deref() {
+            crate::contextdev_monitors::clear_pending(&db, source_id)?;
+        }
         db.execute(
             "UPDATE search_runs SET credits_used=?2 WHERE id=?1",
             params![finish_run_id, run_credits as i64],
@@ -2102,11 +2162,13 @@ pub(crate) async fn find_seed_sites(
         return Err("Nessun ente senza sito in questo elenco".to_owned());
     }
     let _job = start_job()?;
-    let context = open_context(&app, 0).await?;
+    let context = open_context(&app, 0, &["find-sites"]).await?;
     let (found, errors) = crate::lead_candidates::find_sites(&app, &context, &pending).await?;
+    close_context(&app, &context, None).await?;
     let report = crate::lead_candidates::DiscoveryReport {
         found: found.len(),
         credits: context.credits_used(),
+        free_reads: context.keyless_used(),
         ..Default::default()
     };
     let stop = context.stop_reason();

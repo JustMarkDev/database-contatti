@@ -4,7 +4,7 @@ import {
   approveReview,
   cancelAiClassification,
   detectOpencode,
-  detectTypesafe,
+  detectSubq,
   getResumableAiRun,
   listAiFieldChanges,
   listAiRuns,
@@ -27,7 +27,7 @@ import type {
   AiStartRequest,
   OpenCodeStatus,
   Review,
-  TypeSafeStatus,
+  SubqStatus,
 } from "../types";
 
 const ACTIVITY_LIMIT = 200;
@@ -39,14 +39,14 @@ const CASCADE_REQUEST: AiStartRequest = {
   force: false,
   mode: "full",
   provider: "cascade",
-  model: "jev-latest",
-  jevModel: "jev-latest",
+  model: "subq-snap-1.3",
+  decisionModel: "subq-snap-1.3",
   escalationProvider: "opencode",
   escalationModel: "opencode-go/muse-spark-1.3-contributor",
   escalationEffort: "xhigh",
-  confidenceThreshold: 0.8,
+  confidenceThreshold: 0.6,
   gapNoulThreshold: 0.55,
-  subcategoryFloor: 0.7,
+  subcategoryFloor: 0.5,
   cheapSkipSubAbove: 0.88,
 };
 
@@ -116,6 +116,8 @@ function sourceLabel(evidence: string[]): string | null {
   const marker = evidence.find((entry) => entry.startsWith("via:"));
   if (!marker) return null;
   switch (marker.slice(4)) {
+    case "snap":
+      return "SubQ Snap";
     case "jev":
       return "Jev";
     case "muse-minimal":
@@ -163,7 +165,7 @@ function changeToActivity(change: AiFieldChange): ActivityEntry | null {
 
 export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabaseTotal }: Props) {
   const [opencode, setOpencode] = useState<OpenCodeStatus | null>(null);
-  const [typesafe, setTypesafe] = useState<TypeSafeStatus | null>(null);
+  const [subq, setSubq] = useState<SubqStatus | null>(null);
   const [availabilityLoading, setAvailabilityLoading] = useState(true);
   const [progress, setProgress] = useState<AiProgress | null>(null);
   const [run, setRun] = useState<AiRun | null>(null);
@@ -283,9 +285,9 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
     setAvailabilityLoading(true);
     const check = () => {
       const pending = [
-        detectTypesafe()
+        detectSubq()
           .then((value) => {
-            if (!cancelled) setTypesafe(value);
+            if (!cancelled) setSubq(value);
           })
           .catch(() => {}),
         detectOpencode()
@@ -304,9 +306,9 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [active, detectOpencode, detectTypesafe]);
+  }, [active, detectOpencode, detectSubq]);
 
-  const providerAvailable = (typesafe?.available ?? false) && (opencode?.available ?? false);
+  const providerAvailable = (subq?.available ?? false) && (opencode?.available ?? false);
 
   const lastRunStatus = useRef<string | undefined>(undefined);
   useEffect(() => {
@@ -431,7 +433,7 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
       {
         id: `start:${Date.now()}`,
         at: Date.now(),
-        text: "Avvio arricchimento Cascade Jev → Muse Spark 1.3",
+        text: "Avvio arricchimento Cascade SubQ Snap → Muse Spark 1.3",
       },
     ]);
     try {
@@ -549,8 +551,7 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
           <div>
             <h1>Classificazione IA</h1>
             <p className="topbar-description">
-              Completa categoria, sottocategoria e località con Jev, poi Muse Spark. Le proposte
-              incerte aspettano la tua approvazione.
+              Completa categoria e località. Le proposte incerte aspettano te.
             </p>
           </div>
         </header>
@@ -580,14 +581,14 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
             </div>
             {!availabilityLoading && !providerAvailable && (
               <p className="ai-provider-status is-down" role="status">
-                {!typesafe?.available
-                  ? `Jev non pronto${typesafe?.error ? `: ${typesafe.error}` : ""} (vedi Impostazioni)`
+                {!subq?.available
+                  ? `SubQ Snap non pronto${subq?.error ? `: ${subq.error}` : ""} (vedi Impostazioni)`
                   : `OpenCode non pronto${opencode?.error ? `: ${opencode.error}` : ""} (vedi Impostazioni)`}
               </p>
             )}
             {!availabilityLoading && providerAvailable && opencode?.version && (
               <p className="ai-provider-status" role="status">
-                Jev e OpenCode {opencode.version} pronti
+                SubQ Snap e OpenCode {opencode.version} pronti
               </p>
             )}
           </div>
@@ -640,9 +641,7 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
                   <dd>{run.errors.toLocaleString("it-IT")}</dd>
                 </div>
               </dl>
-            ) : (
-              <p>I messaggi di progresso e le modifiche appaiono qui in tempo reale.</p>
-            )}
+            ) : null}
           </div>
         </CardHeader>
         <CardContent>
@@ -656,7 +655,9 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
               stickToLive.current = event.currentTarget.scrollTop < 24;
             }}
           >
-            {activity.length === 0 && <p className="ai-empty-state">In attesa di attività…</p>}
+            {activity.length === 0 && (
+              <p className="ai-empty-state">Nessuna attività. Avvia l'arricchimento.</p>
+            )}
             {activity.map((entry) => (
               <div
                 key={entry.id}
@@ -674,13 +675,7 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
         <Card className="island-section ai-panel" aria-label="Lacune di tassonomia">
           <CardHeader className="section-heading">
             <div>
-              <h2>Lacune di tassonomia</h2>
-              <p>
-                {reviewTotal.toLocaleString("it-IT")} proposte in attesa di approvazione
-                {reviewTotal > reviews.length
-                  ? `; mostrate le ${reviews.length} più vecchie.`
-                  : "."}
-              </p>
+              <h2>Lacune di tassonomia · {reviewTotal.toLocaleString("it-IT")} da approvare</h2>
             </div>
           </CardHeader>
           <CardContent className="review-list">

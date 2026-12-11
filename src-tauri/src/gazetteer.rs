@@ -231,6 +231,11 @@ pub(crate) const EXTRA_PROVINCES: &[(&str, &str)] = &[
     ("vibo valentia", "Vibo Valentia"),
 ];
 
+pub(crate) const SAFE_MUNICIPALITY_ALIASES: &[(&str, &str)] = &[
+    ("reggio emilia", "Reggio nell'Emilia"),
+    ("reggio calabria", "Reggio di Calabria"),
+];
+
 pub(crate) static GAZETTEER_INDEX: LazyLock<GazetteerIndex> = LazyLock::new(|| {
     let mut municipalities: HashMap<String, &'static str> = HashMap::with_capacity(16000);
     let mut municipality_names: HashMap<String, &'static str> = HashMap::with_capacity(8000);

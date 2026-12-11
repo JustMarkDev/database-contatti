@@ -55,6 +55,7 @@ fn binary_path() -> Option<PathBuf> {
 }
 
 fn opencode_command(binary: &PathBuf) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(binary);
     #[cfg(windows)]
     {

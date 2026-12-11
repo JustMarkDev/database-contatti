@@ -4,13 +4,17 @@ import {
   exploreDirectory,
   exploreSeeds,
   findSeedSites,
+  getContextdevMonitors,
   getContextdevSettings,
   getCoverageReport,
   getSourceStatuses,
   getSourceTotals,
   listLeadDirectories,
   listSeedLists,
+  readMonitorUpdates,
+  setContextdevMonitor,
   setContextdevSettings,
+  syncContextdevMonitors,
 } from "../api/search";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -23,7 +27,10 @@ import { Icon } from "../components/Icon";
 import { loadExplorePrefs } from "../features/explorePrefs";
 import { platform } from "../platform";
 import { cn } from "../lib/utils";
+import { PageTabs } from "../components/PageTabs";
 import type {
+  ContextDevMonitor,
+  ContextDevMonitors,
   ContextDevSettings,
   CoverageRow,
   CrawlProgress,
@@ -38,9 +45,6 @@ const MAX_SITES_TO_FIND = 200;
 
 type Props = {
   active: boolean;
-  databaseTotal: number;
-  onBack: () => void;
-  onOpenContacts?: () => void;
 };
 
 function coverageLabel(entry: LeadDirectory) {
@@ -51,62 +55,65 @@ function SourceRow({
   title,
   type,
   description,
-  coverage,
-  status,
+  meta,
   action,
 }: {
   title: string;
   type?: { label: string; free?: boolean };
-  description: string;
-  coverage: string;
-  status: string;
+  description?: string;
+  meta?: string[];
   action: ReactNode;
 }) {
   return (
-    <div className="grid gap-3 border-b border-border-soft px-4 py-3 last:border-b-0 md:grid-cols-[minmax(0,1fr)_120px_150px_auto] md:items-center">
-      <div className="min-w-0">
+    <div className="source-row">
+      <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
           <strong className="text-[13px] font-semibold">{title}</strong>
           {type && <Badge variant={type.free ? "default" : "outline"}>{type.label}</Badge>}
         </div>
-        <p className="mt-0.5 max-w-[70ch] text-xs leading-snug text-muted-foreground">
-          {description}
-        </p>
+        {description && (
+          <p className="mt-0.5 max-w-[70ch] text-xs leading-snug text-muted-foreground">
+            {description}
+          </p>
+        )}
       </div>
-      <span className="text-xs text-muted-foreground">{coverage}</span>
-      <span className="text-xs text-faint">{status}</span>
-      <div className="flex justify-start md:justify-end">{action}</div>
+      {meta && meta.length > 0 && (
+        <span className="source-row-meta">{meta.filter(Boolean).join(" · ")}</span>
+      )}
+      <div className="flex shrink-0 justify-end">{action}</div>
     </div>
   );
 }
 
 function SectionCard({
   title,
-  note,
+  action,
   children,
 }: {
   title: string;
-  note?: string;
+  action?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <Card className="overflow-hidden py-0">
-      <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-border-soft px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-soft px-4 py-2.5">
         <h2 className="m-0 text-[13px] font-semibold">{title}</h2>
-        {note && <span className="text-[11px] text-faint">{note}</span>}
+        {action}
       </div>
       {children}
     </Card>
   );
 }
 
-export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: Props) {
+export function SourcesPage({ active }: Props) {
   const [directories, setDirectories] = useState<LeadDirectory[] | null>(null);
   const [seedLists, setSeedLists] = useState<SeedListView[]>([]);
   const [totals, setTotals] = useState<SourceTotals | null>(null);
   const [statuses, setStatuses] = useState<SourceStatus[]>([]);
   const [coverage, setCoverage] = useState<CoverageRow[]>([]);
   const [settings, setSettings] = useState<ContextDevSettings | null>(null);
+  const [monitors, setMonitors] = useState<ContextDevMonitors | null>(null);
+  const [monitorBusy, setMonitorBusy] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<CrawlProgress | null>(null);
   const [urlDraft, setUrlDraft] = useState("");
@@ -154,10 +161,26 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
       .catch((error) => {
         if (mounted) toast.error(String(error));
       });
+    void getContextdevMonitors().then(
+      (next) => mounted && setMonitors(next),
+      () => undefined,
+    );
     return () => {
       mounted = false;
     };
   }, [active, refreshKey]);
+
+  useEffect(() => {
+    if (!active) return;
+    let mounted = true;
+    void readMonitorUpdates().then(
+      (next) => mounted && setMonitors(next),
+      () => undefined,
+    );
+    return () => {
+      mounted = false;
+    };
+  }, [active]);
 
   useEffect(() => {
     if (!active) return;
@@ -186,6 +209,11 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
       .toLowerCase()
       .includes(normalizedQuery);
   });
+  const filtering = Boolean(normalizedQuery || sourceCategory);
+  const visibleMonitors = (monitors?.monitors ?? []).filter(
+    (monitor) =>
+      !filtering || filteredExplorable.some((entry) => entry.id === monitor.directory_id),
+  );
   const seedByName = new Map(seedLists.map((row) => [row.list_name, row]));
   const statusById = new Map(statuses.map((row) => [row.source_id, row]));
   const manual = seedLists.find((row) => row.list_name === MANUAL_LIST);
@@ -277,6 +305,47 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
       const summary = await exploreDirectory({ sourceId: entry.id });
       return `${entry.name}: ${summary.page_count.toLocaleString("it-IT")} pagine lette, ${summary.lead_count.toLocaleString("it-IT")} indirizzi`;
     });
+  }
+
+  async function updateMonitors(action: () => Promise<ContextDevMonitors>) {
+    setMonitorBusy(true);
+    try {
+      const next = await action();
+      setMonitors(next);
+      if (next.problem) toast.error(next.problem);
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setMonitorBusy(false);
+    }
+  }
+
+  function monitorStatus(monitor: ContextDevMonitor) {
+    if (monitor.pending_pages > 0) {
+      return `${monitor.pending_pages.toLocaleString("it-IT")} pagine cambiate`;
+    }
+    if (monitor.monitor_id && monitor.frequency_hours) {
+      const days = monitor.frequency_hours / 24;
+      return days >= 1 && Number.isInteger(days)
+        ? `Controllato ogni ${days === 1 ? "giorno" : `${days} giorni`}`
+        : `Controllato ogni ${monitor.frequency_hours} ore`;
+    }
+    return monitor.enabled ? "Da attivare" : "Non sorvegliato";
+  }
+
+  function monitorDescription(monitor: ContextDevMonitor) {
+    const parts = [];
+    if (monitor.pending_summary) parts.push(monitor.pending_summary);
+    if (monitor.yield_per_credit != null)
+      parts.push(
+        `${monitor.yield_per_credit.toLocaleString("it-IT", { maximumFractionDigits: 1 })} indirizzi per credito`,
+      );
+    if (monitor.changes_per_week != null)
+      parts.push(
+        `${monitor.changes_per_week.toLocaleString("it-IT", { maximumFractionDigits: 1 })} cambi a settimana`,
+      );
+    if (monitor.last_error) parts.push(monitor.last_error);
+    return parts.length ? parts.join(" · ") : monitor.url;
   }
 
   async function findSites(list: SeedListView) {
@@ -378,73 +447,26 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
   const counts = importable.length + explorable.length;
 
   return (
-    <section className="content-island" aria-label="Da dove cerco">
+    <section className="content-island" aria-label="Fonti">
       <div className="island-section island-section-header">
         <header className="topbar">
           <div>
-            <button
-              type="button"
-              className="mb-1 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
-              onClick={onBack}
-            >
-              ← Cerca lead
-            </button>
-            <h1>Da dove cerco</h1>
-            <p className="topbar-description">
-              Elenchi e siti che l'assistente può usare. I tuoi contatti restano in Contatti.
-            </p>
-          </div>
-          <div className="header-metrics">
-            <div>
-              <span>Da leggere</span>
-              <strong>{pendingSites.toLocaleString("it-IT")}</strong>
-            </div>
-            <div>
-              <span>Contatti</span>
-              <strong>{databaseTotal.toLocaleString("it-IT")}</strong>
-            </div>
+            <h1>Fonti</h1>
+            <p className="topbar-description">Elenchi e siti che l'assistente usa per cercare.</p>
           </div>
         </header>
       </div>
 
-      <div className="flex gap-1 border-b border-border-soft px-5">
-        <button
-          type="button"
-          className={cn(
-            "border-b-2 px-3 py-2 text-xs font-semibold",
-            tab === "lists"
-              ? "border-brand text-foreground"
-              : "border-transparent text-muted-foreground hover:text-foreground",
-          )}
-          onClick={() => setTab("lists")}
-        >
-          Elenchi <span className="text-faint">{counts.toLocaleString("it-IT")}</span>
-        </button>
-        <button
-          type="button"
-          className={cn(
-            "border-b-2 px-3 py-2 text-xs font-semibold",
-            tab === "sites"
-              ? "border-brand text-foreground"
-              : "border-transparent text-muted-foreground hover:text-foreground",
-          )}
-          onClick={() => setTab("sites")}
-        >
-          Siti in coda <span className="text-faint">{totalSites.toLocaleString("it-IT")}</span>
-        </button>
-        <button
-          type="button"
-          className={cn(
-            "border-b-2 px-3 py-2 text-xs font-semibold",
-            tab === "coverage"
-              ? "border-brand text-foreground"
-              : "border-transparent text-muted-foreground hover:text-foreground",
-          )}
-          onClick={() => setTab("coverage")}
-        >
-          Copertura <span className="text-faint">{coverage.length.toLocaleString("it-IT")}</span>
-        </button>
-      </div>
+      <PageTabs
+        label="Tipo di fonte"
+        value={tab}
+        onChange={setTab}
+        tabs={[
+          { value: "lists", label: "Elenchi", count: counts },
+          { value: "sites", label: "Siti in coda", count: totalSites },
+          { value: "coverage", label: "Copertura", count: coverage.length },
+        ]}
+      />
 
       {busy && (
         <div className="px-5 pt-3">
@@ -493,12 +515,9 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
                 </option>
               ))}
             </select>
-            <span className="text-xs text-faint">
-              {filteredExplorable.length.toLocaleString("it-IT")} pubblici
-            </span>
           </div>
 
-          <SectionCard title="Pronti da importare" note="dati strutturati, import senza crediti">
+          <SectionCard title="Pronti da importare">
             {importable.length === 0 ? (
               <p className="px-4 py-4 text-xs text-muted-foreground">
                 Nessun elenco strutturato disponibile.
@@ -510,8 +529,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
                   title={entry.name}
                   type={{ label: "CSV · gratis", free: true }}
                   description={entry.note}
-                  coverage={coverageLabel(entry)}
-                  status={sourceStatusLabel(entry, true)}
+                  meta={[coverageLabel(entry), sourceStatusLabel(entry, true)]}
                   action={
                     <Button
                       type="button"
@@ -528,7 +546,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
             )}
           </SectionCard>
 
-          <SectionCard title="Elenchi pubblici" note="l'assistente li usa quando servono">
+          <SectionCard title="Elenchi pubblici">
             {filteredExplorable.length === 0 ? (
               <p className="px-4 py-4 text-xs text-muted-foreground">
                 Nessun elenco corrisponde alla ricerca.
@@ -542,8 +560,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
                     title={entry.name}
                     type={{ label: "Elenco" }}
                     description={entry.note}
-                    coverage={coverageLabel(entry)}
-                    status={sourceStatusLabel(entry, false)}
+                    meta={[coverageLabel(entry), sourceStatusLabel(entry, false)]}
                     action={
                       <div className="flex flex-wrap justify-end gap-1.5">
                         {seed && seed.without_site > 0 && (
@@ -564,7 +581,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
                           onClick={() => void exploreSource(entry)}
                           disabled={busy !== null}
                         >
-                          Cerca in questo elenco
+                          Cerca qui
                         </Button>
                       </div>
                     }
@@ -574,39 +591,93 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
             )}
           </SectionCard>
 
-          <p className="m-0 text-xs leading-relaxed text-muted-foreground">
-            L'assistente li usa solo quando sono pertinenti alla ricerca. I contatti già importati
-            sono in Contatti e non dipendono da questa pagina.
-          </p>
+          {monitors && visibleMonitors.length > 0 && (
+            <SectionCard
+              title={`Elenchi sorvegliati · ${monitors.used ?? 0}${monitors.limit != null ? ` di ${monitors.limit}` : ""}`}
+              action={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void updateMonitors(syncContextdevMonitors)}
+                  disabled={monitorBusy || busy !== null}
+                >
+                  {monitorBusy ? "Aggiorno…" : "Aggiorna sorveglianza"}
+                </Button>
+              }
+            >
+              {monitors.problem && (
+                <p className="m-0 border-b border-border-soft px-4 py-2 text-xs text-muted-foreground">
+                  {monitors.problem}
+                </p>
+              )}
+              {visibleMonitors.map((monitor) => {
+                const entry = directories?.find((item) => item.id === monitor.directory_id);
+                return (
+                  <SourceRow
+                    key={monitor.directory_id}
+                    title={monitor.name}
+                    type={
+                      monitor.monitor_id
+                        ? { label: "Sorvegliato", free: true }
+                        : monitor.recommended
+                          ? { label: "Consigliato" }
+                          : undefined
+                    }
+                    description={monitorDescription(monitor)}
+                    meta={[
+                      `${Math.round(monitor.monthly_credits).toLocaleString("it-IT")} crediti/mese`,
+                      monitorStatus(monitor),
+                    ]}
+                    action={
+                      <div className="flex flex-wrap justify-end gap-1.5">
+                        {monitor.pending_pages > 0 && entry && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={() => void exploreSource(entry)}
+                            disabled={busy !== null}
+                          >
+                            Leggi le novità
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          aria-label={`${monitor.enabled ? "Smetti di sorvegliare" : "Sorveglia"} ${monitor.name}`}
+                          onClick={() =>
+                            void updateMonitors(() =>
+                              setContextdevMonitor(monitor.directory_id, !monitor.enabled),
+                            )
+                          }
+                          disabled={monitorBusy || busy !== null}
+                        >
+                          {monitor.enabled ? "Non sorvegliare" : "Sorveglia"}
+                        </Button>
+                      </div>
+                    }
+                  />
+                );
+              })}
+            </SectionCard>
+          )}
         </div>
       ) : tab === "sites" ? (
         <div className="flex flex-col gap-4 px-5 py-4">
-          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border border-border-soft bg-surface p-3 text-xs text-muted-foreground">
-            <span>
-              <strong className="font-semibold text-foreground">
-                {pendingSites.toLocaleString("it-IT")}
-              </strong>{" "}
-              da leggere
-            </span>
-            <span>
-              <strong className="font-semibold text-foreground">
-                {databaseTotal.toLocaleString("it-IT")}
-              </strong>{" "}
-              contatti in archivio
-            </span>
-            <span className="text-faint">Siti, non contatti: l'archivio resta separato.</span>
-            <Button
-              type="button"
-              size="sm"
-              className="ml-auto"
-              onClick={() => void readNewSites()}
-              disabled={busy !== null || pendingSites === 0}
-            >
-              Leggi i nuovi
-            </Button>
-          </div>
-
-          <SectionCard title="Liste in coda" note="da importazioni o ricerche precedenti">
+          <SectionCard
+            title={`Liste in coda · ${pendingSites.toLocaleString("it-IT")} siti da leggere`}
+            action={
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => void readNewSites()}
+                disabled={busy !== null || pendingSites === 0}
+              >
+                Leggi i nuovi
+              </Button>
+            }
+          >
             {queuedSeedLists.length === 0 ? (
               <p className="px-4 py-4 text-xs text-muted-foreground">
                 Nessuna lista fuori dal catalogo.
@@ -617,14 +688,14 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
                   <SourceRow
                     key={list.list_name}
                     title={list.list_name}
-                    type={{ label: "Coda" }}
-                    description="Siti già noti, in attesa di essere letti."
-                    coverage="—"
-                    status={`${list.total.toLocaleString("it-IT")} siti · ${list.pending.toLocaleString("it-IT")} da leggere${
-                      list.failed
-                        ? ` · ${list.failed.toLocaleString("it-IT")} non raggiungibili`
-                        : ""
-                    }${list.to_verify ? ` · ${list.to_verify.toLocaleString("it-IT")} da verificare` : ""}`}
+                    meta={[
+                      `${list.total.toLocaleString("it-IT")} siti`,
+                      `${list.pending.toLocaleString("it-IT")} da leggere`,
+                      list.failed ? `${list.failed.toLocaleString("it-IT")} irraggiungibili` : "",
+                      list.to_verify
+                        ? `${list.to_verify.toLocaleString("it-IT")} da verificare`
+                        : "",
+                    ]}
                     action={
                       list.pending > 0 ? (
                         <Button
@@ -660,8 +731,17 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
             )}
           </SectionCard>
 
-          <SectionCard title="Aggiungi un sito" note="l'utente può farlo da solo">
-            <div className="flex flex-col gap-2 px-4 py-3">
+          <SectionCard
+            title="Aggiungi un sito"
+            action={
+              manual?.total ? (
+                <span className="text-[11px] text-faint">
+                  {manual.total.toLocaleString("it-IT")} aggiunti
+                </span>
+              ) : undefined
+            }
+          >
+            <div className="px-4 py-3">
               <div className="flex flex-wrap gap-2">
                 <Input
                   value={urlDraft}
@@ -682,27 +762,23 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
                   Aggiungi
                 </Button>
               </div>
-              <span className="text-[11px] text-faint">
-                URL incollati: {(manual?.total ?? 0).toLocaleString("it-IT")}
-              </span>
             </div>
           </SectionCard>
 
-          <SectionCard title="Canali di scoperta" note="come trovare siti nuovi">
+          <SectionCard title="Come trova siti nuovi">
             <SourceRow
               title="Ricerca web"
-              type={{ label: "Canale" }}
-              description="Una ricerca per provincia della regione scelta, più la ricerca libera."
-              coverage="Italia"
-              status="Sempre attivo"
-              action={<Badge variant="default">Attivo</Badge>}
+              description="Una ricerca per provincia, più quella libera."
+              action={<Badge variant="default">Sempre attivo</Badge>}
+            />
+            <SourceRow
+              title="Link in uscita"
+              description="Dai siti già letti, per esempio le parrocchie di una diocesi."
+              action={<Badge variant="default">Sempre attivo</Badge>}
             />
             <SourceRow
               title="Google Maps"
-              type={{ label: "Canale" }}
               description="Accetta una scheda solo se nome e comune coincidono."
-              coverage="Italia"
-              status={settings?.maps_enabled ? "Attivo" : "Spento"}
               action={
                 <Button
                   type="button"
@@ -715,33 +791,7 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
                 </Button>
               }
             />
-            <SourceRow
-              title="Link in uscita"
-              type={{ label: "Canale" }}
-              description="Dai siti già letti: una diocesi elenca le parrocchie, un comune le associazioni."
-              coverage="Da siti noti"
-              status="Sempre attivo"
-              action={<Badge variant="default">Attivo</Badge>}
-            />
           </SectionCard>
-
-          <p className="m-0 text-xs text-muted-foreground">
-            I tuoi contatti sono in{" "}
-            {onOpenContacts ? (
-              <button
-                type="button"
-                className="underline underline-offset-2 hover:text-foreground"
-                onClick={onOpenContacts}
-              >
-                Contatti ({databaseTotal.toLocaleString("it-IT")})
-              </button>
-            ) : (
-              <strong className="font-semibold text-foreground">
-                Contatti ({databaseTotal.toLocaleString("it-IT")})
-              </strong>
-            )}
-            .
-          </p>
         </div>
       ) : (
         <div className="flex flex-col gap-4 px-5 py-4">
@@ -852,12 +902,6 @@ export function SourcesPage({ active, databaseTotal, onBack, onOpenContacts }: P
           {coverageRows.length === 0 && (
             <p className="m-0 text-xs text-muted-foreground">Nessuna riga corrisponde al filtro.</p>
           )}
-
-          <p className="m-0 text-xs leading-relaxed text-muted-foreground">
-            Sola lettura: questa vista serve a decidere dove aggiungere fonti. Non avvia ricerche né
-            letture. «Coperto» = esiste un elenco nel catalogo; «Solo coda» = ci sono siti ma nessun
-            elenco; «Scoperto» = nessuna fonte.
-          </p>
         </div>
       )}
     </section>

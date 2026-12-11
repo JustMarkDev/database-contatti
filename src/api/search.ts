@@ -2,8 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { aiChoice } from "../features/opencodePrefs";
 import type {
   ChannelYield,
+  ContextDevMonitors,
   ContextDevSettings,
   ContextDevUsage,
+  ContextDevUsageHistory,
   CoverageRow,
   DiscoveryReport,
   ExploreEstimate,
@@ -18,7 +20,7 @@ import type {
   SourceStatus,
   SourceTotals,
   SubcategoryCoverage,
-  TypeSafeKeyView,
+  ApiKeyView,
 } from "../types";
 
 export type StartSearchRunInput = {
@@ -97,10 +99,10 @@ export const exploreDirectory = (request: DirectoryRequest) =>
 
 export const cancelLeadCrawl = () => invoke<void>("cancel_lead_crawl");
 
-export const getContextdevApiKey = () => invoke<TypeSafeKeyView>("get_contextdev_api_key");
+export const getContextdevApiKey = () => invoke<ApiKeyView>("get_contextdev_api_key");
 
 export const setContextdevApiKey = (apiKey: string) =>
-  invoke<TypeSafeKeyView>("set_contextdev_api_key", { apiKey });
+  invoke<ApiKeyView>("set_contextdev_api_key", { apiKey });
 
 export type SearchDiscoveryRequest = {
   query?: string | null;
@@ -120,6 +122,18 @@ export const discoverByMaps = (request: SearchDiscoveryRequest) =>
 export const getContextdevSettings = () => invoke<ContextDevSettings>("get_contextdev_settings");
 
 export const getContextdevUsage = () => invoke<ContextDevUsage>("get_contextdev_usage");
+
+export const getContextdevUsageHistory = (days = 30) =>
+  invoke<ContextDevUsageHistory>("get_contextdev_usage_history", { days });
+
+export const getContextdevMonitors = () => invoke<ContextDevMonitors>("get_contextdev_monitors");
+
+export const readMonitorUpdates = () => invoke<ContextDevMonitors>("read_monitor_updates");
+
+export const syncContextdevMonitors = () => invoke<ContextDevMonitors>("sync_contextdev_monitors");
+
+export const setContextdevMonitor = (directoryId: string, enabled: boolean | null) =>
+  invoke<ContextDevMonitors>("set_contextdev_monitor", { directoryId, enabled });
 
 export const listChannelYields = () => invoke<ChannelYield[]>("list_channel_yields");
 

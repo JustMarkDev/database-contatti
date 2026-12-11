@@ -2,10 +2,10 @@ use serde::{Deserialize, Serialize};
 
 pub const PROVIDER_OPENCODE: &str = "opencode";
 pub const PROVIDER_CASCADE: &str = "cascade";
-pub const TYPESAFE_DEFAULT_MODEL: &str = "jev-latest";
-pub const DEFAULT_CASCADE_CONFIDENCE: f64 = 0.8;
+pub const SUBQ_DEFAULT_MODEL: &str = "subq-snap-1.3";
+pub const DEFAULT_CASCADE_CONFIDENCE: f64 = 0.6;
 pub const DEFAULT_GAP_NOUL_THRESHOLD: f64 = 0.55;
-pub const DEFAULT_SUBCATEGORY_FLOOR: f64 = 0.70;
+pub const DEFAULT_SUBCATEGORY_FLOOR: f64 = 0.5;
 pub const DEFAULT_CHEAP_SKIP_SUB_ABOVE: f64 = 0.88;
 pub const DEFAULT_OPENCODE_ESCALATION_MODEL: &str = "opencode-go/muse-spark-1.3-contributor";
 pub const DEFAULT_OPENCODE_ESCALATION_EFFORT: &str = "xhigh";
@@ -24,8 +24,8 @@ pub struct ProviderSelection {
     pub escalation_model: Option<String>,
     #[serde(default)]
     pub escalation_effort: Option<String>,
-    #[serde(default = "default_jev_model")]
-    pub jev_model: String,
+    #[serde(default = "default_decision_model", alias = "jevModel")]
+    pub decision_model: String,
     #[serde(default = "default_confidence")]
     pub confidence_threshold: f64,
     #[serde(default = "default_gap_threshold")]
@@ -36,8 +36,13 @@ pub struct ProviderSelection {
     pub cheap_skip_sub_above: f64,
 }
 
-fn default_jev_model() -> String {
-    TYPESAFE_DEFAULT_MODEL.to_owned()
+fn default_decision_model() -> String {
+    SUBQ_DEFAULT_MODEL.to_owned()
+}
+
+fn is_retired_decision_model(model: &str) -> bool {
+    let model = model.trim();
+    model.is_empty() || model.starts_with("jev")
 }
 
 fn default_confidence() -> f64 {
@@ -60,12 +65,12 @@ impl Default for ProviderSelection {
     fn default() -> Self {
         Self {
             provider: PROVIDER_CASCADE.to_owned(),
-            model: TYPESAFE_DEFAULT_MODEL.to_owned(),
+            model: SUBQ_DEFAULT_MODEL.to_owned(),
             effort: None,
             escalation_provider: Some(PROVIDER_OPENCODE.to_owned()),
             escalation_model: Some(DEFAULT_OPENCODE_ESCALATION_MODEL.to_owned()),
             escalation_effort: Some(DEFAULT_OPENCODE_ESCALATION_EFFORT.to_owned()),
-            jev_model: default_jev_model(),
+            decision_model: default_decision_model(),
             confidence_threshold: default_confidence(),
             gap_noul_threshold: default_gap_threshold(),
             subcategory_floor: default_subcategory_floor(),
@@ -109,11 +114,14 @@ impl ProviderSelection {
             {
                 self.escalation_effort = Some(DEFAULT_OPENCODE_ESCALATION_EFFORT.to_owned());
             }
-            if self.model.trim().is_empty() {
-                self.model = self.jev_model.clone();
+            if is_retired_decision_model(&self.decision_model) {
+                self.decision_model = default_decision_model();
+            }
+            if is_retired_decision_model(&self.model) {
+                self.model = self.decision_model.clone();
             }
             if !(0.0..=1.0).contains(&self.confidence_threshold) {
-                return Err("Soglia di confidenza Jev fuori intervallo 0..1".to_owned());
+                return Err("Soglia di confidenza Snap fuori intervallo 0..1".to_owned());
             }
             if !(0.0..=1.0).contains(&self.gap_noul_threshold) {
                 return Err("Soglia della lacuna tassonomica fuori dall'intervallo 0..1".to_owned());
@@ -141,8 +149,8 @@ impl ProviderSelection {
         Ok(self)
     }
 
-    pub fn spend_policy(&self) -> crate::ai_typesafe::SpendPolicy {
-        crate::ai_typesafe::SpendPolicy {
+    pub fn spend_policy(&self) -> crate::ai_subq::SpendPolicy {
+        crate::ai_subq::SpendPolicy {
             apply_confidence: self.confidence_threshold,
             subcategory_floor: self.subcategory_floor,
             cheap_skip_sub_above: self.cheap_skip_sub_above,
@@ -190,7 +198,7 @@ impl ProviderSelection {
         if self.provider == PROVIDER_CASCADE {
             format!(
                 "cascade/{}+{}",
-                self.jev_model,
+                self.decision_model,
                 cascade_generative_label(self.generative_provider_id(), self.generative_model())
             )
         } else {
@@ -260,9 +268,28 @@ mod tests {
         assert!(label.starts_with("cascade/"));
         assert_eq!(
             label,
-            "cascade/jev-latest+opencode-go/muse-spark-1.3-contributor"
+            "cascade/subq-snap-1.3+opencode-go/muse-spark-1.3-contributor"
         );
         assert!(!label.contains("opencode/opencode-go"));
+    }
+
+    #[test]
+    fn saved_jev_selection_moves_to_subq_snap() {
+        let saved: ProviderSelection = serde_json::from_value(serde_json::json!({
+            "provider": "cascade",
+            "model": "jev-latest",
+            "jevModel": "jev-latest",
+            "confidenceThreshold": 0.8
+        }))
+        .unwrap();
+        let selection = saved.normalize().unwrap();
+        assert_eq!(selection.decision_model, SUBQ_DEFAULT_MODEL);
+        assert_eq!(selection.model, SUBQ_DEFAULT_MODEL);
+        assert!(
+            selection
+                .run_model_label()
+                .starts_with("cascade/subq-snap-1.3+")
+        );
     }
 
     #[test]
@@ -278,7 +305,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             selection.run_model_label(),
-            "cascade/jev-latest+opencode/muse-spark-1.3-contributor"
+            "cascade/subq-snap-1.3+opencode/muse-spark-1.3-contributor"
         );
     }
 

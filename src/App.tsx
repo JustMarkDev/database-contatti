@@ -7,7 +7,6 @@ import {
   SidebarContent,
   SidebarFooter,
   SidebarGroup,
-  SidebarGroupLabel,
   SidebarHeader,
   SidebarInset,
   SidebarMenu,
@@ -19,7 +18,7 @@ import {
   useSidebar,
 } from "./components/ui/sidebar";
 import { TooltipProvider } from "./components/ui/tooltip";
-import { Icon } from "./components/Icon";
+import { Icon, type IconName } from "./components/Icon";
 import { ContactsPage } from "./pages/ContactsPage";
 import { refreshDashboard } from "./api/contacts";
 import { emptyFilters } from "./features/filters";
@@ -39,11 +38,55 @@ const SearchPage = lazy(async () => ({
 const SetupPage = lazy(async () => ({
   default: (await import("./pages/SetupPage")).SetupPage,
 }));
+const SourcesPage = lazy(async () => ({
+  default: (await import("./pages/SourcesPage")).SourcesPage,
+}));
 const SettingsPage = lazy(async () => ({
   default: (await import("./pages/SettingsPage")).SettingsPage,
 }));
 
 type DeferredPage = Exclude<Page, "contacts">;
+
+type NavItem = { page: Page; label: string; icon: IconName };
+
+const NAV_ITEMS: NavItem[] = [
+  { page: "contacts", label: "Contatti", icon: "contacts" },
+  { page: "ai", label: "Classificazione IA", icon: "ai" },
+  { page: "search", label: "Cerca lead", icon: "search" },
+  { page: "sources", label: "Fonti", icon: "folder" },
+  { page: "blacklist", label: "Blacklist", icon: "blacklist" },
+];
+
+const SETTINGS_ITEM: NavItem = { page: "settings", label: "Impostazioni", icon: "settings" };
+
+function NavButton({
+  item,
+  active,
+  badge,
+  onSelect,
+}: {
+  item: NavItem;
+  active: boolean;
+  badge: number;
+  onSelect: (page: Page) => void;
+}) {
+  return (
+    <SidebarMenuItem>
+      <SidebarMenuButton
+        isActive={active}
+        onClick={() => onSelect(item.page)}
+        title={item.label}
+        tooltip={item.label}
+        aria-label={item.label}
+        aria-current={active ? "page" : undefined}
+      >
+        <Icon name={item.icon} />
+        <span className="sidebar-copy group-data-[collapsible=icon]:hidden">{item.label}</span>
+      </SidebarMenuButton>
+      {badge > 0 && <SidebarMenuBadge>{badge}</SidebarMenuBadge>}
+    </SidebarMenuItem>
+  );
+}
 
 function PageLoading({ name }: { name: string }) {
   return (
@@ -188,102 +231,25 @@ export default function App() {
           <SidebarContent>
             <SidebarGroup>
               <SidebarMenu aria-label="Navigazione principale">
-                <SidebarMenuItem>
-                  <SidebarMenuButton
-                    isActive={activePage === "contacts"}
-                    onClick={() => activatePage("contacts")}
-                    title="Contatti"
-                    tooltip="Contatti"
-                    aria-label="Contatti"
-                    aria-current={activePage === "contacts" ? "page" : undefined}
-                  >
-                    <Icon name="contacts" />
-                    <span className="sidebar-copy group-data-[collapsible=icon]:hidden">
-                      Contatti
-                    </span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-                <SidebarMenuItem>
-                  <SidebarMenuButton
-                    isActive={activePage === "ai"}
-                    onClick={() => activatePage("ai")}
-                    title="Classificazione IA"
-                    tooltip="Classificazione IA"
-                    aria-label="Classificazione IA"
-                    aria-current={activePage === "ai" ? "page" : undefined}
-                  >
-                    <Icon name="ai" />
-                    <span className="sidebar-copy group-data-[collapsible=icon]:hidden">
-                      Classificazione IA
-                    </span>
-                  </SidebarMenuButton>
-                  {reviewCount > 0 && <SidebarMenuBadge>{reviewCount}</SidebarMenuBadge>}
-                </SidebarMenuItem>
-                <SidebarMenuItem>
-                  <SidebarMenuButton
-                    isActive={activePage === "search"}
-                    onClick={() => activatePage("search")}
-                    title="Cerca lead"
-                    tooltip="Cerca lead"
-                    aria-label="Cerca lead"
-                    aria-current={activePage === "search" ? "page" : undefined}
-                  >
-                    <Icon name="search" />
-                    <span className="sidebar-copy group-data-[collapsible=icon]:hidden">
-                      Cerca lead
-                    </span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-                <SidebarMenuItem>
-                  <SidebarMenuButton
-                    isActive={activePage === "blacklist"}
-                    onClick={() => activatePage("blacklist")}
-                    title="Blacklist"
-                    tooltip="Blacklist"
-                    aria-label="Blacklist"
-                    aria-current={activePage === "blacklist" ? "page" : undefined}
-                  >
-                    <Icon name="blacklist" />
-                    <span className="sidebar-copy group-data-[collapsible=icon]:hidden">
-                      Blacklist
-                    </span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
+                {NAV_ITEMS.map((item) => (
+                  <NavButton
+                    key={item.page}
+                    item={item}
+                    active={activePage === item.page}
+                    badge={item.page === "ai" ? reviewCount : 0}
+                    onSelect={activatePage}
+                  />
+                ))}
               </SidebarMenu>
             </SidebarGroup>
-            <SidebarGroup>
-              <SidebarGroupLabel>Generale</SidebarGroupLabel>
+            <SidebarGroup className="mt-auto">
               <SidebarMenu aria-label="Impostazioni generali">
-                <SidebarMenuItem>
-                  <SidebarMenuButton
-                    isActive={activePage === "setup"}
-                    onClick={() => activatePage("setup")}
-                    title="Primo avvio"
-                    tooltip="Primo avvio"
-                    aria-label="Primo avvio"
-                    aria-current={activePage === "setup" ? "page" : undefined}
-                  >
-                    <Icon name="sparkle" />
-                    <span className="sidebar-copy group-data-[collapsible=icon]:hidden">
-                      Primo avvio
-                    </span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-                <SidebarMenuItem>
-                  <SidebarMenuButton
-                    isActive={activePage === "settings"}
-                    onClick={() => activatePage("settings")}
-                    title="Impostazioni"
-                    tooltip="Impostazioni"
-                    aria-label="Impostazioni"
-                    aria-current={activePage === "settings" ? "page" : undefined}
-                  >
-                    <Icon name="settings" />
-                    <span className="sidebar-copy group-data-[collapsible=icon]:hidden">
-                      Impostazioni
-                    </span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
+                <NavButton
+                  item={SETTINGS_ITEM}
+                  active={activePage === "settings" || activePage === "setup"}
+                  badge={0}
+                  onSelect={activatePage}
+                />
               </SidebarMenu>
             </SidebarGroup>
           </SidebarContent>
@@ -339,12 +305,14 @@ export default function App() {
                   activePage === "search" ? <PageLoading name="della ricerca lead" /> : null
                 }
               >
-                <SearchPage
-                  active={activePage === "search"}
-                  databaseTotal={databaseTotal}
-                  onContactsChanged={reloadContacts}
-                  onOpenContacts={() => activatePage("contacts")}
-                />
+                <SearchPage active={activePage === "search"} onContactsChanged={reloadContacts} />
+              </Suspense>
+            )}
+            {loadedPages.has("sources") && (
+              <Suspense
+                fallback={activePage === "sources" ? <PageLoading name="delle fonti" /> : null}
+              >
+                <SourcesPage active={activePage === "sources"} />
               </Suspense>
             )}
             {loadedPages.has("setup") && (
@@ -370,6 +338,7 @@ export default function App() {
                   onDatabaseCleared={reloadContacts}
                   onDatabaseRestored={handleDatabaseRestored}
                   onBlacklistCount={updateBlacklistCount}
+                  onOpenSetup={() => activatePage("setup")}
                 />
               </Suspense>
             )}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { detectOpencode, detectTypesafe, getTypesafeApiKey, setTypesafeApiKey } from "../api/ai";
+import { detectOpencode, detectSubq, getSubqApiKey, setSubqApiKey } from "../api/ai";
 import { getContextdevApiKey, setContextdevApiKey } from "../api/search";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -9,10 +9,10 @@ import { toast } from "../components/ui/toast";
 import { Icon } from "../components/Icon";
 import { platform } from "../platform";
 import { cn } from "../lib/utils";
-import type { OpenCodeStatus, Page, TypeSafeKeyView, TypeSafeStatus } from "../types";
+import type { OpenCodeStatus, Page, ApiKeyView, SubqStatus } from "../types";
 
 const OPENCODE_INSTALL_URL = "https://opencode.ai/v2/install";
-const TYPESAFE_URL = "https://typesafe.ai";
+const SUBQ_URL = "https://console.subq.ai";
 const CONTEXTDEV_URL = "https://context.dev";
 
 type Props = {
@@ -20,7 +20,7 @@ type Props = {
   onNavigate: (page: Page) => void;
 };
 
-type ServiceKey = "typesafe" | "opencode" | "contextdev";
+type ServiceKey = "subq" | "opencode" | "contextdev";
 
 const SERVICES: Array<{
   key: ServiceKey;
@@ -29,21 +29,21 @@ const SERVICES: Array<{
   step: number;
 }> = [
   {
-    key: "typesafe",
-    title: "Classificazione Jev",
-    description: "Categoria, sottocategoria e località dei contatti che importi.",
+    key: "subq",
+    title: "Classificazione SubQ Snap",
+    description: "Classifica i contatti importati.",
     step: 1,
   },
   {
     key: "opencode",
     title: "Motore IA",
-    description: "Legge i siti e capisce la richiesta. Lo installi dal sito, l'app lo rileva.",
+    description: "Capisce le richieste e legge i siti.",
     step: 2,
   },
   {
     key: "contextdev",
     title: "Ricerca siti",
-    description: "Trova e legge i siti pubblici quando cerchi nuovi lead.",
+    description: "Trova i siti quando cerchi lead.",
     step: 3,
   },
 ];
@@ -51,19 +51,19 @@ const SERVICES: Array<{
 export function SetupPage({ active, onNavigate }: Props) {
   const [step, setStep] = useState(1);
   const [opencode, setOpencode] = useState<OpenCodeStatus | null>(null);
-  const [typesafe, setTypesafe] = useState<TypeSafeStatus | null>(null);
-  const [typesafeKey, setTypesafeKey] = useState<TypeSafeKeyView | null>(null);
-  const [contextdevKey, setContextdevKey] = useState<TypeSafeKeyView | null>(null);
+  const [subq, setSubq] = useState<SubqStatus | null>(null);
+  const [subqKey, setSubqKey] = useState<ApiKeyView | null>(null);
+  const [contextdevKey, setContextdevKey] = useState<ApiKeyView | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState<ServiceKey | "refresh" | null>(null);
-  const [typesafeDraft, setTypesafeDraft] = useState("");
+  const [subqDraft, setSubqDraft] = useState("");
   const [contextdevDraft, setContextdevDraft] = useState("");
 
   const refresh = useCallback(async () => {
     await Promise.all([
       detectOpencode().then(setOpencode, () => setOpencode(null)),
-      detectTypesafe().then(setTypesafe, () => setTypesafe(null)),
-      getTypesafeApiKey().then(setTypesafeKey, () => setTypesafeKey(null)),
+      detectSubq().then(setSubq, () => setSubq(null)),
+      getSubqApiKey().then(setSubqKey, () => setSubqKey(null)),
       getContextdevApiKey().then(setContextdevKey, () => setContextdevKey(null)),
     ]);
     setLoaded(true);
@@ -74,7 +74,7 @@ export function SetupPage({ active, onNavigate }: Props) {
   }, [active, refresh]);
 
   const done: Record<ServiceKey, boolean> = {
-    typesafe: Boolean(typesafeKey?.configured || typesafe?.available),
+    subq: Boolean(subqKey?.configured || subq?.available),
     opencode: Boolean(opencode?.available),
     contextdev: Boolean(contextdevKey?.configured),
   };
@@ -84,26 +84,26 @@ export function SetupPage({ active, onNavigate }: Props) {
     if (!active || !loaded) return;
     setStep((current) => {
       if (current !== 1) return current;
-      if (!done.typesafe) return 1;
+      if (!done.subq) return 1;
       if (!done.opencode) return 2;
       if (!done.contextdev) return 3;
       return 4;
     });
-  }, [active, loaded, done.typesafe, done.opencode, done.contextdev]);
+  }, [active, loaded, done.subq, done.opencode, done.contextdev]);
 
-  async function saveTypesafe(value: string) {
+  async function saveSubq(value: string) {
     const trimmed = value.trim();
     if (!trimmed) {
-      toast.error("Incolla la chiave TypeSafe.");
+      toast.error("Incolla la chiave SubQ.");
       return;
     }
-    setSaving("typesafe");
+    setSaving("subq");
     try {
-      await setTypesafeApiKey(trimmed);
-      setTypesafe(await detectTypesafe().catch(() => null));
-      setTypesafeKey(await getTypesafeApiKey().catch(() => null));
-      setTypesafeDraft("");
-      toast.success("Chiave TypeSafe salvata.");
+      await setSubqApiKey(trimmed);
+      setSubq(await detectSubq().catch(() => null));
+      setSubqKey(await getSubqApiKey().catch(() => null));
+      setSubqDraft("");
+      toast.success("Chiave SubQ salvata.");
       setStep(2);
     } catch (error) {
       toast.error(String(error));
@@ -173,29 +173,14 @@ export function SetupPage({ active, onNavigate }: Props) {
                 {loaded ? `${completed} di 3` : "Verifico…"}
               </Badge>
             </div>
-            <p className="topbar-description">
-              Collega i servizi che servono all'IA. Puoi saltare e completare dopo.
-            </p>
-          </div>
-          <div className="header-metrics">
-            <div>
-              <span>Configurati</span>
-              <strong>{loaded ? `${completed} di 3` : "…"}</strong>
-            </div>
+            <p className="topbar-description">Ogni passaggio si può saltare.</p>
           </div>
         </header>
       </div>
 
       <div className="grid gap-6 px-5 pb-5 xl:grid-cols-[minmax(0,1fr)_520px]">
         <div className="min-w-0">
-          <h2 className="m-0 text-[17px] font-semibold tracking-[-0.01em]">
-            Tre servizi, una configurazione sola.
-          </h2>
-          <p className="mt-1 max-w-[56ch] text-[13px] leading-relaxed text-muted-foreground">
-            L'app li usa solo quando servono. Non devi scegliere modelli: le chiavi restano sul tuo
-            computer.
-          </p>
-          <div className="mt-5 flex flex-col gap-2">
+          <div className="flex flex-col gap-2">
             {SERVICES.map((service, index) => {
               const isDone = done[service.key];
               const isActive = loaded && step === service.step;
@@ -243,11 +228,6 @@ export function SetupPage({ active, onNavigate }: Props) {
               );
             })}
           </div>
-          <p className="mt-4 max-w-[62ch] rounded-lg border border-border-soft bg-surface p-3 text-xs leading-relaxed text-muted-foreground">
-            Puoi saltare un passaggio: l'app te lo ricorda in{" "}
-            <strong className="font-semibold text-foreground">Impostazioni → Provider IA</strong>.
-            Nulla viene scaricato finché non avvii una ricerca.
-          </p>
         </div>
 
         {!loaded ? (
@@ -284,39 +264,37 @@ export function SetupPage({ active, onNavigate }: Props) {
             {step === 1 && (
               <>
                 <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
-                  TypeSafe assegna categoria, sottocategoria e località ai contatti. Serve la chiave
-                  del tuo account TypeSafe.
+                  Serve la chiave del tuo account SubQ.
                 </p>
                 <label
                   className="mt-4 mb-1.5 block text-xs font-semibold text-muted-foreground"
-                  htmlFor="setup-typesafe-key"
+                  htmlFor="setup-subq-key"
                 >
-                  Chiave API TypeSafe
+                  Chiave API SubQ
                 </label>
                 <div className="flex gap-1.5">
                   <Input
-                    id="setup-typesafe-key"
+                    id="setup-subq-key"
                     type="password"
                     autoComplete="off"
-                    value={typesafeDraft}
-                    onChange={(event) => setTypesafeDraft(event.currentTarget.value)}
-                    placeholder="Incolla la chiave TypeSafe"
+                    value={subqDraft}
+                    onChange={(event) => setSubqDraft(event.currentTarget.value)}
+                    placeholder="Incolla la chiave SubQ"
                   />
                   <Button
                     type="button"
-                    onClick={() => void saveTypesafe(typesafeDraft)}
-                    disabled={saving !== null || !typesafeDraft.trim()}
+                    onClick={() => void saveSubq(subqDraft)}
+                    disabled={saving !== null || !subqDraft.trim()}
                   >
-                    {saving === "typesafe" ? "Salvo…" : "Salva e continua"}
+                    {saving === "subq" ? "Salvo…" : "Salva e continua"}
                   </Button>
                 </div>
-                <div className="mt-2.5 flex items-center justify-between gap-3">
-                  <span className="text-[11px] text-faint">La chiave resta sul tuo computer.</span>
+                <div className="mt-2.5 flex items-center justify-end gap-3">
                   <div className="flex items-center gap-3">
                     <button
                       type="button"
                       className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
-                      onClick={() => void platform.openExternal(TYPESAFE_URL)}
+                      onClick={() => void platform.openExternal(SUBQ_URL)}
                     >
                       Dove la trovo?
                     </button>
@@ -335,12 +313,13 @@ export function SetupPage({ active, onNavigate }: Props) {
             {step === 2 && (
               <>
                 <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
-                  OpenCode legge i siti e capisce la richiesta. Installalo e torna qui: lo rilevo
-                  io, senza terminale. I modelli gratis funzionano anche senza accedere.
+                  Installa OpenCode e torna qui. I modelli gratis non richiedono accesso.
                 </p>
                 <div className="mt-4 rounded-lg border border-border-soft bg-surface p-3">
                   <div className="flex items-center justify-between gap-3">
-                    <strong className="text-[13px] font-semibold">OpenCode</strong>
+                    <strong className="text-[13px] font-semibold">
+                      OpenCode{opencode?.version ? ` ${opencode.version}` : ""}
+                    </strong>
                     <Badge variant={opencode?.available ? "default" : "warning"}>
                       {opencode?.available
                         ? opencode.authenticated
@@ -351,15 +330,11 @@ export function SetupPage({ active, onNavigate }: Props) {
                           : "Non installato"}
                     </Badge>
                   </div>
-                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                    {opencode?.installed
-                      ? opencode.available
-                        ? opencode.authenticated
-                          ? `Installato${opencode.version ? ` (v${opencode.version})` : ""}, con abbonamento.`
-                          : `Installato${opencode.version ? ` (v${opencode.version})` : ""}. Usa i modelli gratis; accedi a OpenCode solo se hai un abbonamento.`
-                        : (opencode.error ?? "Installato, ma nessun modello disponibile.")
-                      : "Scarica OpenCode dal sito ufficiale e completa l'accesso."}
-                  </p>
+                  {opencode?.installed && !opencode.available && (
+                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                      {opencode.error ?? "Nessun modello disponibile."}
+                    </p>
+                  )}
                 </div>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <Button
@@ -390,8 +365,7 @@ export function SetupPage({ active, onNavigate }: Props) {
             {step === 3 && (
               <>
                 <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
-                  context.dev trova e legge i siti pubblici. Si usa solo quando cerchi nuovi lead,
-                  non per importare o consultare l'archivio.
+                  Senza chiave hai 200 letture gratuite al giorno.
                 </p>
                 <label
                   className="mt-4 mb-1.5 block text-xs font-semibold text-muted-foreground"
@@ -416,8 +390,7 @@ export function SetupPage({ active, onNavigate }: Props) {
                     {saving === "contextdev" ? "Salvo…" : "Salva e continua"}
                   </Button>
                 </div>
-                <div className="mt-2.5 flex items-center justify-between gap-3">
-                  <span className="text-[11px] text-faint">La chiave resta sul tuo computer.</span>
+                <div className="mt-2.5 flex items-center justify-end gap-3">
                   <div className="flex items-center gap-3">
                     <button
                       type="button"
@@ -431,7 +404,7 @@ export function SetupPage({ active, onNavigate }: Props) {
                       className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
                       onClick={() => setStep(4)}
                     >
-                      Salta per ora
+                      Continua senza chiave
                     </button>
                   </div>
                 </div>
@@ -441,8 +414,9 @@ export function SetupPage({ active, onNavigate }: Props) {
             {step === 4 && (
               <>
                 <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
-                  Hai collegato {completed} servizi su 3. Quelli saltati puoi completarli dalle
-                  Impostazioni.
+                  {completed === 3
+                    ? "Tutti i servizi sono collegati."
+                    : "Completa quelli mancanti da Impostazioni."}
                 </p>
                 <ul className="mt-3 flex flex-col gap-2">
                   {SERVICES.map((service) => (

@@ -214,6 +214,7 @@ pub(crate) fn normalized_history_value(value: Option<&str>) -> Option<String> {
 pub(super) fn inference_source_label(source: Option<&str>) -> &'static str {
     match source {
         Some("jev") => "Jev",
+        Some("snap") => "SubQ Snap",
         Some("muse-minimal") => "Muse Spark",
         Some("muse-high") => "Muse Spark (retry)",
         _ => "IA",

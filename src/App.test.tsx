@@ -184,14 +184,14 @@ function defaultInvoke(command: string) {
       version: "2.0.18",
       error: null,
     });
-  if (command === "detect_typesafe")
+  if (command === "detect_subq")
     return Promise.resolve({
       available: true,
       configured: true,
-      model: "jev-latest",
+      model: "subq-snap-1.3",
       error: null,
     });
-  if (command === "get_typesafe_api_key")
+  if (command === "get_subq_api_key")
     return Promise.resolve({
       configured: true,
       from_env: true,
@@ -202,6 +202,23 @@ function defaultInvoke(command: string) {
       maps_enabled: false,
       reserve: 100,
       max_credits_per_run: 500,
+      keyless_first: true,
+    });
+  if (command === "get_contextdev_usage")
+    return Promise.resolve({
+      usage: null,
+      problem: null,
+      keyless: { enabled: true, remaining: 180, limit: 200, reset_at: null },
+    });
+  if (command === "get_contextdev_usage_history")
+    return Promise.resolve({ history: null, problem: null, runs: [] });
+  if (command === "get_contextdev_monitors" || command === "read_monitor_updates")
+    return Promise.resolve({
+      monitors: [],
+      limit: null,
+      used: null,
+      monthly_credits: 0,
+      problem: null,
     });
   if (command === "list_deterministic_catalogs") return Promise.resolve([]);
   if (command === "list_ai_run_failures") return Promise.resolve([]);
@@ -265,7 +282,7 @@ describe("App orchestration", () => {
     render(<App />);
     expect(await screen.findByText("info@example.it")).toBeInTheDocument();
     expect(screen.getByText("Primaria")).toBeInTheDocument();
-    expect(screen.getByText("1 risultati")).toBeInTheDocument();
+    expect(screen.getByText("1–1 di 1")).toBeInTheDocument();
   });
 
   it("collapses the sidebar to an icon rail instead of hiding the toggle", async () => {
@@ -377,14 +394,10 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.hover(screen.getByRole("button", { name: "Esporta email" }));
-    expect(
-      await screen.findByText("Esporta solo gli indirizzi email filtrati."),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Solo gli indirizzi filtrati.")).toBeInTheDocument();
     await userEvent.unhover(screen.getByRole("button", { name: "Esporta email" }));
     await userEvent.hover(screen.getByRole("button", { name: "Esporta tutto" }));
-    expect(
-      await screen.findByText("Esporta tutti i dati dei contatti filtrati."),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Tutti i campi dei contatti filtrati.")).toBeInTheDocument();
   });
 
   it("uses the streamlined blacklist heading and explains both exports", async () => {
@@ -397,7 +410,7 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Blacklist"));
-    expect(await screen.findByRole("heading", { name: "Indirizzi esclusi" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /Indirizzi esclusi/ })).toBeInTheDocument();
     expect(
       screen.queryByText(
         "Le email presenti in questo elenco vengono escluse automaticamente dalle importazioni.",
@@ -405,14 +418,10 @@ describe("App orchestration", () => {
     ).not.toBeInTheDocument();
 
     await userEvent.hover(screen.getByRole("button", { name: "Esporta email" }));
-    expect(
-      await screen.findByText("Esporta solo gli indirizzi email filtrati della blacklist."),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Esporta solo gli indirizzi filtrati.")).toBeInTheDocument();
     await userEvent.unhover(screen.getByRole("button", { name: "Esporta email" }));
     await userEvent.hover(screen.getByRole("button", { name: "Esporta tutto" }));
-    expect(
-      await screen.findByText("Esporta tutti i dati filtrati della blacklist."),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Esporta indirizzi, date e note filtrati.")).toBeInTheDocument();
   });
 
   it("keeps destructive actions collapsed in Settings", async () => {
@@ -420,6 +429,7 @@ describe("App orchestration", () => {
     await screen.findByText("info@example.it");
     expect(screen.queryByRole("button", { name: "Ripulisci database" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByTitle("Impostazioni"));
+    await userEvent.click(await screen.findByRole("tab", { name: "Dati" }));
     const summary = await screen.findByText("Azioni distruttive");
     expect(summary.closest("details")).not.toHaveAttribute("open");
     await userEvent.click(summary);
@@ -435,7 +445,7 @@ describe("App orchestration", () => {
     expect(screen.queryByRole("radiogroup", { name: "Provider IA" })).not.toBeInTheDocument();
   });
 
-  it("enables enrichment when Jev and OpenCode are available", async () => {
+  it("enables enrichment when SubQ Snap and OpenCode are available", async () => {
     render(<App />);
     fireEvent.click(screen.getByTitle("Classificazione IA"));
     expect(await screen.findByRole("button", { name: "Arricchisci database" })).toBeEnabled();
@@ -448,22 +458,22 @@ describe("App orchestration", () => {
     await waitFor(() =>
       expect(screen.queryByText("Verifica disponibilità…")).not.toBeInTheDocument(),
     );
-    expect(screen.queryByLabelText("Chiave API TypeSafe")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Chiave API SubQ")).not.toBeInTheDocument();
     expect(screen.queryByText(/non pronto/)).not.toBeInTheDocument();
   });
 
-  it("checks TypeSafe availability every five seconds while the IA page is active", async () => {
+  it("checks SubQ availability every five seconds while the IA page is active", async () => {
     vi.useFakeTimers();
     render(<App />);
     await act(async () => {});
-    expect(invoke.mock.calls.filter(([command]) => command === "detect_typesafe")).toHaveLength(0);
+    expect(invoke.mock.calls.filter(([command]) => command === "detect_subq")).toHaveLength(0);
     fireEvent.click(screen.getByTitle("Classificazione IA"));
     await act(async () => {});
-    expect(invoke.mock.calls.filter(([command]) => command === "detect_typesafe")).toHaveLength(1);
+    expect(invoke.mock.calls.filter(([command]) => command === "detect_subq")).toHaveLength(1);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000);
     });
-    expect(invoke.mock.calls.filter(([command]) => command === "detect_typesafe")).toHaveLength(2);
+    expect(invoke.mock.calls.filter(([command]) => command === "detect_subq")).toHaveLength(2);
   });
 
   it("completes contact and blacklist loading under Strict Mode", async () => {
@@ -537,10 +547,8 @@ describe("App orchestration", () => {
     });
     render(<App />);
     await userEvent.click(screen.getByTitle("Blacklist"));
-    await screen.findByPlaceholderText("Aggiungi un'email alla blacklist (es. info@esempio.it)…");
-    const input = screen.getByPlaceholderText(
-      "Aggiungi un'email alla blacklist (es. info@esempio.it)…",
-    );
+    await screen.findByPlaceholderText("Aggiungi un'email…");
+    const input = screen.getByPlaceholderText("Aggiungi un'email…");
     await userEvent.type(input, "manual@example.test");
     await userEvent.click(screen.getByRole("button", { name: "Aggiungi" }));
     expect(invoke).toHaveBeenCalledWith("add_blacklist_entry", {
@@ -632,9 +640,7 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Classificazione IA"));
-    expect(
-      await screen.findByText(/250 proposte in attesa di approvazione; mostrate le 1 più vecchie/),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/250 da approvare/)).toBeInTheDocument();
   });
 
   it("routes review approval and rejection to their commands", async () => {
@@ -684,7 +690,7 @@ describe("App orchestration", () => {
               change_kind: "aggiunto",
               status: "applied",
               confidence: 0.9,
-              evidence: ["via:jev", "dominio"],
+              evidence: ["via:snap", "dominio"],
               created_at: "2026-01-01T10:00:00Z",
               resolved_at: null,
             },
@@ -705,7 +711,9 @@ describe("App orchestration", () => {
       within(screen.getByLabelText("Riepilogo esecuzione")).getByText("in pausa"),
     ).toBeInTheDocument();
     expect(screen.queryByText(/cascade\/|test · paused/)).not.toBeInTheDocument();
-    expect(await screen.findByText(/a@example\.it · comune → Torino · Jev/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/a@example\.it · comune → Torino · SubQ Snap/),
+    ).toBeInTheDocument();
   });
 
   it("shows pausing as a distinct non-interactive state", async () => {
@@ -837,7 +845,7 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     expect(screen.queryByRole("heading", { name: "Classificazione IA" })).not.toBeInTheDocument();
-    expect(invoke.mock.calls.filter(([command]) => command === "detect_typesafe")).toHaveLength(0);
+    expect(invoke.mock.calls.filter(([command]) => command === "detect_subq")).toHaveLength(0);
 
     await userEvent.click(screen.getByTitle("Classificazione IA"));
     expect(await screen.findByRole("heading", { name: "Classificazione IA" })).toBeInTheDocument();
@@ -1097,6 +1105,7 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Impostazioni"));
+    await userEvent.click(await screen.findByRole("tab", { name: "Dati" }));
     await userEvent.click(screen.getByText("Azioni distruttive"));
     const clear = screen.getByRole("button", { name: "Ripulisci database" });
     await userEvent.click(clear);
@@ -1122,7 +1131,9 @@ describe("App orchestration", () => {
     const form = screen.getByLabelText("Chiave API context.dev").closest("form")!;
     await userEvent.click(within(form).getByRole("button", { name: "Salva chiave" }));
     expect(invoke).toHaveBeenCalledWith("set_contextdev_api_key", { apiKey: "cd-key" });
-    expect(await within(form.parentElement!).findByText("Chiave configurata")).toBeInTheDocument();
+    expect(
+      await within(form.parentElement!).findByText("Chiave API configurata"),
+    ).toBeInTheDocument();
     expect(screen.getByLabelText("Chiave API context.dev")).toHaveValue("");
   });
 
@@ -1136,16 +1147,57 @@ describe("App orchestration", () => {
             auto_topup: { enabled: true, monthly_budget_credits: null },
           },
           problem: "Auto-Topup di context.dev è attivo senza budget mensile",
+          keyless: { enabled: true, remaining: 0, limit: 200, reset_at: null },
         });
       return defaultInvoke(command);
     });
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Impostazioni"));
-    expect(await screen.findByText("900 crediti rimasti")).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("tab", { name: "Crediti" }));
+    expect(await screen.findByText("900")).toBeInTheDocument();
     expect(screen.getByText("Auto-Topup senza budget")).toBeInTheDocument();
     expect(
       screen.getByText("Auto-Topup di context.dev è attivo senza budget mensile"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows free reads and the cost of recent runs", async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === "get_contextdev_usage_history")
+        return Promise.resolve({
+          history: {
+            data: [
+              { start: "2026-12-09T00:00:00Z", credits_used: 4, request_count: 4, groups: [] },
+              { start: "2026-12-10T00:00:00Z", credits_used: 12, request_count: 15, groups: [] },
+            ],
+            total_credits_used: 16,
+            total_request_count: 19,
+          },
+          problem: null,
+          runs: [
+            {
+              id: "run-1",
+              label: "pro loco Veneto",
+              kind: "crawl",
+              created_at: "2026-12-10T10:00:00Z",
+              credits_used: 12,
+              free_reads: 40,
+              lead_count: 31,
+            },
+          ],
+        });
+      return defaultInvoke(command);
+    });
+    render(<App />);
+    await screen.findByText("info@example.it");
+    await userEvent.click(screen.getByTitle("Impostazioni"));
+    expect(await screen.findByText("Solo letture gratuite")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "Crediti" }));
+    expect(await screen.findByText("180 su 200")).toBeInTheDocument();
+    expect(screen.getByText("pro loco Veneto")).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: "Crediti context.dev usati per giorno" }),
     ).toBeInTheDocument();
   });
 
@@ -1153,7 +1205,8 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Impostazioni"));
-    await screen.findByText("Impostazioni avanzate");
+    await userEvent.click(await screen.findByRole("tab", { name: "Crediti" }));
+    await screen.findByText("Limiti per ricerca");
     expect(screen.queryByText(/Google Maps/)).not.toBeInTheDocument();
   });
 
@@ -1166,6 +1219,7 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Impostazioni"));
+    await userEvent.click(await screen.findByRole("tab", { name: "Dati" }));
     await userEvent.click(screen.getByText("Azioni distruttive"));
     await userEvent.click(screen.getByRole("button", { name: "Ripulisci blacklist" }));
     await userEvent.click(await screen.findByRole("button", { name: "Continua" }));
@@ -1192,6 +1246,7 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Impostazioni"));
+    await userEvent.click(await screen.findByRole("tab", { name: "Dati" }));
     const exportBtn = screen.getByRole("button", { name: /Esporta backup database/i });
     await userEvent.click(exportBtn);
 
@@ -1200,7 +1255,7 @@ describe("App orchestration", () => {
         destinationPath: "backup.zip",
       });
     });
-    expect(await screen.findByText(/Backup esportato con successo/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Backup esportato/i)).toBeInTheDocument();
   });
 
   it("restores database backup from Settings page after confirmation", async () => {
@@ -1219,7 +1274,8 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Impostazioni"));
-    const importBtn = screen.getByRole("button", { name: /Importa \/ Ripristina database/i });
+    await userEvent.click(await screen.findByRole("tab", { name: "Dati" }));
+    const importBtn = screen.getByRole("button", { name: "Ripristina da backup" });
     await userEvent.click(importBtn);
 
     const confirmBtn = await screen.findByRole("button", { name: "Ripristina database" });
@@ -1230,7 +1286,7 @@ describe("App orchestration", () => {
         sourcePath: "backup.zip",
       });
     });
-    expect(await screen.findByText(/Database ripristinato con successo/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Database ripristinato/i)).toBeInTheDocument();
   });
 
   it("keeps individual contact import errors suppressed in the UI", async () => {
@@ -1270,7 +1326,7 @@ describe("App orchestration", () => {
       return newRequest.promise;
     });
     expect(screen.getByText("new@example.it")).toBeInTheDocument();
-    expect(screen.getByText("2 risultati")).toBeInTheDocument();
+    expect(screen.getByText("1–1 di 2")).toBeInTheDocument();
 
     await act(() => {
       oldRequest.resolve(contactListResult("old", 9));
@@ -1278,7 +1334,7 @@ describe("App orchestration", () => {
     });
     expect(screen.getByText("new@example.it")).toBeInTheDocument();
     expect(screen.queryByText("old@example.it")).not.toBeInTheDocument();
-    expect(screen.getByText("2 risultati")).toBeInTheDocument();
+    expect(screen.getByText("1–1 di 2")).toBeInTheDocument();
   });
 
   it("ignores an older list rejection but displays the newest rejection", async () => {
@@ -1399,7 +1455,7 @@ describe("App orchestration", () => {
     expect(screen.getByText("blacklist@blocked.it")).toBeInTheDocument();
     fireEvent.click(screen.getByTitle("Contatti"));
     expect(screen.getByText("dashboard@example.it")).toBeInTheDocument();
-    expect(screen.getByText("4 risultati")).toBeInTheDocument();
+    expect(screen.getByText("1–1 di 4")).toBeInTheDocument();
   });
 
   it("does not update state after unmounting with dashboard and blacklist requests pending", async () => {
@@ -1437,7 +1493,8 @@ describe("App orchestration", () => {
     render(<App />);
     await userEvent.click(screen.getByTitle("Blacklist"));
     await screen.findByText("all@blocked.it");
-    const size = () => screen.getByText("In blacklist").nextElementSibling?.textContent;
+    const size = () =>
+      screen.getByRole("heading", { name: /Indirizzi esclusi/ }).querySelector("span")?.textContent;
     await waitFor(() => expect(size()).toBe("40"));
     await userEvent.type(screen.getByPlaceholderText("Cerca email…"), "found");
     await screen.findByText("found@blocked.it");
@@ -1457,7 +1514,7 @@ describe("App orchestration", () => {
     const before = dashboards;
     await userEvent.click(screen.getByTitle("Blacklist"));
     await userEvent.type(
-      await screen.findByPlaceholderText("Aggiungi un'email alla blacklist (es. info@esempio.it)…"),
+      await screen.findByPlaceholderText("Aggiungi un'email…"),
       "info@example.it",
     );
     await userEvent.click(screen.getByRole("button", { name: "Aggiungi" }));

@@ -4,7 +4,16 @@ function assertEqual(actual, expected, label) {
   }
 }
 
-await page.click('[aria-label="Contatti"]');
+async function openPage(label) {
+  const inSidebar = await page.evaluate(
+    (name) => Boolean(document.querySelector(`[aria-label="${name}"]`)),
+    label,
+  );
+  if (!inSidebar) await page.click('[aria-label="Apri menu"]');
+  await page.click(`[aria-label="${label}"]`);
+}
+
+await openPage("Contatti");
 await page.wait({ text: "Indirizzi importati, deduplicati e classificati." });
 await page.click("text=Importa contatti");
 await page.wait({ text: "Seleziona file" });

@@ -395,11 +395,9 @@ async fn process_benchmark(
         )
     };
     let inference_provider = crate::ai_registry::build_generative_provider(&selection)?;
-    let typesafe = if selection.provider == crate::ai_selection::PROVIDER_CASCADE {
+    let subq = if selection.provider == crate::ai_selection::PROVIDER_CASCADE {
         let db = open_db(&app)?;
-        Some(crate::ai_registry::build_typesafe_client(
-            &db, &selection, 600,
-        )?)
+        Some(crate::ai_registry::build_subq_client(&db, &selection, 600)?)
     } else {
         None
     };
@@ -443,9 +441,9 @@ async fn process_benchmark(
             .map(|case| item_for_case(case))
             .collect::<Vec<_>>();
         let started = Instant::now();
-        let response = if let Some(typesafe) = typesafe.as_ref() {
+        let response = if let Some(subq) = subq.as_ref() {
             crate::ai_cascade::call_cascade_batch_unified(
-                typesafe,
+                subq,
                 inference_provider.as_ref(),
                 &items,
                 &it_gazetteer,

@@ -16,6 +16,10 @@ const {
   listLeadDirectories,
   listSeedLists,
   setContextdevSettings,
+  getContextdevMonitors,
+  readMonitorUpdates,
+  setContextdevMonitor,
+  syncContextdevMonitors,
   confirmDialog,
   toastSuccess,
 } = vi.hoisted(() => ({
@@ -30,6 +34,10 @@ const {
   listLeadDirectories: vi.fn(),
   listSeedLists: vi.fn(),
   setContextdevSettings: vi.fn(),
+  getContextdevMonitors: vi.fn(),
+  readMonitorUpdates: vi.fn(),
+  setContextdevMonitor: vi.fn(),
+  syncContextdevMonitors: vi.fn(),
   confirmDialog: vi.fn(),
   toastSuccess: vi.fn(),
 }));
@@ -46,6 +54,10 @@ vi.mock("../api/search", () => ({
   listLeadDirectories,
   listSeedLists,
   setContextdevSettings,
+  getContextdevMonitors,
+  readMonitorUpdates,
+  setContextdevMonitor,
+  syncContextdevMonitors,
 }));
 vi.mock("../components/ui/confirm-dialog", () => ({ confirmDialog }));
 vi.mock("../components/ui/toast", () => ({
@@ -89,7 +101,37 @@ const directories: LeadDirectory[] = [
   },
 ];
 
-const settings = { concurrency: 2, maps_enabled: false, reserve: 100, max_credits_per_run: 500 };
+const settings = {
+  concurrency: 2,
+  maps_enabled: false,
+  reserve: 100,
+  max_credits_per_run: 500,
+  keyless_first: true,
+};
+
+const monitor = {
+  directory_id: "dir-cai",
+  name: "CAI: sezioni e sottosezioni",
+  url: "https://www.cai.test/sezioni/",
+  score: 1.4,
+  yield_per_credit: 3.5,
+  changes_per_week: 0.5,
+  recommended: true,
+  enabled: true,
+  override_enabled: null,
+  monitor_id: "mon-1",
+  frequency_hours: 72,
+  checked_at: "2026-12-10T10:00:00Z",
+  last_change_at: "2026-12-10T09:00:00Z",
+  change_count: 2,
+  pending_pages: 2,
+  pending_summary: "Nuova sezione a Bergamo",
+  status: "active",
+  last_error: null,
+  monthly_credits: 10,
+};
+
+const monitors = { monitors: [monitor], limit: 10, used: 1, monthly_credits: 10, problem: null };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -148,6 +190,13 @@ beforeEach(() => {
     { source_id: "dir-cai", imported: 0, archive: 340, visited_pages: 0, completed_at: null },
   ]);
   getContextdevSettings.mockResolvedValue(settings);
+  getContextdevMonitors.mockResolvedValue(monitors);
+  readMonitorUpdates.mockResolvedValue(monitors);
+  setContextdevMonitor.mockResolvedValue({
+    ...monitors,
+    monitors: [{ ...monitor, enabled: false, monitor_id: null, pending_pages: 0 }],
+    used: 0,
+  });
   setContextdevSettings.mockResolvedValue({ ...settings, maps_enabled: true });
   exploreDirectory.mockResolvedValue({
     run_id: "run-1",
@@ -171,37 +220,33 @@ beforeEach(() => {
 afterEach(cleanup);
 
 async function renderPage() {
-  render(<SourcesPage active={true} onBack={vi.fn()} databaseTotal={304607} />);
+  render(<SourcesPage active={true} />);
   await screen.findByText("AVIS: tutte le sedi in Italia");
 }
 
 describe("SourcesPage", () => {
   it("renders nothing while inactive", () => {
-    const { container } = render(
-      <SourcesPage active={false} onBack={vi.fn()} databaseTotal={304607} />,
-    );
+    const { container } = render(<SourcesPage active={false} />);
     expect(container).toBeEmptyDOMElement();
     expect(listLeadDirectories).not.toHaveBeenCalled();
   });
 
   it("separates the archive, the catalog, and the reading queue", async () => {
     await renderPage();
-    expect(screen.getAllByText("304.607").length).toBeGreaterThan(0);
-    expect(screen.getByText(/I tuoi contatti restano in Contatti/)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: /Siti in coda/ }));
+    expect(screen.getByRole("heading", { level: 1, name: "Fonti" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: /Siti in coda/ }));
     expect(screen.getByText("Base: Comune")).toBeInTheDocument();
-    expect(screen.getByText(/Siti, non contatti/)).toBeInTheDocument();
   });
 
   it("shows imported and archive counts per source", async () => {
     await renderPage();
-    expect(screen.getByText("Già importato · 12")).toBeInTheDocument();
-    expect(screen.getByText("In archivio · 340")).toBeInTheDocument();
+    expect(screen.getByText(/Già importato · 12/)).toBeInTheDocument();
+    expect(screen.getByText(/In archivio · 340/)).toBeInTheDocument();
   });
 
   it("shows coverage gaps by category", async () => {
     await renderPage();
-    await userEvent.click(screen.getByRole("button", { name: /Copertura/ }));
+    await userEvent.click(screen.getByRole("tab", { name: /Copertura/ }));
     expect(screen.getByText("Coperto")).toBeInTheDocument();
     expect(screen.getByText("Solo coda")).toBeInTheDocument();
     expect(screen.getByText("Sanità")).toBeInTheDocument();
@@ -227,9 +272,26 @@ describe("SourcesPage", () => {
     );
   });
 
+  it("shows watched directories and reads only their changes", async () => {
+    const user = userEvent.setup();
+    confirmDialog.mockResolvedValue(true);
+    render(<SourcesPage active />);
+    expect(await screen.findByText(/Elenchi sorvegliati/)).toBeInTheDocument();
+    expect(readMonitorUpdates).toHaveBeenCalled();
+    expect(screen.getByText(/2 pagine cambiate/)).toBeInTheDocument();
+    expect(screen.getByText(/Nuova sezione a Bergamo/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Leggi le novità" }));
+    await waitFor(() => expect(exploreDirectory).toHaveBeenCalledWith({ sourceId: "dir-cai" }));
+    await user.click(
+      screen.getByRole("button", { name: "Smetti di sorvegliare CAI: sezioni e sottosezioni" }),
+    );
+    await waitFor(() => expect(setContextdevMonitor).toHaveBeenCalledWith("dir-cai", false));
+    expect(await screen.findByText(/Non sorvegliato/)).toBeInTheDocument();
+  });
+
   it("toggles Google Maps", async () => {
     await renderPage();
-    await userEvent.click(screen.getByRole("button", { name: /Siti in coda/ }));
+    await userEvent.click(screen.getByRole("tab", { name: /Siti in coda/ }));
     await userEvent.click(screen.getByRole("button", { name: "Attiva" }));
     await waitFor(() =>
       expect(setContextdevSettings).toHaveBeenCalledWith({
@@ -241,7 +303,7 @@ describe("SourcesPage", () => {
 
   it("adds a manual URL to the reading queue", async () => {
     await renderPage();
-    await userEvent.click(screen.getByRole("button", { name: /Siti in coda/ }));
+    await userEvent.click(screen.getByRole("tab", { name: /Siti in coda/ }));
     const input = await screen.findByLabelText("URL del nuovo sito");
     await userEvent.type(input, "https://www.example.test/elenco");
     await userEvent.click(screen.getByRole("button", { name: "Aggiungi" }));
@@ -262,7 +324,7 @@ describe("SourcesPage", () => {
     expect(screen.queryByText("CAI: sezioni e sottosezioni")).not.toBeInTheDocument();
     await userEvent.clear(screen.getByLabelText("Cerca un elenco"));
     await userEvent.selectOptions(screen.getByLabelText("Categoria dell'elenco"), "Associazioni");
-    expect(screen.getByText("CAI: sezioni e sottosezioni")).toBeInTheDocument();
+    expect(screen.getAllByText("CAI: sezioni e sottosezioni").length).toBeGreaterThan(0);
     expect(screen.queryByText("Caritas diocesane")).not.toBeInTheDocument();
   });
 });

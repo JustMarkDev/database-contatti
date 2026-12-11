@@ -570,7 +570,7 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
                 <Icon name="download" size={16} className="size-4 text-faint" />
                 Esporta email
               </TooltipTrigger>
-              <TooltipContent>Esporta solo gli indirizzi email filtrati.</TooltipContent>
+              <TooltipContent>Solo gli indirizzi filtrati.</TooltipContent>
             </Tooltip>
             <Tooltip>
               <TooltipTrigger
@@ -579,7 +579,7 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
                 <Icon name="download" size={16} className="size-4 text-faint" />
                 Esporta tutto
               </TooltipTrigger>
-              <TooltipContent>Esporta tutti i dati dei contatti filtrati.</TooltipContent>
+              <TooltipContent>Tutti i campi dei contatti filtrati.</TooltipContent>
             </Tooltip>
             <Button
               variant="ghost"
@@ -643,22 +643,22 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
             onChange={(pec) => setFilters({ ...filters, pec })}
             formatValue={(value) => (value === "pec" ? "PEC" : "Mail ordinaria (standard)")}
           />
-        </div>
-        <div className="score-filter-row">
-          <label htmlFor="contact-score-threshold">Punteggio minimo</label>
-          <input
-            id="contact-score-threshold"
-            type="range"
-            min={0}
-            max={100}
-            step={5}
-            value={filters.min_score ?? 0}
-            onChange={(event) => {
-              const value = Number(event.currentTarget.value);
-              setFilters({ ...filters, min_score: value === 0 ? null : value });
-            }}
-          />
-          <output aria-hidden="true">{filters.min_score ?? 0}</output>
+          <div className="score-filter-row">
+            <label htmlFor="contact-score-threshold">Punteggio minimo</label>
+            <input
+              id="contact-score-threshold"
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={filters.min_score ?? 0}
+              onChange={(event) => {
+                const value = Number(event.currentTarget.value);
+                setFilters({ ...filters, min_score: value === 0 ? null : value });
+              }}
+            />
+            <output aria-hidden="true">{filters.min_score ?? 0}</output>
+          </div>
         </div>
       </div>
       <div className="island-section island-section-flush">
@@ -726,15 +726,11 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
           <p className="table-empty-state">Nessun contatto corrisponde ai filtri.</p>
         )}
         <div className="table-toolbar">
-          <div>
-            <strong>Elenco contatti</strong>
-            <span>{total.toLocaleString("it-IT")} risultati</span>
-            <span>
-              {total
-                ? `${offset + 1}–${Math.min(offset + contacts.length, total)} di ${total.toLocaleString("it-IT")}`
-                : "Nessun risultato"}
-            </span>
-          </div>
+          <span aria-live="polite">
+            {total
+              ? `${offset + 1}–${Math.min(offset + contacts.length, total)} di ${total.toLocaleString("it-IT")}`
+              : "Nessun risultato"}
+          </span>
           <div className="actions-row">
             <Button variant="outline" onClick={previousPage} disabled={loading || !offset}>
               <Icon name="collapse" size={16} className="size-4" />

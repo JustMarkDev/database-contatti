@@ -172,7 +172,7 @@ async fn contextdev_live_crawl_check() {
     let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .expect("database opens read-only");
     let concurrency = 2;
-    let context = ContextDev::new(key, concurrency, Some(cap)).expect("client");
+    let context = ContextDev::with_key(key, concurrency, Some(cap)).expect("client");
     let usage = context.usage().await.expect("GET /org/usage");
     usage
         .spend_guard()
@@ -507,7 +507,7 @@ async fn contextdev_live_page_depth() {
         .expect("number");
     let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .expect("database opens read-only");
-    let context = ContextDev::new(key, 2, Some(cap)).expect("client");
+    let context = ContextDev::with_key(key, 2, Some(cap)).expect("client");
     let usage = context.usage().await.expect("GET /org/usage");
     usage
         .spend_guard()

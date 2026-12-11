@@ -1,7 +1,7 @@
-use crate::ai_typesafe::TypeSafeKeyView;
+use crate::ai_subq::ApiKeyView;
 use serde::Deserialize;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub(crate) const SETTINGS_KEY: &str = "contextdev_api_key";
@@ -14,6 +14,9 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(90);
 const MAP_MAX_LINKS: &str = "1000";
 const MAP_EXCLUDE_URL_REGEX: &str = r"(?i)(?:/feed/?$|/rss/?$|/wp-login(?:[-_.\/?#]|$)|/login(?:[-_.\/?#]|$)|/privacy(?:[-_.\/?#]|$)|/cookie(?:[-_.\/?#]|$)|/tag/|/author/|/page/\d+|/search(?:[-_.\/?#]|$))";
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+const SCRAPE_MAX_AGE_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+const KEYLESS_CONCURRENCY: usize = 2;
+pub(crate) const KEYLESS_DAILY_LIMIT: i64 = 200;
 pub(crate) const EXCLUDED_DOMAINS: [&str; 15] = [
     "facebook.com",
     "instagram.com",
@@ -36,6 +39,8 @@ pub(crate) const EXCLUDED_DOMAINS: [&str; 15] = [
 pub(crate) enum ContextError {
     UsageExceeded,
     BudgetReached,
+    NoAccount,
+    FreeLimitReached,
     RateLimited(Duration),
     Transient(String),
     Blocked,
@@ -46,6 +51,13 @@ pub(crate) enum ContextError {
 }
 
 impl ContextError {
+    pub(crate) fn is_spend_stop(&self) -> bool {
+        matches!(
+            self,
+            Self::BudgetReached | Self::UsageExceeded | Self::NoAccount | Self::FreeLimitReached
+        )
+    }
+
     pub(crate) fn is_access_error(&self) -> bool {
         matches!(self, Self::Failed(message) if message.starts_with("WEBSITE_ACCESS_ERROR"))
     }
@@ -74,6 +86,14 @@ impl std::fmt::Display for ContextError {
                 "crediti context.dev esauriti: ricarica o attendi il rinnovo, poi rilancia la ricerca"
             ),
             Self::BudgetReached => write!(f, "tetto di crediti della ricerca raggiunto"),
+            Self::NoAccount => write!(
+                f,
+                "serve la chiave API context.dev (Impostazioni) per questa lettura"
+            ),
+            Self::FreeLimitReached => write!(
+                f,
+                "letture gratuite di oggi esaurite (si azzerano a mezzanotte UTC): aggiungi la chiave API context.dev per continuare"
+            ),
             Self::RateLimited(_) => write!(f, "troppe richieste context.dev in parallelo"),
             Self::Transient(message) => write!(f, "context.dev non disponibile: {message}"),
             Self::Blocked => write!(f, "pagina bloccata dal sito"),
@@ -92,7 +112,7 @@ impl std::fmt::Display for ContextError {
 
 fn retry_delay(error: &ContextError, attempt: u32) -> Option<Duration> {
     match error {
-        ContextError::RateLimited(wait) if attempt < 2 => Some(*wait),
+        ContextError::RateLimited(wait) if attempt < 4 => Some(*wait),
         ContextError::Transient(_) if attempt < 2 => Some(Duration::from_secs(1 << attempt)),
         ContextError::Blocked if attempt < 1 => Some(Duration::from_secs(1)),
         _ => None,
@@ -169,6 +189,7 @@ struct ScrapeResponse {
 pub(crate) struct ScrapedPage {
     pub(crate) final_url: String,
     pub(crate) content: String,
+    pub(crate) credits: u64,
 }
 
 fn scraped(body: &str, markdown: bool) -> Result<ScrapedPage, ContextError> {
@@ -185,6 +206,7 @@ fn scraped(body: &str, markdown: bool) -> Result<ScrapedPage, ContextError> {
         return Ok(ScrapedPage {
             final_url: response.url,
             content,
+            credits: 0,
         });
     }
     let code = output.error_code.unwrap_or_default();
@@ -333,12 +355,51 @@ pub(crate) struct Plan {
 }
 
 #[derive(Debug, Deserialize, serde::Serialize)]
+pub(crate) struct Period {
+    pub(crate) start: String,
+    #[serde(default)]
+    pub(crate) credits_used: i64,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
 pub(crate) struct Usage {
     pub(crate) credits_remaining: i64,
+    #[serde(default)]
+    pub(crate) period: Option<Period>,
     pub(crate) next_refill: Option<Refill>,
     pub(crate) auto_topup: AutoTopup,
     #[serde(default)]
     pub(crate) plan: Option<Plan>,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub(crate) struct UsageGroup {
+    pub(crate) value: String,
+    #[serde(default)]
+    pub(crate) credits_used: i64,
+    #[serde(default)]
+    pub(crate) request_count: i64,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub(crate) struct UsageBucket {
+    pub(crate) start: String,
+    #[serde(default)]
+    pub(crate) credits_used: i64,
+    #[serde(default)]
+    pub(crate) request_count: i64,
+    #[serde(default)]
+    pub(crate) groups: Vec<UsageGroup>,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub(crate) struct UsageHistory {
+    #[serde(default)]
+    pub(crate) data: Vec<UsageBucket>,
+    #[serde(default)]
+    pub(crate) total_credits_used: i64,
+    #[serde(default)]
+    pub(crate) total_request_count: i64,
 }
 
 impl Usage {
@@ -382,16 +443,107 @@ impl Usage {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub(crate) struct KeylessQuota {
+    pub(crate) remaining: Option<i64>,
+    pub(crate) reset_at: Option<i64>,
+}
+
+impl KeylessQuota {
+    pub(crate) fn available_at(&self, now: i64) -> i64 {
+        match (self.remaining, self.reset_at) {
+            (_, Some(reset)) if now >= reset => KEYLESS_DAILY_LIMIT,
+            (Some(remaining), _) => remaining.clamp(0, KEYLESS_DAILY_LIMIT),
+            _ => KEYLESS_DAILY_LIMIT,
+        }
+    }
+}
+
+fn next_utc_midnight(now: i64) -> i64 {
+    (now.div_euclid(86_400) + 1) * 86_400
+}
+
+struct Keyless {
+    slots: tokio::sync::Semaphore,
+    remaining: AtomicI64,
+    reset_at: AtomicI64,
+    used: AtomicU64,
+}
+
+impl Keyless {
+    fn new(quota: KeylessQuota) -> Self {
+        let now = chrono::Utc::now().timestamp();
+        Self {
+            slots: tokio::sync::Semaphore::new(KEYLESS_CONCURRENCY),
+            remaining: AtomicI64::new(quota.available_at(now)),
+            reset_at: AtomicI64::new(quota.reset_at.filter(|reset| *reset > now).unwrap_or(0)),
+            used: AtomicU64::new(0),
+        }
+    }
+
+    fn open(&self) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        let reset = self.reset_at.load(Ordering::Relaxed);
+        if reset > 0 && now >= reset {
+            self.remaining.store(KEYLESS_DAILY_LIMIT, Ordering::Relaxed);
+            self.reset_at.store(0, Ordering::Relaxed);
+        }
+        self.remaining.load(Ordering::Relaxed) > 0
+    }
+
+    fn observe(&self, reply: &Reply) {
+        if reply.concurrency_mode {
+            return;
+        }
+        if reply.status == 429 {
+            self.remaining.store(0, Ordering::Relaxed);
+            let now = chrono::Utc::now().timestamp();
+            self.reset_at.store(
+                reply.reset.unwrap_or_else(|| next_utc_midnight(now)),
+                Ordering::Relaxed,
+            );
+            return;
+        }
+        if let Some(remaining) = reply.remaining {
+            self.remaining.store(remaining.max(0), Ordering::Relaxed);
+        }
+        if let Some(reset) = reply.reset {
+            self.reset_at.store(reset, Ordering::Relaxed);
+        }
+    }
+
+    fn quota(&self) -> KeylessQuota {
+        KeylessQuota {
+            remaining: Some(self.remaining.load(Ordering::Relaxed)),
+            reset_at: Some(self.reset_at.load(Ordering::Relaxed)).filter(|reset| *reset > 0),
+        }
+    }
+}
+
+struct Reply {
+    status: u16,
+    retry_after: Option<u64>,
+    remaining: Option<i64>,
+    reset: Option<i64>,
+    concurrency_mode: bool,
+    body: String,
+}
+
+type Builder<'a> = &'a (dyn Fn(&reqwest::Client) -> reqwest::RequestBuilder + Send + Sync);
+
 pub(crate) struct ContextDev {
     http: reqwest::Client,
-    key: String,
+    base_url: String,
+    key: Option<String>,
     slots: tokio::sync::Semaphore,
-    concurrency: usize,
+    concurrency: AtomicUsize,
     credits_used: AtomicU64,
     credits_remaining: AtomicI64,
     budget: Option<u64>,
     halted: Mutex<Option<ContextError>>,
     bad_requests_in_a_row: AtomicU64,
+    keyless: Option<Keyless>,
+    tags: Vec<String>,
     #[cfg(test)]
     pub(crate) log: Mutex<Vec<CallLog>>,
 }
@@ -408,10 +560,62 @@ pub(crate) struct CallLog {
 }
 
 const MAX_BAD_REQUESTS_IN_A_ROW: u64 = 3;
+const MAX_KEYLESS_WAITS: u32 = 4;
+
+fn jitter() -> Duration {
+    Duration::from_millis((uuid::Uuid::new_v4().as_u128() % 400) as u64)
+}
+
+fn keyless_error(reply: &Reply) -> ContextError {
+    if reply.status == 429 {
+        return if reply.concurrency_mode {
+            ContextError::RateLimited(
+                Duration::from_secs(reply.retry_after.unwrap_or(1)).min(MAX_RETRY_AFTER),
+            )
+        } else {
+            ContextError::FreeLimitReached
+        };
+    }
+    api_error(reply.status, &reply.body, reply.retry_after)
+}
+
+fn falls_back_to_account(error: &ContextError) -> bool {
+    match error {
+        ContextError::NotFound => false,
+        ContextError::Failed(message) => {
+            !(message.starts_with("PDF_IMAGES_ONLY")
+                || message.starts_with("indirizzo non pubblico")
+                || message.starts_with("URL non http"))
+        }
+        _ => true,
+    }
+}
+
+fn concurrency_limit(body: &str) -> Option<usize> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let data = &value["error_data"];
+    (data["limit_type"].as_str() == Some("concurrency"))
+        .then(|| data["limit"].as_u64())
+        .flatten()
+        .map(|limit| (limit as usize).clamp(1, MAX_CONCURRENCY))
+}
+
+fn sanitize_tags(tags: &[&str]) -> Vec<String> {
+    tags.iter()
+        .map(|tag| {
+            tag.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+                .take(50)
+                .collect::<String>()
+        })
+        .filter(|tag| !tag.is_empty())
+        .take(20)
+        .collect()
+}
 
 impl ContextDev {
     pub(crate) fn new(
-        key: String,
+        key: Option<String>,
         concurrency: usize,
         budget: Option<u64>,
     ) -> Result<Self, String> {
@@ -420,21 +624,52 @@ impl ContextDev {
                 .timeout(HTTP_TIMEOUT)
                 .build()
                 .map_err(|error| error.to_string())?,
+            base_url: BASE_URL.to_owned(),
             key,
             slots: tokio::sync::Semaphore::new(concurrency.max(1)),
-            concurrency: concurrency.max(1),
+            concurrency: AtomicUsize::new(concurrency.max(1)),
             credits_used: AtomicU64::new(0),
             credits_remaining: AtomicI64::new(-1),
             budget,
             halted: Mutex::new(None),
             bad_requests_in_a_row: AtomicU64::new(0),
+            keyless: None,
+            tags: Vec::new(),
             #[cfg(test)]
             log: Mutex::new(Vec::new()),
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_key(
+        key: String,
+        concurrency: usize,
+        budget: Option<u64>,
+    ) -> Result<Self, String> {
+        Self::new(Some(key), concurrency, budget)
+    }
+
+    pub(crate) fn with_keyless(mut self, quota: KeylessQuota) -> Self {
+        self.keyless = Some(Keyless::new(quota));
+        self
+    }
+
+    pub(crate) fn with_tags(mut self, tags: &[&str]) -> Self {
+        self.tags = sanitize_tags(tags);
+        self
+    }
+
+    pub(crate) fn into_key(self) -> Option<String> {
+        self.key
+    }
+
+    pub(crate) fn has_account(&self) -> bool {
+        self.key.is_some()
+    }
+
     pub(crate) fn concurrency(&self) -> usize {
-        self.concurrency
+        self.concurrency.load(Ordering::Relaxed)
+            + self.keyless.as_ref().map_or(0, |_| KEYLESS_CONCURRENCY)
     }
 
     pub(crate) fn credits_used(&self) -> u64 {
@@ -445,9 +680,30 @@ impl ContextDev {
         Some(self.credits_remaining.load(Ordering::Relaxed)).filter(|credits| *credits >= 0)
     }
 
+    pub(crate) fn keyless_used(&self) -> u64 {
+        self.keyless
+            .as_ref()
+            .map_or(0, |keyless| keyless.used.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn keyless_quota(&self) -> Option<KeylessQuota> {
+        self.keyless.as_ref().map(Keyless::quota)
+    }
+
+    fn keyless_open(&self) -> bool {
+        self.keyless.as_ref().is_some_and(Keyless::open)
+            && !matches!(
+                self.halted.lock().ok().and_then(|halted| halted.clone()),
+                Some(ContextError::BadRequest(_))
+            )
+    }
+
     fn refusal(&self, cost: u64) -> Option<ContextError> {
         if let Some(error) = self.halted.lock().ok()?.clone() {
             return Some(error);
+        }
+        if self.key.is_none() {
+            return Some(ContextError::NoAccount);
         }
         self.budget
             .is_some_and(|budget| self.credits_used() + cost > budget)
@@ -455,7 +711,14 @@ impl ContextDev {
     }
 
     pub(crate) fn stop_reason(&self) -> Option<ContextError> {
-        self.refusal(1)
+        match self.refusal(1)? {
+            error @ ContextError::BadRequest(_) => Some(error),
+            _ if self.keyless_open() => None,
+            ContextError::NoAccount if self.keyless.is_some() => {
+                Some(ContextError::FreeLimitReached)
+            }
+            error => Some(error),
+        }
     }
 
     fn note_status(&self, status: u16, error: Option<&ContextError>) {
@@ -481,100 +744,201 @@ impl ContextDev {
         }
     }
 
-    async fn send_once(&self, request: reqwest::RequestBuilder) -> Result<String, ContextError> {
+    fn shrink_concurrency(&self, limit: usize) {
+        let current = self.concurrency.load(Ordering::Relaxed);
+        if limit < current
+            && self
+                .concurrency
+                .compare_exchange(current, limit, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.slots.forget_permits(current - limit);
+        }
+    }
+
+    async fn fetch(&self, request: reqwest::RequestBuilder) -> Result<Reply, ContextError> {
+        let response = request
+            .send()
+            .await
+            .map_err(|error| ContextError::Transient(error.to_string()))?;
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.trim().to_owned())
+        };
+        let status = response.status().as_u16();
+        let retry_after = header("retry-after").and_then(|value| value.parse().ok());
+        let remaining = header("x-ratelimit-remaining").and_then(|value| value.parse().ok());
+        let reset = header("x-ratelimit-reset").and_then(|value| value.parse().ok());
+        let concurrency_mode = header("x-ratelimit-mode").as_deref() == Some("concurrency");
+        let body = response
+            .text()
+            .await
+            .map_err(|error| ContextError::Transient(error.to_string()))?;
+        Ok(Reply {
+            status,
+            retry_after,
+            remaining,
+            reset,
+            concurrency_mode,
+            body,
+        })
+    }
+
+    async fn send_keyless(&self, build: Builder<'_>) -> Result<String, ContextError> {
+        let keyless = self.keyless.as_ref().ok_or(ContextError::NoAccount)?;
+        let _slot = keyless
+            .slots
+            .acquire()
+            .await
+            .map_err(|error| ContextError::Transient(error.to_string()))?;
+        let reply = self.fetch(build(&self.http)).await?;
+        keyless.observe(&reply);
+        if (200..300).contains(&reply.status) {
+            keyless.used.fetch_add(1, Ordering::Relaxed);
+            return Ok(reply.body);
+        }
+        Err(keyless_error(&reply))
+    }
+
+    async fn send_keyed(&self, build: Builder<'_>) -> Result<(String, u64), ContextError> {
         let _slot = self
             .slots
             .acquire()
             .await
             .map_err(|error| ContextError::Transient(error.to_string()))?;
         #[cfg(test)]
-        let (started, probe) = (std::time::Instant::now(), request.try_clone());
-        let response = request
-            .bearer_auth(&self.key)
-            .send()
-            .await
-            .map_err(|error| ContextError::Transient(error.to_string()))?;
-        let status = response.status().as_u16();
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok()?.trim().parse().ok());
-        let body = response
-            .text()
-            .await
-            .map_err(|error| ContextError::Transient(error.to_string()))?;
-        let (consumed, remaining) = key_metadata(&body);
+        let started = std::time::Instant::now();
+        let key = self.key.as_deref().ok_or(ContextError::NoAccount)?;
+        let reply = self.fetch(build(&self.http).bearer_auth(key)).await?;
+        let (consumed, remaining) = key_metadata(&reply.body);
         #[cfg(test)]
-        if let Some(Ok(built)) = probe.map(|probe| probe.build()) {
-            let path = built.url().path().to_owned();
-            let sent: serde_json::Value = built
-                .body()
-                .and_then(|body| body.as_bytes())
-                .and_then(|bytes| serde_json::from_slice(bytes).ok())
-                .unwrap_or_default();
-            let kind = match path.as_str() {
-                "/v1/web/urls" => "map",
-                "/v1/web/scrape" => "scrape",
-                "/v1/web/search" => "search",
-                _ => "other",
-            };
-            let target = sent["url"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| {
-                    built
-                        .url()
-                        .query_pairs()
-                        .find(|(key, _)| key == "domain")
-                        .map(|(_, value)| value.into_owned())
-                })
-                .unwrap_or(path);
-            let items = (kind == "map")
-                .then(|| {
-                    serde_json::from_str::<serde_json::Value>(&body)
-                        .ok()
-                        .and_then(|value| Some(value["urls"].as_array()?.len()))
-                })
-                .flatten();
-            if let Ok(mut log) = self.log.lock() {
-                log.push(CallLog {
-                    kind,
-                    target,
-                    millis: started.elapsed().as_millis(),
-                    credits: consumed,
-                    status,
-                    items,
-                });
-            }
-        }
+        self.log_call(build, &reply, consumed, started);
         self.credits_used.fetch_add(consumed, Ordering::Relaxed);
         if let Some(remaining) = remaining {
             self.credits_remaining.store(remaining, Ordering::Relaxed);
         }
-        let result = if (200..300).contains(&status) {
-            Ok(body)
+        if reply.status == 429
+            && let Some(limit) = concurrency_limit(&reply.body)
+        {
+            self.shrink_concurrency(limit);
+        }
+        let result = if (200..300).contains(&reply.status) {
+            Ok((reply.body, consumed))
         } else {
-            Err(api_error(status, &body, retry_after))
+            Err(api_error(reply.status, &reply.body, reply.retry_after))
         };
-        self.note_status(status, result.as_ref().err());
+        self.note_status(reply.status, result.as_ref().err());
         result
+    }
+
+    #[cfg(test)]
+    fn log_call(
+        &self,
+        build: Builder<'_>,
+        reply: &Reply,
+        consumed: u64,
+        started: std::time::Instant,
+    ) {
+        let Ok(built) = build(&self.http).build() else {
+            return;
+        };
+        let path = built.url().path().to_owned();
+        let sent: serde_json::Value = built
+            .body()
+            .and_then(|body| body.as_bytes())
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            .unwrap_or_default();
+        let kind = match path.as_str() {
+            "/v1/web/urls" => "map",
+            "/v1/web/scrape" => "scrape",
+            "/v1/web/search" => "search",
+            _ => "other",
+        };
+        let target = sent["url"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| {
+                built
+                    .url()
+                    .query_pairs()
+                    .find(|(key, _)| key == "domain")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .unwrap_or(path);
+        let items = (kind == "map")
+            .then(|| {
+                serde_json::from_str::<serde_json::Value>(&reply.body)
+                    .ok()
+                    .and_then(|value| Some(value["urls"].as_array()?.len()))
+            })
+            .flatten();
+        if let Ok(mut log) = self.log.lock() {
+            log.push(CallLog {
+                kind,
+                target,
+                millis: started.elapsed().as_millis(),
+                credits: consumed,
+                status: reply.status,
+                items,
+            });
+        }
+    }
+
+    async fn try_keyless<T>(
+        &self,
+        build: Builder<'_>,
+        parse: &impl Fn(&str) -> Result<T, ContextError>,
+    ) -> Result<T, ContextError> {
+        let mut waits = 0;
+        loop {
+            let error = match self.send_keyless(build).await {
+                Ok(body) => match parse(&body) {
+                    Ok(value) => return Ok(value),
+                    Err(error) => error,
+                },
+                Err(error) => error,
+            };
+            let wait = match &error {
+                ContextError::RateLimited(wait) if !self.has_account() => *wait,
+                ContextError::Transient(_) if !self.has_account() => Duration::from_secs(1),
+                _ => return Err(error),
+            };
+            waits += 1;
+            if waits > MAX_KEYLESS_WAITS {
+                return Err(error);
+            }
+            tokio::time::sleep(wait + jitter()).await;
+        }
     }
 
     async fn call<T>(
         &self,
         cost: u64,
         retry_transient: bool,
-        request: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+        keyless: Option<Builder<'_>>,
+        keyed: Builder<'_>,
         parse: impl Fn(&str) -> Result<T, ContextError>,
-    ) -> Result<T, ContextError> {
+    ) -> Result<(T, u64), ContextError> {
+        if let Some(build) = keyless.filter(|_| self.keyless_open()) {
+            match self.try_keyless(build, &parse).await {
+                Ok(value) => return Ok((value, 0)),
+                Err(error) if !self.has_account() || !falls_back_to_account(&error) => {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
+        }
         let mut attempt = 0;
         loop {
             if let Some(error) = self.refusal(cost) {
                 return Err(error);
             }
-            let error = match self.send_once(request(&self.http)).await {
-                Ok(body) => match parse(&body) {
-                    Ok(value) => return Ok(value),
+            let error = match self.send_keyed(keyed).await {
+                Ok((body, consumed)) => match parse(&body) {
+                    Ok(value) => return Ok((value, consumed)),
                     Err(error) => error,
                 },
                 Err(error) => error,
@@ -583,29 +947,46 @@ impl ContextDev {
                 .filter(|_| retry_transient || !matches!(error, ContextError::Transient(_)))
                 .ok_or(error)?;
             attempt += 1;
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep(delay + jitter()).await;
         }
+    }
+
+    fn scrape_body(&self, url: &str, markdown: bool, keyless: bool) -> serde_json::Value {
+        let mut shared = serde_json::json!({ "mainContentOnly": false });
+        if !keyless {
+            shared["country"] = serde_json::json!("it");
+        }
+        if markdown {
+            shared["parsers"] = serde_json::json!({ "pdf": { "ocr": "off" } });
+        }
+        let mut body = serde_json::json!({
+            "url": url,
+            "formats": { "html": !markdown, "markdown": markdown },
+            "sharedParams": shared,
+            "maxAgeMs": SCRAPE_MAX_AGE_MS,
+            "timeoutOpts": { "milliseconds": SCRAPE_TIMEOUT_MS, "behavior": "fail" },
+        });
+        if !keyless && !self.tags.is_empty() {
+            body["tags"] = serde_json::json!(self.tags);
+        }
+        body
     }
 
     async fn scrape(&self, url: &str, markdown: bool) -> Result<ScrapedPage, ContextError> {
         check_public_url(url)?;
-        let mut shared = serde_json::json!({ "country": "it", "mainContentOnly": false });
-        if markdown {
-            shared["parsers"] = serde_json::json!({ "pdf": { "ocr": "off" } });
-        }
-        let body = serde_json::json!({
-            "url": url,
-            "formats": { "html": !markdown, "markdown": markdown },
-            "sharedParams": shared,
-            "timeoutOpts": { "milliseconds": SCRAPE_TIMEOUT_MS, "behavior": "fail" },
-        });
-        self.call(
-            1,
-            true,
-            |http| http.post(format!("{BASE_URL}/web/scrape")).json(&body),
-            |response| scraped(response, markdown),
-        )
+        let free = self.scrape_body(url, markdown, true);
+        let paid = self.scrape_body(url, markdown, false);
+        let endpoint = self.endpoint("/web/scrape");
+        let free_request = |http: &reqwest::Client| http.post(&endpoint).json(&free);
+        let paid_request = |http: &reqwest::Client| http.post(&endpoint).json(&paid);
+        self.call(1, true, Some(&free_request), &paid_request, |response| {
+            scraped(response, markdown)
+        })
         .await
+        .map(|(mut page, credits)| {
+            page.credits = credits;
+            page
+        })
     }
 
     pub(crate) async fn scrape_html(&self, url: &str) -> Result<ScrapedPage, ContextError> {
@@ -614,6 +995,20 @@ impl ContextDev {
 
     pub(crate) async fn scrape_markdown(&self, url: &str) -> Result<ScrapedPage, ContextError> {
         self.scrape(url, true).await
+    }
+
+    fn endpoint(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_base_url(mut self, base_url: &str) -> Self {
+        self.base_url = base_url.trim_end_matches('/').to_owned();
+        self
+    }
+
+    fn tag_query(&self) -> Option<(&'static str, String)> {
+        (!self.tags.is_empty()).then(|| ("tags", self.tags.join(",")))
     }
 
     pub(crate) async fn map(
@@ -625,28 +1020,33 @@ impl ContextDev {
     ) -> Result<Vec<MappedUrl>, ContextError> {
         check_public_host(domain)?;
         let timeout = MAP_TIMEOUT_MS.to_string();
-        let mut query = vec![
-            ("domain", domain),
-            ("maxLinks", MAP_MAX_LINKS),
-            ("timeoutOpts[milliseconds]", timeout.as_str()),
-            ("timeoutOpts[behavior]", "fail"),
+        let mut query: Vec<(&str, String)> = vec![
+            ("domain", domain.to_owned()),
+            ("maxLinks", MAP_MAX_LINKS.to_owned()),
+            ("timeoutOpts[milliseconds]", timeout),
+            ("timeoutOpts[behavior]", "fail".to_owned()),
         ];
         if directory {
-            query.push(("excludeUrlRegex", MAP_EXCLUDE_URL_REGEX));
+            query.push(("excludeUrlRegex", MAP_EXCLUDE_URL_REGEX.to_owned()));
         }
-        query.extend(url_regex.map(|regex| ("urlRegex", regex)));
-        query.extend(search.map(|text| ("search", text)));
+        query.extend(url_regex.map(|regex| ("urlRegex", regex.to_owned())));
+        query.extend(search.map(|text| ("search", text.to_owned())));
+        query.extend(self.tag_query());
+        let endpoint = self.endpoint("/web/urls");
+        let request = |http: &reqwest::Client| http.get(&endpoint).query(&query);
         self.call(
             if search.is_some() { 2 } else { 1 },
             false,
-            |http| http.get(format!("{BASE_URL}/web/urls")).query(&query),
+            None,
+            &request,
             mapped,
         )
         .await
+        .map(|(urls, _)| urls)
     }
 
-    pub(crate) async fn search(&self, query: &str) -> Result<Vec<SearchHit>, ContextError> {
-        let body = serde_json::json!({
+    fn search_body(&self, query: &str, keyless: bool) -> serde_json::Value {
+        let mut body = serde_json::json!({
             "query": query,
             "numResults": 10,
             "country": "it",
@@ -654,48 +1054,107 @@ impl ContextDev {
             "excludeDomains": EXCLUDED_DOMAINS,
             "timeoutOpts": { "milliseconds": SEARCH_TIMEOUT_MS, "behavior": "fail" },
         });
-        self.call(
-            1,
-            true,
-            |http| http.post(format!("{BASE_URL}/web/search")).json(&body),
-            searched,
-        )
-        .await
+        if !keyless && !self.tags.is_empty() {
+            body["tags"] = serde_json::json!(self.tags);
+        }
+        body
+    }
+
+    pub(crate) async fn search(&self, query: &str) -> Result<Vec<SearchHit>, ContextError> {
+        let free = self.search_body(query, true);
+        let paid = self.search_body(query, false);
+        let endpoint = self.endpoint("/web/search");
+        let free_request = |http: &reqwest::Client| http.post(&endpoint).json(&free);
+        let paid_request = |http: &reqwest::Client| http.post(&endpoint).json(&paid);
+        self.call(1, true, Some(&free_request), &paid_request, searched)
+            .await
+            .map(|(hits, _)| hits)
     }
 
     pub(crate) async fn scrape_maps(&self, query: &str) -> Result<Vec<MapsPlace>, ContextError> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "url": maps_search_url(query),
             "formats": { "parse": true },
             "parseParams": { "type": "prebuilt", "parser": "google-maps" },
             "timeoutOpts": { "milliseconds": SCRAPE_TIMEOUT_MS, "behavior": "fail" },
         });
-        self.call(
-            1,
-            true,
-            |http| http.post(format!("{BASE_URL}/web/scrape")).json(&body),
-            maps_places,
-        )
+        if !self.tags.is_empty() {
+            body["tags"] = serde_json::json!(self.tags);
+        }
+        let endpoint = self.endpoint("/web/scrape");
+        let request = |http: &reqwest::Client| http.post(&endpoint).json(&body);
+        self.call(1, true, None, &request, maps_places)
+            .await
+            .map(|(places, _)| places)
+    }
+
+    pub(crate) async fn management(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, ContextError> {
+        let endpoint = self.endpoint(path);
+        let request = |http: &reqwest::Client| {
+            let request = http.request(method.clone(), &endpoint).query(query);
+            match &body {
+                Some(body) => request.json(body),
+                None => request,
+            }
+        };
+        self.call(0, true, None, &request, |body| {
+            if body.trim().is_empty() {
+                return Ok(serde_json::Value::Null);
+            }
+            serde_json::from_str(body).map_err(|error| {
+                ContextError::Failed(format!("risposta context.dev non valida: {error}"))
+            })
+        })
         .await
+        .map(|(value, _)| value)
     }
 
     pub(crate) async fn usage(&self) -> Result<Usage, ContextError> {
-        self.call(
-            0,
-            true,
-            |http| http.get(format!("{BASE_URL}/org/usage")),
-            |body| {
-                serde_json::from_str(body).map_err(|error| {
-                    ContextError::Failed(format!("risposta context.dev Usage non valida: {error}"))
-                })
-            },
-        )
-        .await
+        let value = self
+            .management(reqwest::Method::GET, "/org/usage", &[], None)
+            .await?;
+        serde_json::from_value(value).map_err(|error| {
+            ContextError::Failed(format!("risposta context.dev Usage non valida: {error}"))
+        })
+    }
+
+    pub(crate) async fn usage_history(
+        &self,
+        interval: &str,
+        from: &str,
+    ) -> Result<UsageHistory, ContextError> {
+        let value = self
+            .management(
+                reqwest::Method::GET,
+                "/org/usage/history",
+                &[
+                    ("interval", interval.to_owned()),
+                    ("from", from.to_owned()),
+                    ("group_by", "path".to_owned()),
+                ],
+                None,
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|error| {
+            ContextError::Failed(format!(
+                "risposta context.dev Usage history non valida: {error}"
+            ))
+        })
     }
 }
 
 pub(crate) fn maps_enabled(db: &rusqlite::Connection) -> Result<bool, String> {
     Ok(crate::ai_registry::load_setting(db, MAPS_KEY)?.as_deref() == Some("1"))
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
@@ -704,6 +1163,8 @@ pub(crate) struct ContextDevSettings {
     pub(crate) maps_enabled: bool,
     pub(crate) reserve: u64,
     pub(crate) max_credits_per_run: u64,
+    #[serde(default = "default_true")]
+    pub(crate) keyless_first: bool,
 }
 
 fn number_setting(db: &rusqlite::Connection, key: &str, default: u64) -> Result<u64, String> {
@@ -718,7 +1179,22 @@ pub(crate) fn load_settings(db: &rusqlite::Connection) -> Result<ContextDevSetti
         maps_enabled: maps_enabled(db)?,
         reserve: number_setting(db, RESERVE_KEY, DEFAULT_RESERVE)?,
         max_credits_per_run: number_setting(db, RUN_CAP_KEY, DEFAULT_MAX_CREDITS_PER_RUN)?,
+        keyless_first: crate::ai_registry::load_setting(db, KEYLESS_KEY)?.as_deref() != Some("0"),
     })
+}
+
+pub(crate) fn load_keyless_quota(db: &rusqlite::Connection) -> Result<KeylessQuota, String> {
+    Ok(crate::ai_registry::load_setting(db, KEYLESS_QUOTA_KEY)?
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default())
+}
+
+pub(crate) fn save_keyless_quota(
+    db: &rusqlite::Connection,
+    quota: &KeylessQuota,
+) -> Result<(), String> {
+    let value = serde_json::to_string(quota).map_err(|error| error.to_string())?;
+    crate::ai_registry::save_setting(db, KEYLESS_QUOTA_KEY, &value)
 }
 
 #[tauri::command]
@@ -748,29 +1224,74 @@ pub(crate) async fn set_contextdev_settings(
             RUN_CAP_KEY,
             &settings.max_credits_per_run.to_string(),
         )?;
+        crate::ai_registry::save_setting(
+            &db,
+            KEYLESS_KEY,
+            if settings.keyless_first { "1" } else { "0" },
+        )?;
         load_settings(&db)
     })
     .await
 }
 
 #[derive(Debug, serde::Serialize)]
+pub(crate) struct KeylessView {
+    pub(crate) enabled: bool,
+    pub(crate) remaining: i64,
+    pub(crate) limit: i64,
+    pub(crate) reset_at: Option<i64>,
+}
+
+fn keyless_view(settings: &ContextDevSettings, quota: &KeylessQuota) -> KeylessView {
+    let now = chrono::Utc::now().timestamp();
+    KeylessView {
+        enabled: settings.keyless_first,
+        remaining: quota.available_at(now),
+        limit: KEYLESS_DAILY_LIMIT,
+        reset_at: quota
+            .reset_at
+            .filter(|reset| *reset > now)
+            .or(Some(next_utc_midnight(now))),
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct UsageView {
-    pub(crate) usage: Usage,
+    pub(crate) usage: Option<Usage>,
     pub(crate) problem: Option<String>,
+    pub(crate) keyless: KeylessView,
+}
+
+pub(crate) fn resolve_key(db: &rusqlite::Connection) -> Result<Option<String>, String> {
+    match env_key() {
+        Some(key) => Ok(Some(key)),
+        None => stored_key(db),
+    }
 }
 
 #[tauri::command]
 pub(crate) async fn get_contextdev_usage(app: tauri::AppHandle) -> Result<UsageView, String> {
-    let (key, settings) = crate::database::blocking({
+    let (auth, settings, quota) = crate::database::blocking({
         let app = app.clone();
         move || {
             let db = crate::open_db(&app)?;
-            Ok((resolve_key(&db)?, load_settings(&db)?))
+            Ok((
+                resolve_key(&db)?,
+                load_settings(&db)?,
+                load_keyless_quota(&db)?,
+            ))
         }
     })
     .await?;
-    let key = key.ok_or_else(|| "Chiave context.dev mancante".to_owned())?;
-    let usage = ContextDev::new(key, 1, None)?
+    let keyless = keyless_view(&settings, &quota);
+    let Some(auth) = auth else {
+        return Ok(UsageView {
+            usage: None,
+            problem: None,
+            keyless,
+        });
+    };
+    let usage = ContextDev::new(Some(auth), 1, None)?
         .usage()
         .await
         .map_err(|error| error.to_string())?;
@@ -779,7 +1300,94 @@ pub(crate) async fn get_contextdev_usage(app: tauri::AppHandle) -> Result<UsageV
             .await?;
     }
     let problem = usage.budget(&settings, 0).err();
-    Ok(UsageView { usage, problem })
+    Ok(UsageView {
+        usage: Some(usage),
+        problem,
+        keyless,
+    })
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct RunCost {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) kind: Option<String>,
+    pub(crate) created_at: String,
+    pub(crate) credits_used: i64,
+    pub(crate) free_reads: i64,
+    pub(crate) lead_count: i64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct UsageHistoryView {
+    pub(crate) history: Option<UsageHistory>,
+    pub(crate) problem: Option<String>,
+    pub(crate) runs: Vec<RunCost>,
+}
+
+fn recent_run_costs(db: &rusqlite::Connection, limit: i64) -> Result<Vec<RunCost>, String> {
+    let mut statement = db
+        .prepare(
+            "SELECT id, coalesce(query_text, intent_topic, source_id, kind, 'Ricerca'), kind,
+                    created_at, credits_used, coalesce(keyless_requests, 0), lead_count
+             FROM search_runs
+             WHERE credits_used > 0 OR coalesce(keyless_requests, 0) > 0
+             ORDER BY created_at DESC LIMIT ?1",
+        )
+        .map_err(|error| error.to_string())?;
+    statement
+        .query_map([limit], |row| {
+            Ok(RunCost {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                kind: row.get(2)?,
+                created_at: row.get(3)?,
+                credits_used: row.get(4)?,
+                free_reads: row.get(5)?,
+                lead_count: row.get(6)?,
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn get_contextdev_usage_history(
+    app: tauri::AppHandle,
+    days: Option<i64>,
+) -> Result<UsageHistoryView, String> {
+    let days = days.unwrap_or(30).clamp(1, 366);
+    let (auth, runs) = crate::database::blocking({
+        let app = app.clone();
+        move || {
+            let db = crate::open_db(&app)?;
+            Ok((resolve_key(&db)?, recent_run_costs(&db, 20)?))
+        }
+    })
+    .await?;
+    let Some(auth) = auth else {
+        return Ok(UsageHistoryView {
+            history: None,
+            problem: None,
+            runs,
+        });
+    };
+    let from = (chrono::Utc::now() - chrono::Duration::days(days))
+        .format("%Y-%m-%dT00:00:00Z")
+        .to_string();
+    let (history, problem) = match ContextDev::new(Some(auth), 1, None)?
+        .usage_history("day", &from)
+        .await
+    {
+        Ok(history) => (Some(history), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    Ok(UsageHistoryView {
+        history,
+        problem,
+        runs,
+    })
 }
 
 fn env_key() -> Option<String> {
@@ -793,6 +1401,8 @@ const CONCURRENCY_KEY: &str = "contextdev_concurrency";
 const MAPS_KEY: &str = "contextdev_maps_enabled";
 const RESERVE_KEY: &str = "contextdev_reserve";
 const RUN_CAP_KEY: &str = "contextdev_max_credits_per_run";
+const KEYLESS_KEY: &str = "contextdev_keyless_first";
+const KEYLESS_QUOTA_KEY: &str = "contextdev_keyless_quota";
 const DEFAULT_RESERVE: u64 = 100;
 const DEFAULT_MAX_CREDITS_PER_RUN: u64 = 500;
 const DEFAULT_CONCURRENCY: usize = 2;
@@ -812,41 +1422,35 @@ pub(crate) fn concurrency(db: &rusqlite::Connection) -> Result<usize, String> {
         .map_or(DEFAULT_CONCURRENCY, |value| value.clamp(1, MAX_CONCURRENCY)))
 }
 
-pub(crate) fn resolve_key(db: &rusqlite::Connection) -> Result<Option<String>, String> {
-    if let Some(key) = env_key() {
-        return Ok(Some(key));
-    }
+fn stored_key(db: &rusqlite::Connection) -> Result<Option<String>, String> {
     Ok(crate::ai_registry::load_setting(db, SETTINGS_KEY)?
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty()))
 }
 
-fn key_view(app: &tauri::AppHandle) -> Result<TypeSafeKeyView, String> {
+pub(crate) fn key_view_for(db: &rusqlite::Connection) -> Result<ApiKeyView, String> {
     if env_key().is_some() {
-        return Ok(TypeSafeKeyView {
+        return Ok(ApiKeyView {
             configured: true,
             from_env: true,
         });
     }
-    let db = crate::open_db(app)?;
-    Ok(TypeSafeKeyView {
-        configured: resolve_key(&db)?.is_some(),
+    Ok(ApiKeyView {
+        configured: stored_key(db)?.is_some(),
         from_env: false,
     })
 }
 
 #[tauri::command]
-pub(crate) async fn get_contextdev_api_key(
-    app: tauri::AppHandle,
-) -> Result<TypeSafeKeyView, String> {
-    crate::database::blocking(move || key_view(&app)).await
+pub(crate) async fn get_contextdev_api_key(app: tauri::AppHandle) -> Result<ApiKeyView, String> {
+    crate::database::blocking(move || key_view_for(&*crate::open_db(&app)?)).await
 }
 
 #[tauri::command]
 pub(crate) async fn set_contextdev_api_key(
     app: tauri::AppHandle,
     api_key: String,
-) -> Result<TypeSafeKeyView, String> {
+) -> Result<ApiKeyView, String> {
     crate::database::blocking(move || {
         let trimmed = api_key.trim();
         let db = crate::open_db(&app)?;
@@ -859,7 +1463,7 @@ pub(crate) async fn set_contextdev_api_key(
         } else {
             crate::ai_registry::save_setting(&db, SETTINGS_KEY, trimmed)?;
         }
-        key_view(&app)
+        key_view_for(&db)
     })
     .await
 }
@@ -894,6 +1498,7 @@ mod tests {
             ScrapedPage {
                 final_url: "https://www.scuola.example.test/contatti".to_owned(),
                 content: "<a href=\"mailto:utente@example.test\">x</a>".to_owned(),
+                credits: 0,
             }
         );
         let failed = |code: &str| {
@@ -957,7 +1562,8 @@ mod tests {
 
         let rate = ContextError::RateLimited(Duration::from_secs(4));
         assert_eq!(retry_delay(&rate, 1), Some(Duration::from_secs(4)));
-        assert_eq!(retry_delay(&rate, 2), None);
+        assert_eq!(retry_delay(&rate, 3), Some(Duration::from_secs(4)));
+        assert_eq!(retry_delay(&rate, 4), None);
         let transient = ContextError::Transient(String::new());
         assert_eq!(retry_delay(&transient, 0), Some(Duration::from_secs(1)));
         assert_eq!(retry_delay(&transient, 1), Some(Duration::from_secs(2)));
@@ -1039,6 +1645,7 @@ mod tests {
             maps_enabled: false,
             reserve,
             max_credits_per_run,
+            keyless_first: true,
         };
         assert_eq!(off.budget(&settings(100, 0), 0), Ok(800));
         assert_eq!(off.budget(&settings(100, 500), 0), Ok(500));
@@ -1084,7 +1691,7 @@ mod tests {
 
     #[test]
     fn contextdev_client_stops_on_credits_key_bad_requests_and_its_cap() {
-        let client = ContextDev::new("k".to_owned(), 2, Some(10)).unwrap();
+        let client = ContextDev::with_key("k".to_owned(), 2, Some(10)).unwrap();
         assert_eq!(client.stop_reason(), None);
         client.credits_used.store(9, Ordering::Relaxed);
         assert_eq!(client.refusal(1), None);
@@ -1092,7 +1699,7 @@ mod tests {
         client.credits_used.store(10, Ordering::Relaxed);
         assert_eq!(client.stop_reason(), Some(ContextError::BudgetReached));
 
-        let client = ContextDev::new("k".to_owned(), 2, None).unwrap();
+        let client = ContextDev::with_key("k".to_owned(), 2, None).unwrap();
         client.note_status(400, None);
         client.note_status(400, None);
         client.note_status(200, None);
@@ -1105,7 +1712,7 @@ mod tests {
             Some(ContextError::BadRequest(_))
         ));
 
-        let client = ContextDev::new("k".to_owned(), 2, None).unwrap();
+        let client = ContextDev::with_key("k".to_owned(), 2, None).unwrap();
         client.note_status(402, Some(&ContextError::UsageExceeded));
         client.note_status(401, Some(&ContextError::Unauthorized(String::new())));
         assert_eq!(client.stop_reason(), Some(ContextError::UsageExceeded));
@@ -1149,5 +1756,234 @@ mod tests {
         }
         assert!(check_public_url("https://www.comune.example.test/uffici").is_ok());
         assert!(check_public_host("127.0.0.1").is_err());
+    }
+
+    struct Mock {
+        base: String,
+        seen: std::sync::Arc<Mutex<Vec<(String, bool, serde_json::Value)>>>,
+    }
+
+    type Responder = dyn Fn(&str, bool, &serde_json::Value) -> (u16, Vec<(&'static str, String)>, String)
+        + Send
+        + Sync;
+
+    fn mock(respond: std::sync::Arc<Responder>) -> Mock {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let respond = respond.clone();
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    let (mut length, mut auth) = (0usize, false);
+                    loop {
+                        let mut header = String::new();
+                        reader.read_line(&mut header).unwrap();
+                        let lower = header.to_ascii_lowercase();
+                        if lower.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(value) = lower.strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                        auth |= lower.starts_with("authorization: bearer ");
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let (status, headers, reply) = respond(&path, auth, &json);
+                    log.lock().unwrap().push((path, auth, json));
+                    let mut stream = stream;
+                    let extra: String = headers
+                        .iter()
+                        .map(|(name, value)| format!("{name}: {value}\r\n"))
+                        .collect();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                });
+            }
+        });
+        Mock { base, seen }
+    }
+
+    fn page(url: &str, credits: u64) -> String {
+        format!(
+            r#"{{"url":"{url}","html":{{"requested":true,"success":true,"data":"<p>ok</p>"}},"key_metadata":{{"credits_consumed":{credits},"credits_remaining":900}}}}"#
+        )
+    }
+
+    fn quota(remaining: i64) -> Vec<(&'static str, String)> {
+        vec![
+            ("x-ratelimit-limit", "200".to_owned()),
+            ("x-ratelimit-remaining", remaining.to_string()),
+            ("x-ratelimit-reset", "4102444800".to_owned()),
+        ]
+    }
+
+    #[tokio::test]
+    async fn keyless_reads_are_free_and_never_send_the_key_or_country() {
+        let server = mock(std::sync::Arc::new(|_, auth, body| {
+            assert!(!auth);
+            assert!(body["sharedParams"].get("country").is_none());
+            assert!(body.get("tags").is_none());
+            (200, quota(150), page("https://a.example.test/", 0))
+        }));
+        let client = ContextDev::with_key("k".to_owned(), 2, Some(10))
+            .unwrap()
+            .with_base_url(&server.base)
+            .with_keyless(KeylessQuota::default())
+            .with_tags(&["database-contatti", "run"]);
+        let page = client.scrape_html("https://a.example.test/").await.unwrap();
+        assert_eq!(page.credits, 0);
+        assert_eq!(client.credits_used(), 0);
+        assert_eq!(client.keyless_used(), 1);
+        assert_eq!(
+            client.keyless_quota(),
+            Some(KeylessQuota {
+                remaining: Some(150),
+                reset_at: Some(4102444800)
+            })
+        );
+        let sent = server.seen.lock().unwrap();
+        assert_eq!(sent[0].2["maxAgeMs"], SCRAPE_MAX_AGE_MS);
+    }
+
+    #[tokio::test]
+    async fn keyless_falls_back_to_the_account_when_blocked_or_exhausted() {
+        let server = mock(std::sync::Arc::new(|path, auth, body| {
+            if auth && path.ends_with("/web/search") {
+                assert_eq!(body["tags"][0], "database-contatti");
+                return (404, vec![], "{}".to_owned());
+            }
+            if auth {
+                assert_eq!(body["sharedParams"]["country"], "it");
+                assert_eq!(body["tags"][0], "database-contatti");
+                return (200, vec![], page("https://b.example.test/", 1));
+            }
+            if path.ends_with("/web/search") {
+                return (
+                    429,
+                    vec![("retry-after", "3600".to_owned())],
+                    r#"{"message":"Keyless limit reached","error_code":"RATE_LIMITED"}"#.to_owned(),
+                );
+            }
+            (
+                200,
+                quota(10),
+                r#"{"url":"https://b.example.test/","html":{"requested":true,"success":false,"data":null,"error_code":"WEBSITE_BLOCKED","message":"blocked"}}"#.to_owned(),
+            )
+        }));
+        let client = ContextDev::with_key("k".to_owned(), 2, Some(10))
+            .unwrap()
+            .with_base_url(&server.base)
+            .with_keyless(KeylessQuota::default())
+            .with_tags(&["database-contatti"]);
+        let page = client.scrape_html("https://b.example.test/").await.unwrap();
+        assert_eq!(
+            page.credits, 1,
+            "the blocked free read is retried on the account"
+        );
+        assert!(client.search("pro loco").await.is_err());
+        assert_eq!(
+            client.keyless_quota().unwrap().remaining,
+            Some(0),
+            "a daily 429 closes the free route until reset"
+        );
+        let paid = server
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.1)
+            .count();
+        assert_eq!(
+            paid, 2,
+            "blocked scrape and exhausted search both went to the account"
+        );
+        assert_eq!(client.stop_reason(), None);
+    }
+
+    #[tokio::test]
+    async fn keyless_without_an_account_stops_cleanly_when_the_day_is_used_up() {
+        let server = mock(std::sync::Arc::new(|_, auth, _| {
+            assert!(!auth);
+            (
+                429,
+                vec![("retry-after", "3600".to_owned())],
+                r#"{"message":"limit","error_code":"RATE_LIMITED"}"#.to_owned(),
+            )
+        }));
+        let client = ContextDev::new(None, 1, Some(0))
+            .unwrap()
+            .with_base_url(&server.base)
+            .with_keyless(KeylessQuota::default());
+        assert_eq!(client.stop_reason(), None);
+        assert_eq!(
+            client.scrape_html("https://c.example.test/").await,
+            Err(ContextError::FreeLimitReached)
+        );
+        assert_eq!(client.stop_reason(), Some(ContextError::FreeLimitReached));
+        assert_eq!(
+            client.map("c.example.test", None, None, false).await,
+            Err(ContextError::NoAccount)
+        );
+        assert!(ContextError::FreeLimitReached.is_spend_stop());
+    }
+
+    #[tokio::test]
+    async fn account_concurrency_429_shrinks_the_pool_and_retries() {
+        let calls = std::sync::Arc::new(AtomicU64::new(0));
+        let counter = calls.clone();
+        let server = mock(std::sync::Arc::new(move |_, _, _| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                return (
+                    429,
+                    vec![("retry-after", "0".to_owned()), ("x-ratelimit-mode", "concurrency".to_owned())],
+                    r#"{"error_code":"RATE_LIMITED","error_data":{"limit_type":"concurrency","limit":1,"retry_after_seconds":0}}"#.to_owned(),
+                );
+            }
+            (200, vec![], page("https://d.example.test/", 1))
+        }));
+        let client = ContextDev::with_key("k".to_owned(), 4, None)
+            .unwrap()
+            .with_base_url(&server.base);
+        let page = client.scrape_html("https://d.example.test/").await.unwrap();
+        assert_eq!(page.credits, 1);
+        assert_eq!(client.concurrency(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.stop_reason(), None);
+    }
+
+    #[test]
+    fn keyless_quota_resets_after_its_reset_time() {
+        let used = KeylessQuota {
+            remaining: Some(0),
+            reset_at: Some(1_000),
+        };
+        assert_eq!(used.available_at(999), 0);
+        assert_eq!(used.available_at(1_000), KEYLESS_DAILY_LIMIT);
+        assert_eq!(KeylessQuota::default().available_at(5), KEYLESS_DAILY_LIMIT);
+        assert_eq!(next_utc_midnight(86_400 * 3 + 5), 86_400 * 4);
+        assert_eq!(
+            sanitize_tags(&["database-contatti", "run 1/ä", ""]),
+            vec!["database-contatti".to_owned(), "run1".to_owned()]
+        );
+        assert!(!falls_back_to_account(&ContextError::NotFound));
+        assert!(falls_back_to_account(&ContextError::Blocked));
+        assert!(falls_back_to_account(&ContextError::FreeLimitReached));
+        assert!(!falls_back_to_account(&ContextError::Failed(
+            "PDF_IMAGES_ONLY: x".to_owned()
+        )));
     }
 }

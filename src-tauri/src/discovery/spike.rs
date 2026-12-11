@@ -56,7 +56,7 @@ async fn contextdev_live_spike() {
     let path = std::env::var("CONTEXT_DEV_SPIKE_DB").expect("CONTEXT_DEV_SPIKE_DB");
     let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .expect("database opens read-only");
-    let context = ContextDev::new(key, 2, Some(SPIKE_CREDITS)).expect("client");
+    let context = ContextDev::with_key(key, 2, Some(SPIKE_CREDITS)).expect("client");
     let usage = context.usage().await.expect("GET /org/usage");
     println!(
         "SPIKE usage: remaining={} auto_topup={} budget={:?}",

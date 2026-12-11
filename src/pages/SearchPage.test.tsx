@@ -215,7 +215,7 @@ function defaultInvoke(command: string): Promise<unknown> {
 }
 
 async function renderPage() {
-  render(<SearchPage active={true} databaseTotal={304607} onContactsChanged={onContactsChanged} />);
+  render(<SearchPage active={true} onContactsChanged={onContactsChanged} />);
   await screen.findAllByText("high@example.test");
 }
 
@@ -240,7 +240,7 @@ beforeEach(() => {
 describe("SearchPage", () => {
   it("renders nothing and performs no read while inactive", () => {
     const { container } = render(
-      <SearchPage active={false} databaseTotal={304607} onContactsChanged={onContactsChanged} />,
+      <SearchPage active={false} onContactsChanged={onContactsChanged} />,
     );
     expect(container).toBeEmptyDOMElement();
     expect(invoke).not.toHaveBeenCalled();
@@ -256,18 +256,6 @@ describe("SearchPage", () => {
     ).toEqual([...LEAD_COLUMNS, "azioni"]);
     await userEvent.click(screen.getAllByRole("button", { name: "Dettagli" })[0]);
     expect(await screen.findByText("Chiave confronto")).toBeInTheDocument();
-  });
-
-  it("opens Da dove cerco and returns to the search", async () => {
-    await renderPage();
-    await userEvent.click(screen.getByRole("button", { name: "Da dove cerco" }));
-    expect(
-      await screen.findByRole("heading", { level: 1, name: "Da dove cerco" }),
-    ).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "← Cerca lead" }));
-    expect(
-      await screen.findByRole("heading", { level: 1, name: "Cerca lead" }),
-    ).toBeInTheDocument();
   });
 
   it("turns a free-form request into a plan and runs the known sites", async () => {
@@ -327,7 +315,7 @@ describe("SearchPage", () => {
     });
     await renderPage();
     await sendMessage("pro loco in Lombardia");
-    expect(await screen.findByText(/non ho ancora siti o elenchi salvati/i)).toBeInTheDocument();
+    expect(await screen.findByText(/^ricerca web/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: /Sì, procedi/ }));
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(
@@ -347,9 +335,7 @@ describe("SearchPage", () => {
 
   it("lets the user pick type and region and starts the same flow", async () => {
     await renderPage();
-    const manual = screen
-      .getByText("Preferisci scegliere tipo e regione?")
-      .closest("details") as HTMLElement;
+    const manual = screen.getByText("Scegli tipo e regione").closest("details") as HTMLElement;
     await userEvent.click(within(manual).getByRole("button", { name: "Tipo di ente" }));
     await userEvent.click(await screen.findByRole("option", { name: /^CAI/ }));
     await userEvent.click(within(manual).getByRole("button", { name: "Regione" }));
@@ -404,9 +390,7 @@ describe("SearchPage", () => {
       }
       return defaultInvoke(command);
     });
-    render(
-      <SearchPage active={true} databaseTotal={304607} onContactsChanged={onContactsChanged} />,
-    );
+    render(<SearchPage active={true} onContactsChanged={onContactsChanged} />);
     await screen.findAllByText("lead-0@example.test");
     await userEvent.click(screen.getByRole("button", { name: "Successiva" }));
     await waitFor(() =>

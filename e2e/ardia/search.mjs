@@ -6,8 +6,17 @@ function assertEqual(actual, expected, label) {
   }
 }
 
-await page.click('[aria-label="Cerca lead"]');
-await page.wait({ text: "Cosa vuoi trovare?" });
+async function openPage(label) {
+  const inSidebar = await page.evaluate(
+    (name) => Boolean(document.querySelector(`[aria-label="${name}"]`)),
+    label,
+  );
+  if (!inSidebar) await page.click('[aria-label="Apri menu"]');
+  await page.click(`[aria-label="${label}"]`);
+}
+
+await openPage("Cerca lead");
+await page.wait({ text: "Lead trovati" });
 
 assertEqual((await page.text(`${SHELL} h1`)).trim(), "Cerca lead", "titolo pagina");
 
@@ -15,32 +24,28 @@ const placeholder = await page.evaluate(
   () =>
     document
       .querySelector(
-        "section[aria-label='Cerca lead'] input[aria-label='Descrizione della ricerca lead']",
+        "section[aria-label='Cerca lead'] input[aria-label=\"Messaggio per l'assistente\"]",
       )
       ?.getAttribute("placeholder") ?? null,
 );
-assertEqual(
-  placeholder,
-  "Scrivi cosa cerchi, per esempio i direttori artistici dei teatri della Lombardia",
-  "descrizione della ricerca",
-);
+assertEqual(placeholder, "Per esempio: pro loco in Lombardia", "messaggio per l'assistente");
 
-const controls = await page.evaluate(() => ({
-  cerca: [...document.querySelectorAll("section[aria-label='Cerca lead'] button")].some(
-    (button) => button.textContent.trim() === "Cerca",
-  ),
-  tipoEnte: Boolean(
-    document.querySelector("section[aria-label='Cerca lead'] button[aria-label='Tipo di ente']"),
-  ),
-  regione: Boolean(
-    document.querySelector(
-      "section[aria-label='Cerca lead'] button[aria-label='Regione da cercare']",
-    ),
-  ),
-}));
+const controls = await page.evaluate(() => {
+  const shell = document.querySelector("section[aria-label='Cerca lead']");
+  const buttons = [...shell.querySelectorAll("button")].map((button) => button.textContent.trim());
+  const manual = shell.querySelector("details.search-manual");
+  if (manual) manual.open = true;
+  return {
+    invia: buttons.includes("Invia"),
+    manuale: Boolean(manual),
+    fonti: Boolean(document.querySelector('nav [aria-label="Fonti"], [aria-label="Fonti"]')),
+  };
+});
 
-if (!controls.cerca) throw new Error("manca il pulsante Cerca");
-if (!controls.tipoEnte) throw new Error("manca il selettore Tipo di ente");
-if (!controls.regione) throw new Error("manca il selettore Regione da cercare");
+if (!controls.invia) throw new Error("manca il pulsante Invia");
+if (!controls.manuale) throw new Error("manca la scelta manuale di tipo e regione");
+if (!controls.fonti) throw new Error("manca la voce Fonti nel menu");
+
+await page.wait({ text: "Tutta Italia" });
 
 return { page: "search", controls };

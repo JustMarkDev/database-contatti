@@ -41,6 +41,10 @@ static SCRIPT_OR_STYLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>")
         .expect("valid script/style regex")
 });
+static INVISIBLE_ENTITY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)&(?:#8203|#x200b|#8204|#x200c|#8205|#x200d|#8288|#x2060|#65279|#xfeff|#173|#xad|shy|ZeroWidthSpace);")
+        .expect("valid invisible entity regex")
+});
 static ANY_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").expect("valid tag regex"));
 static HREF_RE: LazyLock<Regex> =
@@ -277,8 +281,18 @@ pub(crate) fn validate_seeds(seed_urls: &[String]) -> Result<Vec<String>, String
 pub(crate) fn html_to_text(html: &str) -> String {
     let without_scripts = SCRIPT_OR_STYLE_RE.replace_all(html, " ");
     let without_tags = ANY_TAG_RE.replace_all(&without_scripts, " ");
-    let decoded = decode_html_entities(&without_tags);
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+    let visible = INVISIBLE_ENTITY_RE.replace_all(&without_tags, "");
+    let decoded = decode_html_entities(&visible);
+    decoded
+        .replace(
+            [
+                '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}', '\u{00AD}',
+            ],
+            "",
+        )
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn safe_slice(text: &str, start: usize, end: usize) -> &str {
@@ -516,8 +530,8 @@ pub(crate) fn parse_page(base_url: &str, html: &str) -> ParsedPage {
 
     let matches: Vec<regex::Match> = EMAIL_RE.find_iter(&normalized).collect();
     for (index, matched) in matches.iter().enumerate() {
-        let cleaned = clean_email(matched.as_str());
-        if !is_valid_email_syntax(&cleaned) {
+        let cleaned = found_email(matched.as_str());
+        if !usable_email(&cleaned) {
             continue;
         }
         let key = email_comparison_key(&cleaned);
@@ -549,25 +563,23 @@ pub(crate) fn parse_page(base_url: &str, html: &str) -> ParsedPage {
         let Some(full) = captures.get(0) else {
             continue;
         };
-        let cleaned = clean_email(&decode_html_entities(&captures[1]));
-        if !is_valid_email_syntax(&cleaned) {
-            continue;
+        for cleaned in mailto_recipients(&captures[1]) {
+            if !usable_email(&cleaned) || !seen.insert(email_comparison_key(&cleaned)) {
+                continue;
+            }
+            emails.push(EmailHit {
+                email: cleaned,
+                context: context_from_html(html, full.start(), full.end()),
+            });
         }
-        let key = email_comparison_key(&cleaned);
-        if !seen.insert(key) {
-            continue;
-        }
-        emails.push(EmailHit {
-            email: cleaned,
-            context: context_from_html(html, full.start(), full.end()),
-        });
     }
 
     for captures in CFEMAIL_RE.captures_iter(html) {
         let (Some(full), Some(cleaned)) = (captures.get(0), decode_cfemail(&captures[1])) else {
             continue;
         };
-        if is_valid_email_syntax(&cleaned) && seen.insert(email_comparison_key(&cleaned)) {
+        let cleaned = found_email(&cleaned);
+        if usable_email(&cleaned) && seen.insert(email_comparison_key(&cleaned)) {
             emails.push(EmailHit {
                 email: cleaned,
                 context: context_from_html(html, full.start(), full.end()),
@@ -622,6 +634,108 @@ pub(crate) fn parse_page(base_url: &str, html: &str) -> ParsedPage {
     }
 }
 
+fn found_email(raw: &str) -> String {
+    clean_email(raw.trim()).to_lowercase()
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let decoded = (bytes[index] == b'%')
+            .then(|| raw.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match decoded {
+            Some(byte) => {
+                out.push(byte);
+                index += 3;
+            }
+            None => {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn mailto_recipients(raw: &str) -> Vec<String> {
+    let decoded = percent_decode(&decode_html_entities(&decode_entities_fixpoint(raw)));
+    decoded
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split([',', ';'])
+        .map(found_email)
+        .filter(|email| !email.is_empty())
+        .collect()
+}
+
+const FILE_SUFFIXES: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "avif", "bmp", "ico", "css", "js", "json", "pdf",
+    "mp4", "webm", "woff", "woff2",
+];
+
+const PLACEHOLDER_DOMAINS: &[&str] = &[
+    "example.com",
+    "example.org",
+    "example.net",
+    "example.it",
+    "esempio.it",
+    "esempio.com",
+    "dominio.it",
+    "dominio.com",
+    "tuodominio.it",
+    "tuodominio.com",
+    "domain.com",
+    "yourdomain.com",
+    "mydomain.com",
+    "email.com",
+    "sentry.io",
+    "sentry.wixpress.com",
+    "sentry-next.wixpress.com",
+];
+
+const PLACEHOLDER_LOCALS: &[&str] = &[
+    "nome.cognome",
+    "nomecognome",
+    "nome",
+    "tuonome",
+    "tuaemail",
+    "tua.email",
+    "tuamail",
+    "tuoindirizzo",
+    "indirizzo",
+    "yourname",
+    "youremail",
+    "your.email",
+    "yourmail",
+    "your.name",
+    "firstname.lastname",
+    "name.surname",
+    "xxx",
+    "xxxx",
+    "xxxxx",
+];
+
+fn is_placeholder_email(email: &str) -> bool {
+    let Some((local, domain)) = email.rsplit_once('@') else {
+        return true;
+    };
+    let suffix = domain.rsplit('.').next().unwrap_or_default();
+    FILE_SUFFIXES.contains(&suffix)
+        || PLACEHOLDER_LOCALS.contains(&local)
+        || PLACEHOLDER_DOMAINS.iter().any(|placeholder| {
+            domain == *placeholder || domain.ends_with(&format!(".{placeholder}"))
+        })
+}
+
+fn usable_email(email: &str) -> bool {
+    is_valid_email_syntax(email) && !is_placeholder_email(email)
+}
+
 fn decode_cfemail(hex: &str) -> Option<String> {
     let bytes: Vec<u8> = (0..hex.len() / 2)
         .map(|index| u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok())
@@ -642,12 +756,12 @@ fn push_protected_email(
     start: usize,
     end: usize,
 ) {
-    let email = clean_email(&format!(
+    let email = found_email(&format!(
         "{}@{}",
         decode_html_entities(local),
         decode_html_entities(domain)
     ));
-    if is_valid_email_syntax(&email) && seen.insert(email_comparison_key(&email)) {
+    if usable_email(&email) && seen.insert(email_comparison_key(&email)) {
         emails.push(EmailHit {
             email,
             context: context_from_html(html, start, end),
@@ -906,6 +1020,16 @@ fn sent<T>(result: &Result<T, crate::contextdev::ContextError>) -> bool {
     )
 }
 
+fn page_credits(
+    result: &Result<crate::contextdev::ScrapedPage, crate::contextdev::ContextError>,
+) -> u64 {
+    match result {
+        Ok(page) => page.credits,
+        Err(crate::contextdev::ContextError::NotFound) => 1,
+        Err(_) => 0,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageFailure {
     Continue,
@@ -925,6 +1049,8 @@ fn page_failure_action(error: &crate::contextdev::ContextError, stopped: bool) -
         | crate::contextdev::ContextError::Transient(_)
         | crate::contextdev::ContextError::RateLimited(_)
         | crate::contextdev::ContextError::UsageExceeded
+        | crate::contextdev::ContextError::NoAccount
+        | crate::contextdev::ContextError::FreeLimitReached
         | crate::contextdev::ContextError::BudgetReached => PageFailure::RetryLater,
         _ => PageFailure::Continue,
     }
@@ -976,6 +1102,7 @@ async fn map_site(
     state.crawl.credits += u64::from(sent(&result));
     match result {
         Ok(urls) => urls,
+        Err(error) if error.is_spend_stop() && !settings.stopped() => Vec::new(),
         Err(error) => {
             state
                 .crawl
@@ -994,7 +1121,7 @@ async fn read_page(settings: &CrawlSettings<'_>, state: &mut HostState, url: &st
     state.visited.insert(url.to_owned());
     state.last_page_new = false;
     let result = settings.context.scrape_html(url).await;
-    state.crawl.credits += u64::from(sent(&result));
+    state.crawl.credits += page_credits(&result);
     match result {
         Ok(page) => {
             let pdfs = ingest_page(state, page.final_url, page.content, VIA);
@@ -1032,7 +1159,7 @@ async fn read_role_pdfs(settings: &CrawlSettings<'_>, state: &mut HostState) {
             continue;
         }
         let result = settings.context.scrape_markdown(&url).await;
-        state.crawl.credits += u64::from(sent(&result));
+        state.crawl.credits += page_credits(&result);
         match result {
             Ok(page) => {
                 state.pdf_count += 1;
@@ -1146,7 +1273,7 @@ pub(crate) async fn crawl_host(
         return state.crawl;
     }
     let mut home = settings.context.scrape_html(&seed).await;
-    state.crawl.credits += u64::from(sent(&home));
+    state.crawl.credits += page_credits(&home);
     if let (Err(error), Some(rest)) = (&home, seed.strip_prefix("https://"))
         && error.is_access_error()
         && !settings.stopped()
@@ -1155,7 +1282,7 @@ pub(crate) async fn crawl_host(
             .context
             .scrape_html(&format!("http://{rest}"))
             .await;
-        state.crawl.credits += u64::from(sent(&plain));
+        state.crawl.credits += page_credits(&plain);
         if plain.is_ok() {
             home = plain;
         }
@@ -2013,7 +2140,8 @@ mod tests {
     #[test]
     fn discovery_stopped_page_failure_keeps_the_host_pending() {
         use crate::contextdev::ContextError;
-        let context = crate::contextdev::ContextDev::new("test-key".to_owned(), 1, None).unwrap();
+        let context =
+            crate::contextdev::ContextDev::with_key("test-key".to_owned(), 1, None).unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(true);
         let settings = CrawlSettings {
             context: &context,
@@ -2159,5 +2287,32 @@ mod tests {
         );
         assert_eq!(decode_entities_fixpoint("a?b=1&amp;c=2"), "a?b=1&c=2");
         assert_eq!(decode_entities_fixpoint("plain"), "plain");
+    }
+
+    #[test]
+    fn discovery_email_extraction_handles_mailto_lists_placeholders_and_invisible_characters() {
+        let html = concat!(
+            r#"<p>Scrivi a Segreteria&#8203;@Pro&shy;Loco-Esempio.IT oppure "#,
+            r#"<a href="mailto:Presidenza%40proloco-esempio.it,%20tesoriere@proloco-esempio.it?subject=Ciao">noi</a>. "#,
+            r#"Modulo: nome.cognome@gmail.com, info@example.com, logo@2x.png, "#,
+            r#"<a href="mailto:info@dominio.it">info@dominio.it</a></p>"#,
+            r#"<script>var dsn = "abc123@o1.ingest.sentry.io";</script>"#
+        );
+        let parsed = parse_page("https://proloco-esempio.it/", html);
+        let found: Vec<&str> = parsed.emails.iter().map(|hit| hit.email.as_str()).collect();
+        assert_eq!(
+            found,
+            [
+                "segreteria@proloco-esempio.it",
+                "presidenza@proloco-esempio.it",
+                "tesoriere@proloco-esempio.it",
+            ]
+        );
+        assert_eq!(
+            mailto_recipients("a%40b.it;%20c@d.it?cc=e@f.it"),
+            ["a@b.it", "c@d.it"]
+        );
+        assert!(is_placeholder_email("x@o12.ingest.sentry.io"));
+        assert!(!is_placeholder_email("info@email.it"));
     }
 }

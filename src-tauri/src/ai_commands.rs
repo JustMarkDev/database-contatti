@@ -130,7 +130,7 @@ pub(crate) async fn prepare_selection(
             let (app_check, selection_check) = (app.clone(), selection.clone());
             crate::database::blocking(move || {
                 let db = open_db(&app_check)?;
-                crate::ai_registry::build_typesafe_client(&db, &selection_check, 60).map(|_| ())
+                crate::ai_registry::build_subq_client(&db, &selection_check, 60).map(|_| ())
             })
             .await?;
             let mut escalation = crate::ai_selection::ProviderSelection {
@@ -214,7 +214,7 @@ fn create_ai_run(
         let prompt_version = if request.mode == "geography" {
             "geography-v2"
         } else if provider == crate::ai_selection::PROVIDER_CASCADE {
-            "cascade-jev-v1"
+            "cascade-snap-v1"
         } else {
             "taxonomy-v8-batch"
         };
@@ -261,7 +261,7 @@ pub(crate) async fn start_ai_classification(
         let selection = request.selection.clone();
         crate::database::blocking(move || {
             let db = open_db(&app)?;
-            crate::ai_registry::build_typesafe_client(&db, &selection, 60).map(|_| ())
+            crate::ai_registry::build_subq_client(&db, &selection, 60).map(|_| ())
         })
         .await?;
     } else {

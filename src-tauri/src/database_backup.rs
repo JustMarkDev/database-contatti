@@ -91,8 +91,9 @@ fn operation_in_progress(db: &Connection) -> Result<Option<&'static str>, String
     Ok(None)
 }
 
-const SECRET_SETTINGS: [&str; 2] = [
-    crate::ai_typesafe::TYPESAFE_SETTINGS_KEY,
+const SECRET_SETTINGS: [&str; 3] = [
+    crate::ai_subq::SUBQ_SETTINGS_KEY,
+    crate::ai_subq::LEGACY_TYPESAFE_SETTINGS_KEY,
     crate::contextdev::SETTINGS_KEY,
 ];
 
@@ -433,7 +434,14 @@ mod tests {
                 .unwrap()
                 .execute(
                     "INSERT INTO app_settings(key,value,updated_at) VALUES(?1,?2,1)",
-                    rusqlite::params![crate::ai_typesafe::TYPESAFE_SETTINGS_KEY, key],
+                    rusqlite::params![crate::ai_subq::SUBQ_SETTINGS_KEY, key],
+                )
+                .unwrap();
+            Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "INSERT INTO app_settings(key,value,updated_at) VALUES(?1,?2,1)",
+                    rusqlite::params![crate::ai_subq::LEGACY_TYPESAFE_SETTINGS_KEY, key],
                 )
                 .unwrap();
         }
@@ -443,8 +451,11 @@ mod tests {
         let in_backup: i64 = Connection::open(&backup)
             .unwrap()
             .query_row(
-                "SELECT COUNT(*) FROM app_settings WHERE key=?1",
-                [crate::ai_typesafe::TYPESAFE_SETTINGS_KEY],
+                "SELECT COUNT(*) FROM app_settings WHERE key IN (?1, ?2)",
+                [
+                    crate::ai_subq::SUBQ_SETTINGS_KEY,
+                    crate::ai_subq::LEGACY_TYPESAFE_SETTINGS_KEY,
+                ],
                 |r| r.get(0),
             )
             .unwrap();
@@ -455,7 +466,7 @@ mod tests {
             .unwrap()
             .query_row(
                 "SELECT value FROM app_settings WHERE key=?1",
-                [crate::ai_typesafe::TYPESAFE_SETTINGS_KEY],
+                [crate::ai_subq::SUBQ_SETTINGS_KEY],
                 |r| r.get(0),
             )
             .unwrap();

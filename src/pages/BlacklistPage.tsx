@@ -198,15 +198,10 @@ export function BlacklistPage({
           <div>
             <h1>Blacklist</h1>
             <p className="topbar-description">
-              Indirizzi che non devono mai essere contattati. Aggiungerli rimuove subito i contatti
-              corrispondenti e li esclude da ogni export.
+              Mai contattati: esclusi da Contatti e dagli export.
             </p>
           </div>
           <div className="header-metrics">
-            <div>
-              <span>In blacklist</span>
-              <strong>{count.toLocaleString("it-IT")}</strong>
-            </div>
             <Button onClick={importFiles} disabled={busy}>
               <Icon name="upload" size={16} className="size-4" />
               Importa blacklist
@@ -216,7 +211,9 @@ export function BlacklistPage({
       </div>
       <Card className="island-section blacklist-panel">
         <CardHeader className="section-heading section-heading-row">
-          <h2>Indirizzi esclusi</h2>
+          <h2 aria-live="polite">
+            Indirizzi esclusi <span className="text-faint">{count.toLocaleString("it-IT")}</span>
+          </h2>
           <div className="actions-row">
             <Tooltip>
               <TooltipTrigger
@@ -225,9 +222,7 @@ export function BlacklistPage({
                 <Icon name="download" size={16} className="size-4 text-faint" />
                 Esporta email
               </TooltipTrigger>
-              <TooltipContent>
-                Esporta solo gli indirizzi email filtrati della blacklist.
-              </TooltipContent>
+              <TooltipContent>Esporta solo gli indirizzi filtrati.</TooltipContent>
             </Tooltip>
             <Tooltip>
               <TooltipTrigger
@@ -236,7 +231,7 @@ export function BlacklistPage({
                 <Icon name="download" size={16} className="size-4 text-faint" />
                 Esporta tutto
               </TooltipTrigger>
-              <TooltipContent>Esporta tutti i dati filtrati della blacklist.</TooltipContent>
+              <TooltipContent>Esporta indirizzi, date e note filtrati.</TooltipContent>
             </Tooltip>
           </div>
         </CardHeader>
@@ -256,7 +251,7 @@ export function BlacklistPage({
                 type="email"
                 value={newEmail}
                 onChange={(e) => setNewEmail(e.currentTarget.value)}
-                placeholder="Aggiungi un'email alla blacklist (es. info@esempio.it)…"
+                placeholder="Aggiungi un'email…"
                 disabled={adding || busy}
               />
               <Button type="submit" variant="outline" disabled={!newEmail.trim() || adding || busy}>
@@ -310,7 +305,7 @@ export function BlacklistPage({
           <div className="table-toolbar">
             <span>
               {total
-                ? `${offset + 1}–${Math.min(offset + entries.length, total)} di ${total}`
+                ? `${offset + 1}–${Math.min(offset + entries.length, total)} di ${total.toLocaleString("it-IT")}`
                 : "Nessun risultato"}
             </span>
             <div className="actions-row">

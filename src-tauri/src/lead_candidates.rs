@@ -32,6 +32,7 @@ pub(crate) struct DiscoveryReport {
     pub(crate) accepted: usize,
     pub(crate) to_verify: usize,
     pub(crate) credits: u64,
+    pub(crate) free_reads: u64,
 }
 
 pub(crate) struct KnownSites(HashSet<String>);
@@ -94,7 +95,7 @@ fn deterministic(
     ))
 }
 
-fn jev_context(candidate: &Candidate) -> String {
+fn snap_context(candidate: &Candidate) -> String {
     let mut fields = serde_json::Map::new();
     fields.insert("Sito Web".to_owned(), candidate.url.clone().into());
     for (key, value) in [
@@ -111,7 +112,7 @@ fn jev_context(candidate: &Candidate) -> String {
     serde_json::json!([{ "source_id": "lead_discovery", "fields": fields }]).to_string()
 }
 
-async fn jev_decisions(
+async fn snap_decisions(
     app: &tauri::AppHandle,
     pending: &[(usize, &Candidate)],
 ) -> Result<Option<HashMap<usize, (String, Option<String>)>>, String> {
@@ -123,7 +124,7 @@ async fn jev_decisions(
         move || {
             let db = open_db(&app)?;
             let selection = crate::ai_selection::ProviderSelection::default();
-            let Ok(client) = crate::ai_registry::build_typesafe_client(&db, &selection, 120) else {
+            let Ok(client) = crate::ai_registry::build_subq_client(&db, &selection, 120) else {
                 return Ok(None);
             };
             let taxonomy = crate::taxonomy::load_active_taxonomy(&db)?;
@@ -145,14 +146,14 @@ async fn jev_decisions(
         .map(|(index, candidate)| crate::ai_batch::BatchContactItem {
             id: index.to_string(),
             country: "IT".to_owned(),
-            source_context: jev_context(candidate),
+            source_context: snap_context(candidate),
             previous_errors: Vec::new(),
             current_category: candidate.hint.clone(),
         })
         .collect();
-    let judged = crate::ai_cascade::jev_classify(&client, items, &taxonomy, &names, policy)
+    let judged = crate::ai_cascade::snap_classify(&client, items, &taxonomy, &names, policy)
         .await
-        .map_err(|error| format!("Jev: {}", error.message))?;
+        .map_err(|error| format!("SubQ Snap: {}", error.message))?;
     let display = |key: (String, Option<String>, String)| names.get(&key).cloned().unwrap_or(key.2);
     Ok(Some(
         judged
@@ -230,7 +231,7 @@ pub(crate) async fn accept_candidates(
         .filter(|(index, _)| decisions[*index].is_none())
         .map(|(index, (candidate, _))| (index, candidate))
         .collect();
-    if let Some(judged) = jev_decisions(app, &undecided).await? {
+    if let Some(judged) = snap_decisions(app, &undecided).await? {
         for (index, decision) in judged {
             decisions[index] = Some(decision);
         }
@@ -294,8 +295,8 @@ pub(crate) fn record_discovery(
     )?;
     finish_run(db, &run_id, "completed", 0, 0, errors)?;
     db.execute(
-        "UPDATE search_runs SET credits_used=?2 WHERE id=?1",
-        params![run_id, report.credits as i64],
+        "UPDATE search_runs SET credits_used=?2, keyless_requests=?3 WHERE id=?1",
+        params![run_id, report.credits as i64, report.free_reads as i64],
     )
     .map(|_| ())
     .map_err(|error| error.to_string())
@@ -355,7 +356,8 @@ pub(crate) async fn discover_by_search(
         return Err("Scrivi cosa cercare o scegli sottocategoria e regione.".to_owned());
     }
     let _job = crate::lead_crawl::start_job()?;
-    let context = crate::lead_crawl::open_context(&app, request.max_credits).await?;
+    let context =
+        crate::lead_crawl::open_context(&app, request.max_credits, &["search-sites"]).await?;
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
     for query in &queries {
@@ -380,6 +382,8 @@ pub(crate) async fn discover_by_search(
     }
     let mut report = accept_candidates(&app, CHANNEL_SEARCH, candidates).await?;
     report.credits = context.credits_used();
+    report.free_reads = context.keyless_used();
+    crate::lead_crawl::close_context(&app, &context, None).await?;
     let errors = std::sync::Arc::new(errors);
     crate::database::blocking_patient(move || {
         record_discovery(&*open_db(&app)?, CHANNEL_SEARCH, &report, &errors)
@@ -504,7 +508,8 @@ pub(crate) async fn discover_by_maps(
         return Err("Scrivi cosa cercare o scegli sottocategoria e regione.".to_owned());
     }
     let _job = crate::lead_crawl::start_job()?;
-    let context = crate::lead_crawl::open_context(&app, request.max_credits).await?;
+    let context =
+        crate::lead_crawl::open_context(&app, request.max_credits, &["search-maps"]).await?;
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
     for query in &queries {
@@ -536,6 +541,8 @@ pub(crate) async fn discover_by_maps(
     }
     let mut report = accept_candidates(&app, CHANNEL_MAPS, candidates).await?;
     report.credits = context.credits_used();
+    report.free_reads = context.keyless_used();
+    crate::lead_crawl::close_context(&app, &context, None).await?;
     let errors = std::sync::Arc::new(errors);
     crate::database::blocking_patient(move || {
         record_discovery(&*open_db(&app)?, CHANNEL_MAPS, &report, &errors)

@@ -1,7 +1,7 @@
 use crate::ai_opencode::OpenCodeProvider;
 use crate::ai_provider::InferenceProvider;
 use crate::ai_selection::{PROVIDER_OPENCODE, ProviderSelection};
-use crate::ai_typesafe::{TYPESAFE_SETTINGS_KEY, TypeSafeClient, resolve_api_key};
+use crate::ai_subq::{SUBQ_SETTINGS_KEY, SubqClient, resolve_api_key};
 use rusqlite::{Connection, params};
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,17 +58,16 @@ pub(crate) fn build_generative_provider_with_effort(
     }
 }
 
-pub(crate) fn build_typesafe_client(
+pub(crate) fn build_subq_client(
     db: &Connection,
     selection: &ProviderSelection,
     timeout_seconds: u64,
-) -> Result<TypeSafeClient, String> {
-    let key = resolve_api_key(load_setting(db, TYPESAFE_SETTINGS_KEY)?).ok_or_else(|| {
-        "Chiave API TypeSafe mancante (impostazioni o TYPESAFE_API_KEY)".to_owned()
-    })?;
-    Ok(TypeSafeClient::new(
+) -> Result<SubqClient, String> {
+    let key = resolve_api_key(load_setting(db, SUBQ_SETTINGS_KEY)?)
+        .ok_or_else(|| "Chiave API SubQ mancante (impostazioni o SUBQ_API_KEY)".to_owned())?;
+    Ok(SubqClient::new(
         key,
-        selection.jev_model.clone(),
+        selection.decision_model.clone(),
         Duration::from_secs(timeout_seconds.max(60)),
     ))
 }

@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
 BASE_URL="${ARDIA_E2E_URL:-http://localhost:1420}"
+export AGENT_BROWSER_SESSION="${AGENT_BROWSER_SESSION:-database-contatti-e2e}"
 DEV_LOG="${TMPDIR:-/tmp}/database-contatti-e2e-dev.log"
 SERVER_PID=""
 
@@ -51,6 +52,7 @@ if ! curl -fsS "$BASE_URL" >/dev/null 2>&1; then
 fi
 
 ardia browse open "$BASE_URL"
+ardia browse set viewport 1440 900 >/dev/null 2>&1 || true
 
 for script in contacts-list.mjs search.mjs import-dialog.mjs; do
   echo "— e2e/ardia/$script"

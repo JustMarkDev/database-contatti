@@ -82,9 +82,9 @@ fn cascade_or_provider_usage(
     let mut usage = serde_json::Map::new();
     if let Ok((raw, _)) = call_res
         && let Ok(envelope) = serde_json::from_str::<serde_json::Value>(raw)
-        && let Some(jev) = envelope.pointer("/cascade/jev_usage")
+        && let Some(snap) = envelope.pointer("/cascade/snap_usage")
     {
-        usage.insert("jev".to_owned(), jev.clone());
+        usage.insert("snap".to_owned(), snap.clone());
     }
     if let Some(generative) = provider.take_last_usage() {
         usage.insert("muse".to_owned(), generative);
@@ -106,7 +106,7 @@ struct BatchedRun<'a> {
 async fn process_ai_run_provider_batched(
     app: &tauri::AppHandle,
     provider: Arc<dyn InferenceProvider>,
-    typesafe: Option<crate::ai_typesafe::TypeSafeClient>,
+    subq: Option<crate::ai_subq::SubqClient>,
     selection: &crate::ai_selection::ProviderSelection,
     display_names: &std::collections::HashMap<(String, Option<String>, String), String>,
     report: &mut AiEnrichmentReport,
@@ -118,7 +118,7 @@ async fn process_ai_run_provider_batched(
         run_id,
         total,
     } = run;
-    const BATCH_SIZE: usize = crate::ai_typesafe::JEV_CONTACT_BATCH;
+    const BATCH_SIZE: usize = 32;
     const WORKERS: usize = 1;
     const MAX_BATCH_INPUT_BYTES: usize = 512 * 1024;
     const MAX_AUTO_LIMIT_WAITS: u32 = 24;
@@ -392,7 +392,7 @@ async fn process_ai_run_provider_batched(
 
         let batch_futures = dispatched_batches.into_iter().map(|(batch_id, chunk)| {
             let provider = provider.clone();
-            let typesafe = typesafe.clone();
+            let subq = subq.clone();
             let selection = selection.clone();
             let display_names = display_names.clone();
             let taxonomy = taxonomy_ver.categories.clone();
@@ -410,9 +410,9 @@ async fn process_ai_run_provider_batched(
                         current_category: Some(item.contact.category.clone()),
                     })
                     .collect();
-                let call_res = if let Some(typesafe) = typesafe.as_ref() {
+                let call_res = if let Some(subq) = subq.as_ref() {
                     crate::ai_cascade::call_cascade_batch_unified(
-                        typesafe,
+                        subq,
                         provider.as_ref(),
                         &batch_items,
                         &it_gaz,
@@ -537,7 +537,7 @@ async fn process_ai_run_provider_batched(
                                     "provider": source.unwrap_or(provider.provider_id()),
                                     "batch_size": BATCH_SIZE,
                                     "effort": match source {
-                                        Some("jev") => "n/a",
+                                        Some("jev" | "snap") => "n/a",
                                         Some("muse-minimal") => selection
                                             .generative_effort()
                                             .unwrap_or("minimal"),
@@ -655,7 +655,7 @@ async fn process_ai_run_provider_batched(
                             ProviderLimitAction::Paused => return Ok(report.clone()),
                         }
                     }
-                    if typesafe.is_some() {
+                    if subq.is_some() {
                         return Err(err.message.clone());
                     }
                     for item in chunk {
@@ -846,7 +846,7 @@ async fn process_ai_run_provider_batched(
         let retry_futures = dispatched_batches.into_iter().map(|(batch_id, chunk)| {
             let provider = provider.clone();
             let cascade_high = cascade_high.clone();
-            let typesafe = typesafe.clone();
+            let subq = subq.clone();
             let selection = selection.clone();
             let display_names = display_names.clone();
             let taxonomy = taxonomy_ver.categories.clone();
@@ -874,9 +874,9 @@ async fn process_ai_run_provider_batched(
                         &labels,
                     )
                     .await
-                } else if let Some(typesafe) = typesafe.as_ref() {
+                } else if let Some(subq) = subq.as_ref() {
                     crate::ai_cascade::call_cascade_batch_unified(
-                        typesafe,
+                        subq,
                         provider.as_ref(),
                         &batch_items,
                         &it_gaz,
@@ -1033,7 +1033,7 @@ async fn process_ai_run_provider_batched(
                                     "provider": source.unwrap_or(usage_provider.provider_id()),
                                     "batch_size": BATCH_SIZE,
                                     "effort": match source {
-                                        Some("jev") => "n/a",
+                                        Some("jev" | "snap") => "n/a",
                                         Some("muse-minimal") => selection
                                             .generative_effort()
                                             .unwrap_or("minimal"),
@@ -1237,7 +1237,7 @@ async fn process_ai_run_provider_batched(
         return Box::pin(process_ai_run_provider_batched(
             app,
             provider,
-            typesafe,
+            subq,
             selection,
             display_names,
             report,
@@ -1310,9 +1310,9 @@ pub(crate) async fn process_ai_run(
 ) -> Result<AiEnrichmentReport, String> {
     let selection = request.selection.clone().normalize()?;
     let provider = crate::ai_registry::build_generative_provider(&selection)?;
-    let typesafe = if selection.provider == crate::ai_selection::PROVIDER_CASCADE {
+    let subq = if selection.provider == crate::ai_selection::PROVIDER_CASCADE {
         let db = open_db(&app)?;
-        Some(crate::ai_registry::build_typesafe_client(
+        Some(crate::ai_registry::build_subq_client(
             &db,
             &selection,
             request.timeout_seconds,
@@ -1369,7 +1369,7 @@ pub(crate) async fn process_ai_run(
     process_ai_run_provider_batched(
         &app,
         provider,
-        typesafe,
+        subq,
         &selection,
         &display_names,
         &mut report,

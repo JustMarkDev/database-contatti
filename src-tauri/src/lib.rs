@@ -769,14 +769,17 @@ mod ai_provider;
 mod ai_registry;
 pub mod ai_runs;
 pub mod ai_selection;
-pub(crate) mod ai_typesafe;
+pub(crate) mod ai_subq;
 pub mod benchmark;
+#[cfg(test)]
+pub mod benchmark_extended;
 pub mod blacklist;
 pub mod candidates;
 mod classification_benchmarks;
 mod classification_core;
 pub mod contacts;
 mod contextdev;
+mod contextdev_monitors;
 pub mod database;
 pub mod database_backup;
 pub mod deterministic_rules;
@@ -813,6 +816,8 @@ mod benchmark_tests;
 mod cascade_live_benchmark;
 #[cfg(test)]
 mod property_tests;
+#[cfg(test)]
+mod snap_tuning_benchmark;
 #[cfg(test)]
 mod tests_corpus;
 #[cfg(test)]
@@ -896,6 +901,11 @@ pub fn run() {
             contextdev::set_contextdev_settings,
             contextdev::get_contextdev_api_key,
             contextdev::set_contextdev_api_key,
+            contextdev::get_contextdev_usage_history,
+            contextdev_monitors::get_contextdev_monitors,
+            contextdev_monitors::sync_contextdev_monitors,
+            contextdev_monitors::set_contextdev_monitor,
+            contextdev_monitors::read_monitor_updates,
             imports::get_filter_options,
             imports::refresh_dashboard,
             imports::delete_contact,
@@ -927,9 +937,9 @@ pub fn run() {
             classification_benchmarks::resume_classification_benchmark,
             classification_benchmarks::cancel_classification_benchmark,
             ai_opencode::detect_opencode,
-            ai_typesafe::detect_typesafe,
-            ai_typesafe::get_typesafe_api_key,
-            ai_typesafe::set_typesafe_api_key,
+            ai_subq::detect_subq,
+            ai_subq::get_subq_api_key,
+            ai_subq::set_subq_api_key,
             deterministic_rules::list_deterministic_catalogs,
             deterministic_rules::activate_deterministic_catalog,
             ai_runs::list_classification_reviews,

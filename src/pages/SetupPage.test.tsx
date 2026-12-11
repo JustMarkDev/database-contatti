@@ -5,18 +5,18 @@ import { SetupPage } from "./SetupPage";
 
 const {
   detectOpencode,
-  detectTypesafe,
-  getTypesafeApiKey,
-  setTypesafeApiKey,
+  detectSubq,
+  getSubqApiKey,
+  setSubqApiKey,
   getContextdevApiKey,
   setContextdevApiKey,
   openExternal,
   onNavigate,
 } = vi.hoisted(() => ({
   detectOpencode: vi.fn(),
-  detectTypesafe: vi.fn(),
-  getTypesafeApiKey: vi.fn(),
-  setTypesafeApiKey: vi.fn(),
+  detectSubq: vi.fn(),
+  getSubqApiKey: vi.fn(),
+  setSubqApiKey: vi.fn(),
   getContextdevApiKey: vi.fn(),
   setContextdevApiKey: vi.fn(),
   openExternal: vi.fn(() => Promise.resolve()),
@@ -25,9 +25,9 @@ const {
 
 vi.mock("../api/ai", () => ({
   detectOpencode,
-  detectTypesafe,
-  getTypesafeApiKey,
-  setTypesafeApiKey,
+  detectSubq,
+  getSubqApiKey,
+  setSubqApiKey,
 }));
 vi.mock("../api/search", () => ({
   getContextdevApiKey,
@@ -61,33 +61,33 @@ function key(configured: boolean) {
 beforeEach(() => {
   vi.clearAllMocks();
   detectOpencode.mockResolvedValue(status());
-  detectTypesafe.mockResolvedValue({
+  detectSubq.mockResolvedValue({
     available: false,
     configured: false,
-    model: "jev",
+    model: "subq-snap-1.3",
     error: null,
   });
-  getTypesafeApiKey.mockResolvedValue(key(false));
+  getSubqApiKey.mockResolvedValue(key(false));
   getContextdevApiKey.mockResolvedValue(key(false));
-  setTypesafeApiKey.mockResolvedValue(key(true));
+  setSubqApiKey.mockResolvedValue(key(true));
   setContextdevApiKey.mockResolvedValue(key(true));
 });
 
 afterEach(cleanup);
 
 describe("SetupPage", () => {
-  it("saves the TypeSafe key and moves to the OpenCode step", async () => {
+  it("saves the SubQ key and moves to the OpenCode step", async () => {
     render(<SetupPage active={true} onNavigate={onNavigate} />);
-    const input = await screen.findByLabelText("Chiave API TypeSafe");
-    await userEvent.type(input, "jev_test_key");
+    const input = await screen.findByLabelText("Chiave API SubQ");
+    await userEvent.type(input, "subq_test_key");
     await userEvent.click(screen.getByRole("button", { name: "Salva e continua" }));
-    await waitFor(() => expect(setTypesafeApiKey).toHaveBeenCalledWith("jev_test_key"));
+    await waitFor(() => expect(setSubqApiKey).toHaveBeenCalledWith("subq_test_key"));
     expect(await screen.findByText("Passo 2 di 3")).toBeInTheDocument();
   });
 
   it("opens the official OpenCode installation page", async () => {
     render(<SetupPage active={true} onNavigate={onNavigate} />);
-    await screen.findByLabelText("Chiave API TypeSafe");
+    await screen.findByLabelText("Chiave API SubQ");
     await userEvent.click(screen.getByRole("button", { name: "Salta per ora" }));
     expect(await screen.findByText("Passo 2 di 3")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Apri l'installazione" }));
@@ -104,17 +104,26 @@ describe("SetupPage", () => {
         models: [{ id: "opencode/big-pickle-free", variants: [] }],
       }),
     );
-    detectTypesafe.mockResolvedValue({
+    detectSubq.mockResolvedValue({
       available: true,
       configured: true,
-      model: "jev",
+      model: "subq-snap-1.3",
       error: null,
     });
-    getTypesafeApiKey.mockResolvedValue(key(true));
+    getSubqApiKey.mockResolvedValue(key(true));
     getContextdevApiKey.mockResolvedValue(key(true));
     render(<SetupPage active={true} onNavigate={onNavigate} />);
     expect(await screen.findByText("Puoi iniziare")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Apri Cerca lead" }));
     expect(onNavigate).toHaveBeenCalledWith("search");
+  });
+
+  it("lets the context.dev step continue with free reads", async () => {
+    detectOpencode.mockResolvedValue(status({ available: true, installed: true }));
+    getSubqApiKey.mockResolvedValue(key(true));
+    render(<SetupPage active={true} onNavigate={onNavigate} />);
+    expect(await screen.findByText(/200 letture gratuite al giorno/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Continua senza chiave" }));
+    expect(await screen.findByText("Puoi iniziare")).toBeInTheDocument();
   });
 });

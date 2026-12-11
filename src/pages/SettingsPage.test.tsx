@@ -14,9 +14,9 @@ vi.mock("../platform", () => ({
 
 vi.mock("../api/ai", () => ({
   detectOpencode: vi.fn(() => Promise.resolve(null)),
-  detectTypesafe: vi.fn(() => Promise.resolve(null)),
-  getTypesafeApiKey: vi.fn(() => Promise.resolve(null)),
-  setTypesafeApiKey: vi.fn(),
+  detectSubq: vi.fn(() => Promise.resolve(null)),
+  getSubqApiKey: vi.fn(() => Promise.resolve(null)),
+  setSubqApiKey: vi.fn(),
 }));
 vi.mock("../api/backup", () => ({
   exportDatabaseBackup: vi.fn(),
@@ -29,6 +29,7 @@ vi.mock("../api/contacts", () => ({
 }));
 vi.mock("../api/search", () => ({
   getContextdevApiKey: vi.fn(() => Promise.resolve(null)),
+  getContextdevUsageHistory: vi.fn(() => Promise.resolve(null)),
   getContextdevSettings: vi.fn(() => Promise.resolve(null)),
   getContextdevUsage: vi.fn(() => Promise.resolve(null)),
   setContextdevApiKey: vi.fn(),

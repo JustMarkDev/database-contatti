@@ -93,6 +93,7 @@ const MIGRATION_NAMES: [&str; LATEST_SCHEMA_VERSION as usize] = [
     "directory-crawl-state",
     "directory-cursor-completed-at",
     "contact-campaign-taxonomy",
+    "contextdev-keyless-and-monitors",
 ];
 
 pub(crate) fn run_ordered_migrations(db: &Connection, fail_at: Option<i64>) -> Result<(), String> {
@@ -263,6 +264,7 @@ fn apply_migration(db: &Connection, version: i64) -> Result<(), String> {
         74 => migrate_directory_crawl_state(db),
         75 => migrate_directory_cursor_completed_at(db),
         76 => migrate_contact_campaign_taxonomy(db),
+        77 => migrate_contextdev_keyless_and_monitors(db),
         _ => Err(format!("unknown migration {version}")),
     }
 }
@@ -292,7 +294,7 @@ pub(crate) fn setup_schema(db: &Connection) -> Result<(), String> {
     run_ordered_migrations(db, None)
 }
 
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 76;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 77;
 
 pub(crate) const ACTIVE_TAXONOMY_VERSION: &str = "taxonomy-v1";
 

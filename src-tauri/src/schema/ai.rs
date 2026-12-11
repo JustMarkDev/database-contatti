@@ -705,8 +705,8 @@ fn repair_free_text_geography(db: &Connection) -> Result<(), String> {
         if suspect_town.is_none() && suspect_province.is_none() {
             continue;
         }
-        let strict = crate::ai_typesafe::extract_place_candidates(
-            &crate::ai_typesafe::place_evidence_context(
+        let strict = crate::ai_subq::extract_place_candidates(
+            &crate::ai_subq::place_evidence_context(
                 &email,
                 denomination.as_deref(),
                 source_url.as_deref(),
@@ -974,6 +974,38 @@ pub(crate) fn migrate_contextdev_credits(db: &Connection) -> Result<(), String> 
             .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+pub(crate) fn migrate_contextdev_keyless_and_monitors(db: &Connection) -> Result<(), String> {
+    if !table_columns(db, "search_runs")?
+        .iter()
+        .any(|column| column == "keyless_requests")
+    {
+        db.execute(
+            "ALTER TABLE search_runs ADD COLUMN keyless_requests INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS contextdev_monitors (
+            directory_id TEXT PRIMARY KEY,
+            monitor_id TEXT NOT NULL UNIQUE,
+            target_type TEXT NOT NULL,
+            target_url TEXT NOT NULL,
+            frequency_hours INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            checked_at TEXT,
+            last_change_at TEXT,
+            last_change_id TEXT,
+            change_count INTEGER NOT NULL DEFAULT 0,
+            pending_urls_json TEXT NOT NULL DEFAULT '[]',
+            pending_summary TEXT,
+            status TEXT NOT NULL DEFAULT 'active',
+            last_error TEXT
+        );",
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn migrate_coverage_indexes(db: &Connection) -> Result<(), String> {

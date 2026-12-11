@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn rate_limited_errors_are_auto_retryable_and_credit_is_not() {
-        let limited = ProviderError::rate_limited("TypeSafe rate/overloaded (529)");
+        let limited = ProviderError::rate_limited("SubQ rate/overloaded (529)");
         assert!(limited.is_auto_retryable_limit());
         assert!(!ProviderError::quota("credito esaurito").is_auto_retryable_limit());
         assert_eq!(
@@ -220,11 +220,11 @@ mod tests {
             Duration::from_secs(300)
         );
         assert_eq!(
-            provider_limit_backoff("TypeSafe rate/overloaded (429)", 1),
+            provider_limit_backoff("SubQ rate/overloaded (429)", 1),
             Duration::from_secs(45)
         );
         assert_eq!(
-            provider_limit_backoff("TypeSafe rate/overloaded (429)", 3),
+            provider_limit_backoff("SubQ rate/overloaded (429)", 3),
             Duration::from_secs(180)
         );
     }

@@ -6,15 +6,14 @@ import type {
   AiStartRequest,
   OpenCodeStatus,
   ReviewList,
-  TypeSafeStatus,
-  TypeSafeKeyView,
+  SubqStatus,
+  ApiKeyView,
 } from "../types";
 
 export const detectOpencode = () => invoke<OpenCodeStatus>("detect_opencode");
-export const detectTypesafe = () => invoke<TypeSafeStatus>("detect_typesafe");
-export const getTypesafeApiKey = () => invoke<TypeSafeKeyView>("get_typesafe_api_key");
-export const setTypesafeApiKey = (apiKey: string) =>
-  invoke<TypeSafeKeyView>("set_typesafe_api_key", { apiKey });
+export const detectSubq = () => invoke<SubqStatus>("detect_subq");
+export const getSubqApiKey = () => invoke<ApiKeyView>("get_subq_api_key");
+export const setSubqApiKey = (apiKey: string) => invoke<ApiKeyView>("set_subq_api_key", { apiKey });
 export const listAiRuns = () => invoke<AiRun[]>("list_ai_runs", { limit: 20 });
 export const getResumableAiRun = () => invoke<AiRun | null>("get_resumable_ai_run");
 export const listAiFieldChanges = (runId: string, offset: number, limit: number) =>

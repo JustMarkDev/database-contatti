@@ -240,14 +240,75 @@ export type ContextDevSettings = {
   maps_enabled: boolean;
   reserve: number;
   max_credits_per_run: number;
+  keyless_first: boolean;
+};
+export type ContextDevKeyless = {
+  enabled: boolean;
+  remaining: number;
+  limit: number;
+  reset_at: number | null;
 };
 export type ContextDevUsage = {
   usage: {
     credits_remaining: number;
+    period?: { start: string; credits_used: number } | null;
     next_refill: { at: string; credits: number } | null;
     auto_topup: { enabled: boolean; monthly_budget_credits: number | null };
     plan?: { name: string; concurrent_requests: number | null } | null;
-  };
+  } | null;
+  problem: string | null;
+  keyless: ContextDevKeyless;
+};
+export type ContextDevUsageBucket = {
+  start: string;
+  credits_used: number;
+  request_count: number;
+  groups: { value: string; credits_used: number; request_count: number }[];
+};
+export type ContextDevRunCost = {
+  id: string;
+  label: string;
+  kind: string | null;
+  created_at: string;
+  credits_used: number;
+  free_reads: number;
+  lead_count: number;
+};
+export type ContextDevUsageHistory = {
+  history: {
+    data: ContextDevUsageBucket[];
+    total_credits_used: number;
+    total_request_count: number;
+  } | null;
+  problem: string | null;
+  runs: ContextDevRunCost[];
+};
+export type ContextDevMonitor = {
+  directory_id: string;
+  name: string;
+  url: string;
+  score: number;
+  yield_per_credit: number | null;
+  changes_per_week: number | null;
+  recommended: boolean;
+  enabled: boolean;
+  override_enabled: boolean | null;
+  monitor_id: string | null;
+  frequency_hours: number | null;
+  checked_at: string | null;
+  last_change_at: string | null;
+  change_count: number;
+  pending_pages: number;
+  pending_summary: string | null;
+  status: string | null;
+  last_error: string | null;
+  monthly_credits: number;
+};
+export type ContextDevMonitors = {
+  monitors: ContextDevMonitor[];
+  limit: number | null;
+  used: number | null;
+  monthly_credits: number;
   problem: string | null;
 };
 export type ExploreEstimate = { sites: number; max_credits: number };
@@ -359,7 +420,7 @@ export type AiStartRequest = {
   escalationProvider?: "opencode";
   escalationModel?: string;
   escalationEffort?: string | null;
-  jevModel?: string;
+  decisionModel?: string;
   confidenceThreshold?: number;
   gapNoulThreshold?: number;
   subcategoryFloor?: number;
@@ -444,13 +505,13 @@ export type OpenCodeStatus = {
   version: string | null;
   error: string | null;
 };
-export type TypeSafeStatus = {
+export type SubqStatus = {
   available: boolean;
   configured: boolean;
   model: string;
   error: string | null;
 };
-export type TypeSafeKeyView = {
+export type ApiKeyView = {
   configured: boolean;
   from_env: boolean;
 };
@@ -626,4 +687,4 @@ export type ReviewList = {
   reviews: Review[];
   total: number;
 };
-export type Page = "contacts" | "ai" | "blacklist" | "search" | "setup" | "settings";
+export type Page = "contacts" | "ai" | "blacklist" | "search" | "sources" | "setup" | "settings";

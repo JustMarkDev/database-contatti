@@ -5,15 +5,20 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-pub const TYPESAFE_PROVIDER_ID: &str = "typesafe";
-pub const TYPESAFE_SETTINGS_KEY: &str = "typesafe_api_key";
-const TYPESAFE_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
-pub const JEV_CONTACT_BATCH: usize = 32;
+pub const SUBQ_PROVIDER_ID: &str = "subq";
+pub const SUBQ_SETTINGS_KEY: &str = "subq_api_key";
+pub const LEGACY_TYPESAFE_SETTINGS_KEY: &str = "typesafe_api_key";
+const SUBQ_ENDPOINT: &str = "https://api.subq.ai/v1/systemone";
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+const REQUESTS_PER_WINDOW: usize = 1_150;
+const TOKENS_PER_WINDOW: u64 = 5_800_000;
+pub const SNAP_CONTACT_BATCH: usize = 8;
+pub const SUBCATEGORY_STRONG_CONFIDENCE: f64 = 0.95;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpendPolicy {
@@ -42,20 +47,49 @@ pub enum FieldProfile {
 const MAX_FIELD_CHARS: usize = 120;
 
 #[derive(Debug, Serialize)]
-pub struct TypeSafeStatus {
+pub struct SubqStatus {
     pub available: bool,
     pub configured: bool,
     pub model: String,
     pub error: Option<String>,
 }
 
+#[derive(Debug, Default)]
+struct RateWindow {
+    requests: VecDeque<(Instant, u64)>,
+}
+
+impl RateWindow {
+    fn prune(&mut self, now: Instant) {
+        while let Some((started, _)) = self.requests.front() {
+            if now.duration_since(*started) >= RATE_WINDOW {
+                self.requests.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn tokens(&self) -> u64 {
+        self.requests.iter().map(|(_, tokens)| *tokens).sum()
+    }
+}
+
+fn estimate_tokens(body: &Value) -> u64 {
+    let bytes = serde_json::to_vec(body)
+        .map(|value| value.len() as u64)
+        .unwrap_or(8_000);
+    (bytes / 3).max(500) + 500
+}
+
 #[derive(Debug, Clone)]
-pub struct TypeSafeClient {
+pub struct SubqClient {
     api_key: String,
     model: String,
     http: reqwest::Client,
     warmed: Arc<AtomicBool>,
     last_usage: Arc<Mutex<Option<Value>>>,
+    rate: Arc<tokio::sync::Mutex<RateWindow>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -95,7 +129,7 @@ pub enum CascadeAction {
 }
 
 pub fn resolve_api_key(db_key: Option<String>) -> Option<String> {
-    std::env::var("TYPESAFE_API_KEY")
+    std::env::var("SUBQ_API_KEY")
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
@@ -106,7 +140,7 @@ pub fn resolve_api_key(db_key: Option<String>) -> Option<String> {
         })
 }
 
-impl TypeSafeClient {
+impl SubqClient {
     pub fn new(api_key: impl Into<String>, model: impl Into<String>, timeout: Duration) -> Self {
         let http = reqwest::Client::builder()
             .timeout(timeout)
@@ -124,6 +158,41 @@ impl TypeSafeClient {
             http,
             warmed: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(Mutex::new(None)),
+            rate: Arc::new(tokio::sync::Mutex::new(RateWindow::default())),
+        }
+    }
+
+    async fn wait_for_budget(&self, estimated_tokens: u64) {
+        loop {
+            let wait = {
+                let mut window = self.rate.lock().await;
+                let now = Instant::now();
+                window.prune(now);
+                if window.requests.len() < REQUESTS_PER_WINDOW
+                    && window.tokens() + estimated_tokens <= TOKENS_PER_WINDOW
+                {
+                    window.requests.push_back((now, estimated_tokens));
+                    return;
+                }
+                let request_wait = if window.requests.len() >= REQUESTS_PER_WINDOW {
+                    window
+                        .requests
+                        .front()
+                        .map(|(started, _)| {
+                            RATE_WINDOW.saturating_sub(now.duration_since(*started))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Duration::ZERO
+                };
+                let token_wait = if window.tokens() + estimated_tokens > TOKENS_PER_WINDOW {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::ZERO
+                };
+                request_wait.max(token_wait).max(Duration::from_millis(50))
+            };
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -162,7 +231,7 @@ impl TypeSafeClient {
                 Ok(value) => return Ok(value),
                 Err(error) if error.is_auto_retryable_limit() && attempt < MAX_ATTEMPTS => {
                     let wait = std::time::Duration::from_millis(
-                        1_000_u64.saturating_mul(1_u64 << (attempt - 1).min(4)),
+                        1_000_u64.saturating_mul(1_u64 << (attempt - 1).min(4)) + retry_jitter_ms(),
                     );
                     tokio::time::sleep(wait).await;
                 }
@@ -181,10 +250,11 @@ impl TypeSafeClient {
             "model": self.model,
             "questions": questions,
         });
+        self.wait_for_budget(estimate_tokens(&body)).await;
         let started = std::time::Instant::now();
         let response = self
             .http
-            .post(TYPESAFE_ENDPOINT)
+            .post(SUBQ_ENDPOINT)
             .bearer_auth(&self.api_key)
             .json(&body)
             .send()
@@ -192,24 +262,24 @@ impl TypeSafeClient {
             .map_err(|error| {
                 if error.is_timeout() {
                     ProviderError::rate_limited(format!(
-                        "TypeSafe: timeout o servizio sovraccarico: {error}"
+                        "SubQ: timeout o servizio sovraccarico: {error}"
                     ))
                 } else {
                     ProviderError::rate_limited(format!(
-                        "TypeSafe: errore di rete o servizio sovraccarico: {error}"
+                        "SubQ: errore di rete o servizio sovraccarico: {error}"
                     ))
                 }
             })?;
         let status = response.status();
         let text = response.text().await.map_err(|error| {
-            ProviderError::unavailable(format!("TypeSafe: risposta non leggibile: {error}"))
+            ProviderError::unavailable(format!("SubQ: risposta non leggibile: {error}"))
         })?;
         let rtt_ms = started.elapsed().as_secs_f64() * 1_000.0;
         if let Some(error) = status_error(status.as_u16(), &text) {
             return Err(error);
         }
         let mut value: Value = serde_json::from_str(&text)
-            .map_err(|error| ProviderError::terminal(format!("TypeSafe JSON: {error}")))?;
+            .map_err(|error| ProviderError::terminal(format!("SubQ JSON: {error}")))?;
         if let Some(object) = value.as_object_mut() {
             object.insert(
                 "_client_rtt_ms".to_owned(),
@@ -221,23 +291,33 @@ impl TypeSafeClient {
     }
 }
 
+fn retry_jitter_ms() -> u64 {
+    u64::from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_nanos())
+            .unwrap_or(0)
+            % 500,
+    )
+}
+
 fn status_error(status: u16, text: &str) -> Option<ProviderError> {
     match status {
         200..=299 => None,
         402 | 403 => Some(ProviderError::quota(format!(
-            "TypeSafe credito esaurito o accesso negato ({status}): {text}"
+            "SubQ credito esaurito o accesso negato ({status}): {text}"
         ))),
         429 | 503 | 529 => Some(ProviderError::rate_limited(format!(
-            "TypeSafe: limite di frequenza o servizio sovraccarico ({status}): {text}"
+            "SubQ: limite di frequenza o servizio sovraccarico ({status}): {text}"
         ))),
         401 => Some(ProviderError::terminal(
-            "Chiave API TypeSafe non valida o mancante",
+            "Chiave API SubQ non valida o mancante",
         )),
         500..=599 if looks_like_overload(text) => Some(ProviderError::rate_limited(format!(
-            "TypeSafe: limite di frequenza o servizio sovraccarico ({status}): {text}"
+            "SubQ: limite di frequenza o servizio sovraccarico ({status}): {text}"
         ))),
         _ => Some(ProviderError::terminal(format!(
-            "TypeSafe HTTP {status}: {text}"
+            "SubQ HTTP {status}: {text}"
         ))),
     }
 }
@@ -297,11 +377,11 @@ fn record_usage(slot: &Arc<Mutex<Option<Value>>>, response: &Value) {
     }
 }
 
-pub fn compact_jev_fields(source_context: &str) -> Map<String, Value> {
-    compact_jev_fields_with_profile(source_context, FieldProfile::Slim)
+pub fn compact_snap_fields(source_context: &str) -> Map<String, Value> {
+    compact_snap_fields_with_profile(source_context, FieldProfile::Slim)
 }
 
-pub fn compact_jev_fields_with_profile(
+pub fn compact_snap_fields_with_profile(
     source_context: &str,
     profile: FieldProfile,
 ) -> Map<String, Value> {
@@ -547,7 +627,7 @@ pub fn build_batched_pass1_questions(
         );
         questions.insert(format!("country__{index}"), country_question(index));
         if let Some(place) = places.get(index) {
-            for (key, question) in build_geography_questions(&ambiguous_places_for_jev(place)) {
+            for (key, question) in build_geography_questions(&ambiguous_places_for_snap(place)) {
                 questions.insert(format!("{key}__{index}"), question);
             }
         }
@@ -575,7 +655,7 @@ pub fn build_batched_gap_questions(indices: &[usize]) -> Map<String, Value> {
     questions
 }
 
-pub fn ambiguous_places_for_jev(places: &PlaceCandidates) -> PlaceCandidates {
+pub fn ambiguous_places_for_snap(places: &PlaceCandidates) -> PlaceCandidates {
     PlaceCandidates {
         municipalities: if places.municipalities.len() > 1 {
             places.municipalities.clone()
@@ -710,7 +790,7 @@ pub fn is_high_value_contact(email: &str, source_context: &str) -> bool {
     {
         return true;
     }
-    let fields = compact_jev_fields(source_context);
+    let fields = compact_snap_fields(source_context);
     if fields.contains_key("PEC") {
         return true;
     }
@@ -790,19 +870,13 @@ pub fn category_needs_subcategory_followup(
     judgment: &CascadeJudgment,
     taxonomy: &[(String, Vec<String>)],
     policy: SpendPolicy,
-    high_value: bool,
 ) -> bool {
     if judgment.category.choice == "none_fit"
         || !category_needs_subcategory_pass(&judgment.category.choice, taxonomy)
     {
         return false;
     }
-    let cat = judgment.category.confidence;
-    if high_value {
-        return cat >= policy.subcategory_floor;
-    }
-    let _ = policy.cheap_skip_sub_above;
-    false
+    judgment.category.confidence >= policy.subcategory_floor
 }
 
 pub fn effective_apply_confidence(
@@ -812,8 +886,7 @@ pub fn effective_apply_confidence(
 ) -> f64 {
     if high_value
         && judgment.subcategory.choice != "none_fit"
-        && judgment.subcategory.confidence
-            >= subcategory_confidence_threshold(policy.subcategory_floor)
+        && judgment.subcategory.confidence >= SUBCATEGORY_STRONG_CONFIDENCE
     {
         policy.subcategory_floor
     } else {
@@ -1007,15 +1080,14 @@ fn country_question(index: usize) -> Value {
     })
 }
 
+pub(crate) const GEO_RULES: &str = "Which gazetteer municipality is the primary administrative seat? Choose only a place supported by the evidence. Prefer the municipality named in the denomination or in the address/CAP; ignore street names such as `Via Roma`. If two municipalities conflict, prefer the first one that is part of the entity's name or address and ignore the extra one. Prefer the seat over secondary branches.";
+
 pub fn build_geography_questions(place_candidates: &PlaceCandidates) -> Map<String, Value> {
     let mut questions = Map::new();
     if !place_candidates.municipalities.is_empty() {
         questions.insert(
             "municipality".to_owned(),
-            place_choice(
-                "Which gazetteer municipality is the primary administrative seat? Choose only a place supported by the evidence. Prefer the seat over secondary branches.",
-                &place_candidates.municipalities,
-            ),
+            place_choice(GEO_RULES, &place_candidates.municipalities),
         );
     }
     if !place_candidates.admin_areas.is_empty() {
@@ -1218,7 +1290,7 @@ const NON_PLACE_DOMAIN_LABELS: &[&str] = &[
 
 const COMMON_WORD_TOWNS: &[&str] = &[
     "ala", "anzi", "arena", "asso", "bono", "cento", "dello", "fondi", "lettere", "nove", "pero",
-    "poli", "postal", "sale", "segni", "trenta", "virgilio", "vita", "zone",
+    "poli", "postal", "sale", "scala", "segni", "trenta", "virgilio", "vita", "zone",
 ];
 
 fn domain_place_labels(domain: &str) -> impl Iterator<Item = &str> {
@@ -1292,12 +1364,18 @@ fn scan_gazetteer_mentions(text: &str) -> GazetteerMentions {
                 continue;
             }
             let span = phrase.len();
+            let extra = crate::gazetteer::SAFE_MUNICIPALITY_ALIASES
+                .iter()
+                .find(|(alias, _)| *alias == phrase.as_str())
+                .map(|(_, canonical)| *canonical);
             if let Some(canonical) = crate::gazetteer::GAZETTEER_INDEX
                 .municipality_names
                 .get(&phrase)
+                .copied()
+                .or(extra)
             {
                 matched_muni
-                    .entry(*canonical)
+                    .entry(canonical)
                     .and_modify(|best| *best = (*best).max(span))
                     .or_insert(span);
                 break;
@@ -1377,7 +1455,7 @@ fn push_unique(values: &mut Vec<String>, value: &str) {
 pub fn parse_cascade_judgment(response: &Value) -> Result<CascadeJudgment, ProviderError> {
     let answers = response
         .get("answers")
-        .ok_or_else(|| ProviderError::terminal("typesafe.answers.missing"))?;
+        .ok_or_else(|| ProviderError::terminal("subq.answers.missing"))?;
     let category: ChoiceAnswer = deserialize_answer(answers, "category")?;
     let subcategory = match hierarchical_subcategory(answers, &category.choice)? {
         Some(answer) => answer,
@@ -1421,9 +1499,9 @@ fn deserialize_answer<T: for<'de> Deserialize<'de>>(
 ) -> Result<T, ProviderError> {
     let value = answers
         .get(key)
-        .ok_or_else(|| ProviderError::terminal(format!("typesafe.answer.missing:{key}")))?;
+        .ok_or_else(|| ProviderError::terminal(format!("subq.answer.missing:{key}")))?;
     serde_json::from_value(value.clone())
-        .map_err(|error| ProviderError::terminal(format!("typesafe.answer.parse:{key}:{error}")))
+        .map_err(|error| ProviderError::terminal(format!("subq.answer.parse:{key}:{error}")))
 }
 
 fn optional_answer<T: for<'de> Deserialize<'de>>(
@@ -1434,9 +1512,7 @@ fn optional_answer<T: for<'de> Deserialize<'de>>(
         None => Ok(None),
         Some(value) => serde_json::from_value(value.clone())
             .map(Some)
-            .map_err(|error| {
-                ProviderError::terminal(format!("typesafe.answer.parse:{key}:{error}"))
-            }),
+            .map_err(|error| ProviderError::terminal(format!("subq.answer.parse:{key}:{error}"))),
     }
 }
 
@@ -1448,10 +1524,6 @@ pub fn optional_gap_answer(answers: &Value) -> Result<Option<NoulAnswer>, Provid
     optional_answer(answers, "needs_taxonomy_gap")
 }
 
-pub fn subcategory_confidence_threshold(confidence_threshold: f64) -> f64 {
-    (confidence_threshold - 0.05).clamp(0.0, confidence_threshold)
-}
-
 pub fn decide_cascade_action(
     judgment: &CascadeJudgment,
     taxonomy: &[(String, Vec<String>)],
@@ -1459,7 +1531,7 @@ pub fn decide_cascade_action(
     high_value: bool,
 ) -> CascadeAction {
     let apply_bar = effective_apply_confidence(judgment, high_value, policy);
-    let subcategory_threshold = subcategory_confidence_threshold(apply_bar);
+    let subcategory_threshold = SUBCATEGORY_STRONG_CONFIDENCE;
 
     if strong_closed_set_apply(judgment, taxonomy, apply_bar, subcategory_threshold)
         && judgment.needs_taxonomy_gap.noul < policy.gap_noul_threshold
@@ -1519,9 +1591,10 @@ pub fn confirms_current_category(
     slug(label) == slug(current) || slug(key) == slug(current)
 }
 
-pub fn clear_weak_subcategory(judgment: &mut CascadeJudgment, confidence_threshold: f64) {
-    let threshold = subcategory_confidence_threshold(confidence_threshold);
-    if judgment.subcategory.choice != "none_fit" && judgment.subcategory.confidence < threshold {
+pub fn clear_weak_subcategory(judgment: &mut CascadeJudgment) {
+    if judgment.subcategory.choice != "none_fit"
+        && judgment.subcategory.confidence < SUBCATEGORY_STRONG_CONFIDENCE
+    {
         judgment.subcategory = ChoiceAnswer {
             choice: "none_fit".to_owned(),
             confidence: 0.0,
@@ -1603,20 +1676,20 @@ pub fn judgment_to_unified(
                     },
                 }],
                 gap: None,
-                summary: Some("Classificazione Jev ad alta confidenza".to_owned()),
+                summary: Some("Classificazione Snap ad alta confidenza".to_owned()),
             }
         }
         CascadeAction::Conflict => TaxonomyResult {
             outcome: TaxonomyOutcome::Conflict,
             candidates: Vec::new(),
             gap: None,
-            summary: Some("Conflitto segnalato da Jev".to_owned()),
+            summary: Some("Conflitto segnalato da Snap".to_owned()),
         },
         CascadeAction::Insufficient => TaxonomyResult {
             outcome: TaxonomyOutcome::Insufficient,
             candidates: Vec::new(),
             gap: None,
-            summary: Some("Evidenza insufficiente secondo Jev".to_owned()),
+            summary: Some("Evidenza insufficiente secondo Snap".to_owned()),
         },
         CascadeAction::Escalate => TaxonomyResult {
             outcome: TaxonomyOutcome::Insufficient,
@@ -1668,7 +1741,7 @@ fn geography_from_judgment(
         },
         country,
         claims,
-        summary: Some("Geografia Jev su gazetteer".to_owned()),
+        summary: Some("Geografia Snap su gazetteer".to_owned()),
     }
 }
 
@@ -1702,51 +1775,48 @@ fn first_evidence_quote(source_context: &str) -> Vec<GroundedSourceReference> {
 }
 
 #[tauri::command]
-pub async fn detect_typesafe(app: tauri::AppHandle) -> Result<TypeSafeStatus, String> {
+pub async fn detect_subq(app: tauri::AppHandle) -> Result<SubqStatus, String> {
     let db = crate::open_db(&app)?;
-    let configured = resolve_api_key(crate::ai_registry::load_setting(
-        &db,
-        TYPESAFE_SETTINGS_KEY,
-    )?)
-    .is_some();
-    Ok(TypeSafeStatus {
+    let configured =
+        resolve_api_key(crate::ai_registry::load_setting(&db, SUBQ_SETTINGS_KEY)?).is_some();
+    Ok(SubqStatus {
         available: configured,
         configured,
-        model: crate::ai_selection::TYPESAFE_DEFAULT_MODEL.to_owned(),
+        model: crate::ai_selection::SUBQ_DEFAULT_MODEL.to_owned(),
         error: if configured {
             None
         } else {
-            Some("Imposta la chiave API TypeSafe oppure la variabile TYPESAFE_API_KEY".to_owned())
+            Some("Imposta la chiave API SubQ oppure la variabile SUBQ_API_KEY".to_owned())
         },
     })
 }
 
 #[derive(Debug, serde::Serialize)]
-pub struct TypeSafeKeyView {
+pub struct ApiKeyView {
     pub configured: bool,
     pub from_env: bool,
 }
 
 #[tauri::command]
-pub async fn get_typesafe_api_key(app: tauri::AppHandle) -> Result<TypeSafeKeyView, String> {
-    crate::database::blocking(move || typesafe_key_view(&app)).await
+pub async fn get_subq_api_key(app: tauri::AppHandle) -> Result<ApiKeyView, String> {
+    crate::database::blocking(move || subq_key_view(&app)).await
 }
 
-fn typesafe_key_view(app: &tauri::AppHandle) -> Result<TypeSafeKeyView, String> {
-    let from_env = std::env::var("TYPESAFE_API_KEY")
+fn subq_key_view(app: &tauri::AppHandle) -> Result<ApiKeyView, String> {
+    let from_env = std::env::var("SUBQ_API_KEY")
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .is_some();
     if from_env {
-        return Ok(TypeSafeKeyView {
+        return Ok(ApiKeyView {
             configured: true,
             from_env: true,
         });
     }
     let db = crate::open_db(app)?;
-    let stored = crate::ai_registry::load_setting(&db, TYPESAFE_SETTINGS_KEY)?;
-    Ok(TypeSafeKeyView {
+    let stored = crate::ai_registry::load_setting(&db, SUBQ_SETTINGS_KEY)?;
+    Ok(ApiKeyView {
         configured: stored
             .as_ref()
             .is_some_and(|value| !value.trim().is_empty()),
@@ -1755,24 +1825,24 @@ fn typesafe_key_view(app: &tauri::AppHandle) -> Result<TypeSafeKeyView, String> 
 }
 
 #[tauri::command]
-pub async fn set_typesafe_api_key(
+pub async fn set_subq_api_key(
     app: tauri::AppHandle,
     api_key: String,
-) -> Result<TypeSafeKeyView, String> {
+) -> Result<ApiKeyView, String> {
     crate::database::blocking(move || {
         let trimmed = api_key.trim().to_owned();
         let db = crate::open_db(&app)?;
         if trimmed.is_empty() {
             db.execute(
                 "DELETE FROM app_settings WHERE key=?1",
-                rusqlite::params![TYPESAFE_SETTINGS_KEY],
+                rusqlite::params![SUBQ_SETTINGS_KEY],
             )
             .map_err(|error| error.to_string())?;
         } else {
-            crate::ai_registry::save_setting(&db, TYPESAFE_SETTINGS_KEY, &trimmed)?;
+            crate::ai_registry::save_setting(&db, SUBQ_SETTINGS_KEY, &trimmed)?;
         }
         drop(db);
-        typesafe_key_view(&app)
+        subq_key_view(&app)
     })
     .await
 }
@@ -1954,7 +2024,7 @@ mod tests {
     }
 
     #[test]
-    fn escalate_generative_with_weak_category_stays_on_jev_as_insufficient() {
+    fn escalate_generative_with_weak_category_stays_on_snap_as_insufficient() {
         let taxonomy = vec![("istruzione".to_owned(), vec!["primaria".to_owned()])];
         let action = decide_cascade_action(
             &judgment(
@@ -2016,7 +2086,7 @@ mod tests {
             decide_cascade_action(&judged, &taxonomy, test_policy(0.85), false),
             CascadeAction::Apply
         );
-        clear_weak_subcategory(&mut judged, 0.85);
+        clear_weak_subcategory(&mut judged);
         assert_eq!(judged.subcategory.choice, "none_fit");
     }
 
@@ -2060,22 +2130,20 @@ mod tests {
     }
 
     #[test]
-    fn spend_tiers_buy_sub_only_for_high_value_medium_confidence() {
+    fn spend_buys_subcategory_for_medium_confidence() {
         let taxonomy = vec![("istruzione".to_owned(), vec!["primaria".to_owned()])];
         let policy = SpendPolicy::default();
         let medium = judgment("apply", 0.9, "istruzione", 0.75, "none_fit", 0.0, 0.1);
         assert!(category_needs_subcategory_followup(
-            &medium, &taxonomy, policy, true
-        ));
-        assert!(!category_needs_subcategory_followup(
-            &medium, &taxonomy, policy, false
+            &medium, &taxonomy, policy
         ));
         let cheap = judgment("apply", 0.9, "istruzione", 0.92, "none_fit", 0.0, 0.1);
         assert!(category_needs_subcategory_followup(
-            &cheap, &taxonomy, policy, true
+            &cheap, &taxonomy, policy
         ));
+        let weak = judgment("apply", 0.9, "istruzione", 0.4, "none_fit", 0.0, 0.1);
         assert!(!category_needs_subcategory_followup(
-            &cheap, &taxonomy, policy, false
+            &weak, &taxonomy, policy
         ));
         assert!(is_high_value_contact(
             "segreteria@istituto-esempio.edu.it",
@@ -2091,19 +2159,10 @@ mod tests {
     fn high_value_with_strong_sub_applies_at_subcategory_floor() {
         let taxonomy = vec![("istruzione".to_owned(), vec!["primaria".to_owned()])];
         let policy = SpendPolicy::default();
-        let action = decide_cascade_action(
-            &judgment("apply", 0.9, "istruzione", 0.74, "primaria", 0.8, 0.1),
-            &taxonomy,
-            policy,
-            true,
-        );
+        let judgment = judgment("apply", 0.9, "istruzione", 0.55, "primaria", 0.95, 0.1);
+        let action = decide_cascade_action(&judgment, &taxonomy, policy, true);
         assert_eq!(action, CascadeAction::Apply);
-        let low_value = decide_cascade_action(
-            &judgment("apply", 0.9, "istruzione", 0.74, "primaria", 0.8, 0.1),
-            &taxonomy,
-            policy,
-            false,
-        );
+        let low_value = decide_cascade_action(&judgment, &taxonomy, policy, false);
         assert_eq!(low_value, CascadeAction::Insufficient);
     }
 
@@ -2187,7 +2246,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_jev_fields_keeps_essential_and_drops_duplicates() {
+    fn compact_snap_fields_keeps_essential_and_drops_duplicates() {
         let source = serde_json::json!([
             {
                 "source_id": "row-a",
@@ -2215,7 +2274,7 @@ mod tests {
             }
         ])
         .to_string();
-        let fields = compact_jev_fields(&source);
+        let fields = compact_snap_fields(&source);
         assert_eq!(
             fields.get("Email").and_then(Value::as_str),
             Some("utente@example.test")
@@ -2253,14 +2312,14 @@ mod tests {
     }
 
     #[test]
-    fn unique_gazetteer_places_skip_jev_questions() {
+    fn unique_gazetteer_places_skip_snap_questions() {
         let places = PlaceCandidates {
             municipalities: vec!["Roma".to_owned()],
             admin_areas: vec!["Roma".to_owned(), "Milano".to_owned()],
             regions: vec!["Lazio".to_owned()],
             admin_level: "province",
         };
-        let ambiguous = ambiguous_places_for_jev(&places);
+        let ambiguous = ambiguous_places_for_snap(&places);
         assert!(ambiguous.municipalities.is_empty());
         assert_eq!(ambiguous.admin_areas.len(), 2);
         assert!(ambiguous.regions.is_empty());
@@ -2315,11 +2374,11 @@ mod tests {
             }
         }
         let legacy = build_cascade_questions(&taxonomy, &display_names);
-        let places = vec![PlaceCandidates::default(); JEV_CONTACT_BATCH];
+        let places = vec![PlaceCandidates::default(); SNAP_CONTACT_BATCH];
         let batched =
-            build_batched_pass1_questions(JEV_CONTACT_BATCH, &taxonomy, &display_names, &places);
+            build_batched_pass1_questions(SNAP_CONTACT_BATCH, &taxonomy, &display_names, &places);
         let taxonomy_blob = taxonomy_state_blob_filtered(&taxonomy, &display_names, None, true);
-        let compact_contact = compact_jev_fields(
+        let compact_contact = compact_snap_fields(
             &json!([{
                 "source_id": "canonical_record",
                 "fields": {
@@ -2342,12 +2401,12 @@ mod tests {
         })
         .to_string()
         .len()
-            * JEV_CONTACT_BATCH;
+            * SNAP_CONTACT_BATCH;
         let batched_request = json!({
             "questions": batched,
             "state": {
                 "taxonomy": taxonomy_blob,
-                "contacts": (0..JEV_CONTACT_BATCH)
+                "contacts": (0..SNAP_CONTACT_BATCH)
                     .map(|_| json!({ "fields": compact_contact }))
                     .collect::<Vec<_>>()
             }
@@ -2463,5 +2522,35 @@ mod tests {
         }));
         assert!(without_comune.contains(&"Lucca".to_owned()));
         assert!(!without_comune.contains(&"Bari".to_owned()));
+    }
+
+    #[test]
+    fn place_candidates_use_safe_aliases_and_ignore_teatro_scala() {
+        let reggio = extract_place_candidates(
+            &json!([{"fields": {"Denominazione": "Comitato Genitori; Reggio Emilia"}}]).to_string(),
+            "Italia",
+        );
+        assert!(
+            reggio
+                .municipalities
+                .iter()
+                .any(|place| place == "Reggio nell'Emilia")
+        );
+        let scala = extract_place_candidates(
+            &json!([{"fields": {"Denominazione": "Fondazione Teatro alla Scala"}}]).to_string(),
+            "Italia",
+        );
+        assert!(!scala.municipalities.iter().any(|place| place == "Scala"));
+    }
+
+    #[tokio::test]
+    async fn rate_budget_accepts_and_records_a_small_request() {
+        let client = SubqClient::new("key", "model", Duration::from_secs(1));
+        let estimated = estimate_tokens(&json!({ "state": "x", "questions": {} }));
+        assert!(estimated >= 500);
+        client.wait_for_budget(estimated).await;
+        let window = client.rate.lock().await;
+        assert_eq!(window.requests.len(), 1);
+        assert_eq!(window.tokens(), estimated);
     }
 }

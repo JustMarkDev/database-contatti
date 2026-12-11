@@ -331,15 +331,15 @@ pub(crate) fn run_deterministic_catalog_pass(
                     .as_ref()
                     .is_none_or(|value| value.trim().is_empty())
             {
-                let places = crate::ai_typesafe::extract_place_candidates(
-                    &crate::ai_typesafe::place_evidence_context(
+                let places = crate::ai_subq::extract_place_candidates(
+                    &crate::ai_subq::place_evidence_context(
                         &email,
                         denomination.as_deref(),
                         source_url.as_deref(),
                     ),
                     "Italia",
                 );
-                let (comune, provincia, regione) = crate::ai_typesafe::unique_geo_values(&places);
+                let (comune, provincia, regione) = crate::ai_subq::unique_geo_values(&places);
                 if res
                     .comune
                     .as_ref()
@@ -594,11 +594,11 @@ fn fill_unique_gazetteer_geo(
     if !empty_geo(old_comune) && !empty_geo(old_provincia) && !empty_geo(old_regione) {
         return Ok(());
     }
-    let places = crate::ai_typesafe::extract_place_candidates(
-        &crate::ai_typesafe::place_evidence_context(email, denomination, source_url),
+    let places = crate::ai_subq::extract_place_candidates(
+        &crate::ai_subq::place_evidence_context(email, denomination, source_url),
         "Italia",
     );
-    let (comune, provincia, regione) = crate::ai_typesafe::unique_geo_values(&places);
+    let (comune, provincia, regione) = crate::ai_subq::unique_geo_values(&places);
     let now = chrono::Utc::now().to_rfc3339();
     for (column, old, new) in [
         ("comune", old_comune, comune),
