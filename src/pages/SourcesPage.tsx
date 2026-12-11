@@ -121,7 +121,7 @@ export function SourcesPage({ active }: Props) {
   const [sourceCategory, setSourceCategory] = useState("");
   const [showAllQueued, setShowAllQueued] = useState(false);
   const [coverageFilter, setCoverageFilter] = useState<
-    "all" | "covered" | "queue" | "uncovered" | "invalid"
+    "all" | "covered" | "queue" | "uncovered" | "generic" | "invalid"
   >("all");
   const [coverageQuery, setCoverageQuery] = useState("");
   const [tab, setTab] = useState<"lists" | "sites" | "coverage">("lists");
@@ -239,19 +239,18 @@ export function SourcesPage({ active }: Props) {
 
   function coverageStatus(row: CoverageRow) {
     if (!row.taxonomy_valid) return "invalid";
+    if (row.generic) return "generic";
     if (row.catalog_lists > 0) return "covered";
     if (row.sites > 0) return "queue";
     return "uncovered";
   }
 
   const coverageCounts = {
-    covered: coverage.filter((row) => row.taxonomy_valid && row.catalog_lists > 0).length,
-    queue: coverage.filter((row) => row.taxonomy_valid && row.catalog_lists === 0 && row.sites > 0)
-      .length,
-    uncovered: coverage.filter(
-      (row) => row.taxonomy_valid && row.catalog_lists === 0 && row.sites === 0,
-    ).length,
-    invalid: coverage.filter((row) => !row.taxonomy_valid).length,
+    covered: coverage.filter((row) => coverageStatus(row) === "covered").length,
+    queue: coverage.filter((row) => coverageStatus(row) === "queue").length,
+    uncovered: coverage.filter((row) => coverageStatus(row) === "uncovered").length,
+    generic: coverage.filter((row) => coverageStatus(row) === "generic").length,
+    invalid: coverage.filter((row) => coverageStatus(row) === "invalid").length,
   };
 
   const normalizedCoverageQuery = coverageQuery.trim().toLowerCase();
@@ -802,6 +801,7 @@ export function SourcesPage({ active }: Props) {
                 ["covered", `Coperti ${coverageCounts.covered}`],
                 ["queue", `Solo coda ${coverageCounts.queue}`],
                 ["uncovered", `Scoperti ${coverageCounts.uncovered}`],
+                ["generic", `Generiche ${coverageCounts.generic}`],
                 ["invalid", `Fuori tassonomia ${coverageCounts.invalid}`],
               ] as const
             ).map(([value, label]) => (
@@ -876,7 +876,7 @@ export function SourcesPage({ active }: Props) {
                           variant={
                             status === "covered"
                               ? "default"
-                              : status === "queue"
+                              : status === "queue" || status === "generic"
                                 ? "outline"
                                 : status === "uncovered"
                                   ? "warning"
@@ -885,11 +885,13 @@ export function SourcesPage({ active }: Props) {
                         >
                           {status === "covered"
                             ? "Coperto"
-                            : status === "queue"
-                              ? "Solo coda"
-                              : status === "uncovered"
-                                ? "Scoperto"
-                                : "Fuori tassonomia"}
+                            : status === "generic"
+                              ? "Generica"
+                              : status === "queue"
+                                ? "Solo coda"
+                                : status === "uncovered"
+                                  ? "Scoperto"
+                                  : "Fuori tassonomia"}
                         </Badge>
                       </td>
                     </tr>

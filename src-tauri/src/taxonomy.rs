@@ -95,6 +95,81 @@ pub(crate) fn fallback_subcategory(category: &str) -> Option<&'static str> {
     }
 }
 
+const GENERIC_SUBCATEGORIES: [&str; 9] = [
+    "Altro ente formativo",
+    "Altro ente pubblico",
+    "Altro ente sanitario",
+    "Associazione generica",
+    "Altro ente religioso",
+    "Altro ente culturale",
+    "Altro ente turistico",
+    "Ente non determinato",
+    "Dato misto o da revisionare",
+];
+
+pub(crate) fn is_generic_subcategory(subcategory: &str) -> bool {
+    GENERIC_SUBCATEGORIES.contains(&subcategory)
+}
+
+fn taxonomy_category(category: &str) -> Option<&'static str> {
+    let normalized = crate::gazetteer::norm(category);
+    crate::schema::TAXONOMY
+        .iter()
+        .map(|(name, _)| *name)
+        .find(|name| crate::gazetteer::norm(name) == normalized)
+}
+
+fn taxonomy_subcategory(category: &str, subcategory: &str) -> Option<&'static str> {
+    let normalized = crate::gazetteer::norm(subcategory);
+    crate::schema::TAXONOMY
+        .iter()
+        .find(|(name, _)| *name == category)
+        .and_then(|(_, subcategories)| {
+            subcategories
+                .iter()
+                .copied()
+                .find(|name| crate::gazetteer::norm(name) == normalized)
+        })
+}
+
+pub(crate) fn canonical_taxonomy_pair(
+    category: &str,
+    subcategory: Option<&str>,
+) -> (&'static str, &'static str) {
+    let category = taxonomy_category(category);
+    let subcategory = subcategory.map(str::trim).filter(|value| !value.is_empty());
+    if let (Some(category), Some(subcategory)) = (category, subcategory) {
+        let label = canonical_subcategory_label(category, subcategory).unwrap_or(subcategory);
+        if let Some(found) = taxonomy_subcategory(category, label)
+            && (category == "Varie"
+                || !matches!(
+                    found,
+                    "Ente non determinato" | "Dato misto o da revisionare"
+                ))
+        {
+            return (category, found);
+        }
+    }
+    if let Some(subcategory) = subcategory {
+        let owners = crate::schema::TAXONOMY
+            .iter()
+            .filter_map(|(name, _)| {
+                taxonomy_subcategory(name, subcategory).map(|found| (*name, found))
+            })
+            .collect::<Vec<_>>();
+        if let [(owner, found)] = owners.as_slice()
+            && !is_generic_subcategory(found)
+        {
+            return (owner, found);
+        }
+    }
+    let category = category.unwrap_or("Varie");
+    (
+        category,
+        fallback_subcategory(category).unwrap_or("Ente non determinato"),
+    )
+}
+
 pub(crate) fn canonical_subcategory_label(category: &str, value: &str) -> Option<&'static str> {
     let normalized_category = crate::gazetteer::norm(category);
     let normalized_value = crate::gazetteer::norm(value);
@@ -466,6 +541,47 @@ pub(crate) fn approve_change_candidate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn canonical_taxonomy_pair_repairs_mismatched_and_missing_subcategories() {
+        use super::canonical_taxonomy_pair;
+        assert_eq!(
+            canonical_taxonomy_pair("Cultura", Some("Biblioteca")),
+            ("Cultura", "Biblioteca")
+        );
+        assert_eq!(
+            canonical_taxonomy_pair("Istruzione", Some("Biblioteca")),
+            ("Cultura", "Biblioteca")
+        );
+        assert_eq!(
+            canonical_taxonomy_pair("Istruzione", Some("Associazione generica")),
+            ("Istruzione", "Altro ente formativo")
+        );
+        assert_eq!(
+            canonical_taxonomy_pair("Istruzione", None),
+            ("Istruzione", "Altro ente formativo")
+        );
+        assert_eq!(
+            canonical_taxonomy_pair("Varie", None),
+            ("Varie", "Ente non determinato")
+        );
+        assert_eq!(
+            canonical_taxonomy_pair("Cultura", Some("Ente non determinato")),
+            ("Cultura", "Altro ente culturale")
+        );
+        assert_eq!(
+            canonical_taxonomy_pair("Varie", Some("Dato misto o da revisionare")),
+            ("Varie", "Dato misto o da revisionare")
+        );
+        assert_eq!(
+            canonical_taxonomy_pair("Sconosciuta", Some("Parrocchia")),
+            ("Enti religiosi", "Parrocchia")
+        );
+        assert_eq!(
+            canonical_taxonomy_pair("Associazioni", Some("APT")),
+            ("Associazioni", "Associazione generica")
+        );
+    }
+
     use super::*;
 
     #[test]

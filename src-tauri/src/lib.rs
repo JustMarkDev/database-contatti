@@ -793,6 +793,7 @@ mod lead_crawl;
 mod lead_directories;
 mod mcp;
 pub mod parsing;
+mod public_datasets;
 pub mod schema;
 pub mod taxonomy;
 

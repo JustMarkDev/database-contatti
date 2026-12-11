@@ -848,6 +848,10 @@ pub(crate) fn promote_leads_inner(
             }
             .to_owned()
         });
+        let taxonomy_pair = crate::taxonomy::canonical_taxonomy_pair(
+            lead.category.as_deref().unwrap_or("Varie"),
+            lead.subcategory.as_deref(),
+        );
         let contact = crate::ImportContact {
             raw_email: lead.email.clone(),
             normalized_email: lead.email.clone(),
@@ -859,12 +863,8 @@ pub(crate) fn promote_leads_inner(
             status,
             validation_notes: Vec::new(),
             source_file: format!("cerca-lead/{}", lead.run_id).into(),
-            category: lead
-                .category
-                .clone()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| "Varie".to_owned()),
-            subcategory: lead.subcategory.clone().filter(|_| blank(0)),
+            category: taxonomy_pair.0.to_owned(),
+            subcategory: blank(0).then(|| taxonomy_pair.1.to_owned()),
             contact_kind: "non_determinato".to_owned(),
             paese,
             is_pec: lead.is_pec,

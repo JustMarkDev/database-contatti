@@ -222,6 +222,7 @@ export type CoverageRow = {
   catalog_lists: number;
   seed_lists: number;
   taxonomy_valid: boolean;
+  generic: boolean;
 };
 export type SubcategoryCoverage = {
   category: string;

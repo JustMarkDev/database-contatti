@@ -16,6 +16,16 @@ pub(crate) struct LeadDirectory {
     pub(crate) data_url: Option<&'static str>,
     pub(crate) prefix: Option<&'static str>,
     pub(crate) regions: Option<&'static [&'static str]>,
+    pub(crate) dataset: Option<crate::public_datasets::Dataset>,
+}
+
+impl LeadDirectory {
+    pub(crate) fn covered_pairs(&self) -> Vec<(&'static str, &'static str)> {
+        match self.dataset {
+            Some(dataset) => dataset.covered_pairs().to_vec(),
+            None => vec![(self.category, self.subcategory)],
+        }
+    }
 }
 
 const fn directory(
@@ -38,6 +48,7 @@ const fn directory(
         data_url: None,
         prefix: None,
         regions: None,
+        dataset: None,
     }
 }
 
@@ -119,6 +130,33 @@ const fn directory_with_prefix(
 }
 
 #[allow(clippy::too_many_arguments)]
+const fn dataset_directory(
+    id: &'static str,
+    name: &'static str,
+    publisher: &'static str,
+    landing_url: &'static str,
+    data_url: &'static str,
+    dataset: crate::public_datasets::Dataset,
+    category: &'static str,
+    subcategory: &'static str,
+    note: &'static str,
+) -> LeadDirectory {
+    LeadDirectory {
+        data_url: Some(data_url),
+        dataset: Some(dataset),
+        ..directory(
+            id,
+            name,
+            publisher,
+            landing_url,
+            category,
+            subcategory,
+            note,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 const fn directory_under(
     id: &'static str,
     name: &'static str,
@@ -147,6 +185,50 @@ const RELIGIOSI: &str = "Enti religiosi";
 const PRO_LOCO_CATEGORY: &str = "Turismo e promozione territoriale";
 
 pub(crate) const DIRECTORIES: &[LeadDirectory] = &[
+    dataset_directory(
+        "indicepa",
+        "IndicePA: enti pubblici",
+        "AgID - Indice dei domicili digitali della PA",
+        "https://indicepa.gov.it/ipa-dati/dataset/amministrazioni",
+        "https://indicepa.gov.it/ipa-dati/dataset/502ff370-1b2c-4310-94c7-f39ceb7500e3/resource/3ed63523-ff9c-41f6-a6fe-980f3d9e501f/download/amministrazioni.txt",
+        crate::public_datasets::Dataset::IndicePa,
+        "Pubblica amministrazione",
+        "Comune",
+        "Comuni, unioni, comunità montane, province, regioni, ministeri, università, AFAM, enti per il turismo e teatri pubblici con email e PEC ufficiali. Esclusi sanità, forze dell'ordine e tribunali.",
+    ),
+    dataset_directory(
+        "miur-statali",
+        "Scuole statali (MIM)",
+        "Ministero dell'Istruzione e del Merito",
+        "https://dati.istruzione.it/opendata/opendata/catalogo/elements1/leaf/?area=Scuole&datasetId=DS0400SCUANAGRAFESTAT",
+        "https://dati.istruzione.it/opendata/opendata/catalogo/elements1/leaf/?area=Scuole&datasetId=DS0400SCUANAGRAFESTAT",
+        crate::public_datasets::Dataset::MiurStatali,
+        "Istruzione",
+        "Istituto comprensivo",
+        "Anagrafe ufficiale di istituti e plessi statali: infanzia, primaria, medie, superiori e CPIA con email e PEC. Usa sempre l'anno scolastico più recente.",
+    ),
+    dataset_directory(
+        "miur-paritarie",
+        "Scuole paritarie (MIM)",
+        "Ministero dell'Istruzione e del Merito",
+        "https://dati.istruzione.it/opendata/opendata/catalogo/elements1/leaf/?area=Scuole&datasetId=DS0410SCUANAGRAFEPAR",
+        "https://dati.istruzione.it/opendata/opendata/catalogo/elements1/leaf/?area=Scuole&datasetId=DS0410SCUANAGRAFEPAR",
+        crate::public_datasets::Dataset::MiurParitarie,
+        "Istruzione",
+        "Infanzia",
+        "Anagrafe ufficiale delle scuole paritarie, molte parrocchiali e religiose, con email propria per ogni scuola.",
+    ),
+    dataset_directory(
+        "iccu-biblioteche",
+        "Anagrafe delle biblioteche italiane (ICCU)",
+        "Istituto Centrale per il Catalogo Unico",
+        "https://opendata.anagrafe.iccu.sbn.it/",
+        "https://opendata.anagrafe.iccu.sbn.it/biblioteche.zip",
+        crate::public_datasets::Dataset::IccuBiblioteche,
+        "Cultura",
+        "Biblioteca",
+        "Tutte le biblioteche censite: comunali, ecclesiastiche, scolastiche e universitarie, con email, PEC e indirizzo.",
+    ),
     directory_under(
         "dir-salesiani-case-italia",
         "Salesiani: case in Italia",

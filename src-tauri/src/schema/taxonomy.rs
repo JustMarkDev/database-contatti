@@ -493,6 +493,77 @@ pub(crate) fn migrate_remove_sanita_contacts(db: &Connection) -> Result<(), Stri
     Ok(())
 }
 
+pub(crate) fn migrate_taxonomy_pair_repair(db: &Connection) -> Result<(), String> {
+    migrate_classification_subcategory_fallbacks_table(db)?;
+    let pairs = {
+        let mut statement = db
+            .prepare(
+                "SELECT DISTINCT c.category, c.subcategory FROM contacts c
+                 WHERE c.contact_kind <> 'personale' AND c.subcategory IS NOT NULL AND NOT EXISTS (
+                     SELECT 1 FROM subcategories s JOIN categories k ON k.id=s.category_id
+                     WHERE s.active=1 AND k.name=c.category AND s.name=c.subcategory
+                 )",
+            )
+            .map_err(|error| error.to_string())?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    for (old_category, old_subcategory) in pairs {
+        let (category, subcategory) =
+            crate::taxonomy::canonical_taxonomy_pair(&old_category, old_subcategory.as_deref());
+        for (field, old_value, new_value) in [
+            ("category", Some(old_category.as_str()), category),
+            ("subcategory", old_subcategory.as_deref(), subcategory),
+        ] {
+            if old_value == Some(new_value) {
+                continue;
+            }
+            db.execute(
+                "INSERT INTO classification_system_changes(
+                    id,contact_id,operation,field_name,old_value,new_value,evidence,created_at
+                 )
+                 SELECT lower(hex(randomblob(16))),id,'taxonomy-pair-repair',?1,?2,?3,
+                        'Migrazione 79: coppia categoria/sottocategoria fuori tassonomia',?4
+                 FROM contacts WHERE category=?5 AND subcategory IS ?6 AND contact_kind <> 'personale'",
+                params![field, old_value, new_value, now, old_category, old_subcategory],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        db.execute(
+            "UPDATE contacts SET category=?1, subcategory=?2,
+                category_id=(SELECT id FROM categories WHERE name=?1 AND active=1),
+                subcategory_id=(SELECT s.id FROM subcategories s JOIN categories c ON c.id=s.category_id
+                                WHERE c.name=?1 AND c.active=1 AND s.name=?2 AND s.active=1)
+             WHERE category=?3 AND subcategory IS ?4 AND contact_kind <> 'personale'",
+            params![category, subcategory, old_category, old_subcategory],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn migrate_classification_subcategory_fallbacks_table(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS classification_system_changes (
+            id TEXT PRIMARY KEY,
+            contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+            operation TEXT NOT NULL,
+            field_name TEXT NOT NULL,
+            old_value TEXT,
+            new_value TEXT,
+            evidence TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );",
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub(crate) fn migrate_classification_subcategory_fallbacks(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS classification_system_changes (

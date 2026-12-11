@@ -701,7 +701,7 @@ fn original_email_schema_migrations_preserve_values_after_retry() {
         (
             "original@example.it".to_owned(),
             "original.csv".to_owned(),
-            "Scuole".to_owned(),
+            "Istruzione".to_owned(),
             "Primaria".to_owned()
         )
     );
@@ -4324,4 +4324,61 @@ fn campaign_taxonomy_reaches_the_classifier_snapshot_and_canonicalises_legacy_la
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(labels, ["Circolo ricreativo / ARCI", "Teatro"]);
+}
+
+#[test]
+fn taxonomy_pair_repair_moves_contacts_into_valid_pairs_and_records_changes() {
+    let db = Connection::open_in_memory().unwrap();
+    setup_schema(&db).unwrap();
+    for (id, category, subcategory) in [
+        ("c1", "Istruzione", Some("Biblioteca")),
+        ("c2", "Varie", None),
+        ("c3", "Cultura", Some("Ente non determinato")),
+        ("c4", "Cultura", Some("Museo")),
+    ] {
+        db.execute(
+            "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,
+                validation_notes,source_file,category,subcategory,contact_kind,paese,
+                classification_method,classification_confidence,classification_evidence,needs_review)
+             VALUES(?1,?1||'@example.test',?1,'example.test','test','valid','[]','x',
+                ?2,?3,'non_determinato','Italia','discovery',0,'[]',0)",
+            rusqlite::params![id, category, subcategory],
+        )
+        .unwrap();
+    }
+    crate::schema::migrate_taxonomy_pair_repair(&db).unwrap();
+    let pair = |id: &str| {
+        db.query_row(
+            "SELECT c.category, c.subcategory, s.name FROM contacts c
+             LEFT JOIN subcategories s ON s.id=c.subcategory_id WHERE c.id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        pair("c1"),
+        (
+            "Cultura".to_owned(),
+            Some("Biblioteca".to_owned()),
+            Some("Biblioteca".to_owned())
+        )
+    );
+    assert_eq!(pair("c2").1, None);
+    assert_eq!(pair("c3").1.as_deref(), Some("Altro ente culturale"));
+    assert_eq!(pair("c4").0, "Cultura");
+    let changes: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM classification_system_changes WHERE operation='taxonomy-pair-repair'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(changes, 2);
 }

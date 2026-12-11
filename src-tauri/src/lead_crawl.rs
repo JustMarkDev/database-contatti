@@ -507,6 +507,26 @@ pub(crate) struct CoverageRow {
     pub(crate) catalog_lists: i64,
     pub(crate) seed_lists: i64,
     pub(crate) taxonomy_valid: bool,
+    pub(crate) generic: bool,
+}
+
+fn coverage_key(
+    rows: &BTreeMap<(String, Option<String>), CoverageRow>,
+    category: String,
+    subcategory: Option<String>,
+) -> (String, Option<String>) {
+    let key = (category, subcategory);
+    if rows.get(&key).is_some_and(|row| row.taxonomy_valid) {
+        return key;
+    }
+    let (category, subcategory) =
+        crate::taxonomy::canonical_taxonomy_pair(&key.0, key.1.as_deref());
+    let canonical = (category.to_owned(), Some(subcategory.to_owned()));
+    if rows.contains_key(&canonical) {
+        canonical
+    } else {
+        key
+    }
 }
 
 pub(crate) fn coverage_report_for(db: &Connection) -> Result<Vec<CoverageRow>, String> {
@@ -537,6 +557,7 @@ pub(crate) fn coverage_report_for(db: &Connection) -> Result<Vec<CoverageRow>, S
                 catalog_lists: 0,
                 seed_lists: 0,
                 taxonomy_valid: true,
+                generic: false,
             },
         );
     }
@@ -562,6 +583,7 @@ pub(crate) fn coverage_report_for(db: &Connection) -> Result<Vec<CoverageRow>, S
     {
         let (category, subcategory, contacts, without_region) =
             row.map_err(|error| error.to_string())?;
+        let (category, subcategory) = coverage_key(&rows, category, subcategory);
         let row = rows
             .entry((category.clone(), subcategory.clone()))
             .or_insert_with(|| CoverageRow {
@@ -574,9 +596,10 @@ pub(crate) fn coverage_report_for(db: &Connection) -> Result<Vec<CoverageRow>, S
                 catalog_lists: 0,
                 seed_lists: 0,
                 taxonomy_valid: false,
+                generic: false,
             });
-        row.contacts = contacts;
-        row.without_region = without_region;
+        row.contacts += contacts;
+        row.without_region += without_region;
     }
     drop(statement);
 
@@ -602,6 +625,7 @@ pub(crate) fn coverage_report_for(db: &Connection) -> Result<Vec<CoverageRow>, S
     {
         let (category, subcategory, sites, pending, seed_lists) =
             row.map_err(|error| error.to_string())?;
+        let (category, subcategory) = coverage_key(&rows, category, subcategory);
         let row = rows
             .entry((category.clone(), subcategory.clone()))
             .or_insert_with(|| CoverageRow {
@@ -614,21 +638,27 @@ pub(crate) fn coverage_report_for(db: &Connection) -> Result<Vec<CoverageRow>, S
                 catalog_lists: 0,
                 seed_lists: 0,
                 taxonomy_valid: false,
+                generic: false,
             });
-        row.sites = sites;
-        row.pending = pending;
-        row.seed_lists = seed_lists;
+        row.sites += sites;
+        row.pending += pending;
+        row.seed_lists += seed_lists;
     }
     drop(statement);
 
     for entry in DIRECTORIES {
-        let key = (
-            entry.category.to_owned(),
-            Some(entry.subcategory.to_owned()),
-        );
-        if let Some(row) = rows.get_mut(&key) {
-            row.catalog_lists += 1;
+        for (category, subcategory) in entry.covered_pairs() {
+            let key = (category.to_owned(), Some(subcategory.to_owned()));
+            if let Some(row) = rows.get_mut(&key) {
+                row.catalog_lists += 1;
+            }
         }
+    }
+    for row in rows.values_mut() {
+        row.generic = row
+            .subcategory
+            .as_deref()
+            .is_some_and(crate::taxonomy::is_generic_subcategory);
     }
 
     let mut result: Vec<CoverageRow> = rows.into_values().collect();
@@ -1882,6 +1912,9 @@ pub(crate) async fn explore_directory(
     if let Some(source) = catalog
         && let Some(data_url) = source.data_url
     {
+        if let Some(dataset) = source.dataset {
+            return import_directory_dataset(app, source, dataset, data_url).await;
+        }
         return import_directory_csv(app, source, data_url).await;
     }
     let (url, name, category, subcategory, prefix) = match catalog {
@@ -1998,6 +2031,94 @@ async fn import_directory_csv(
         pdf_found: 0,
         errors: Vec::new(),
     })
+}
+
+async fn import_directory_dataset(
+    app: tauri::AppHandle,
+    source: &LeadDirectory,
+    dataset: crate::public_datasets::Dataset,
+    data_url: &str,
+) -> Result<SearchRunSummary, String> {
+    let _guard = start_job()?;
+    let download_url = if dataset.file_prefix().is_some() {
+        let listing = fetch_directory_bytes(data_url, MAX_DIRECTORY_CSV_BYTES).await?;
+        let (html, _) = crate::parsing::decode_text(&listing);
+        crate::public_datasets::latest_file_url(dataset, &html)
+            .ok_or_else(|| "Non trovo il file più recente dell'elenco".to_owned())?
+    } else {
+        data_url.to_owned()
+    };
+    let bytes =
+        fetch_directory_bytes(&download_url, crate::public_datasets::MAX_DATASET_BYTES).await?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let label = format!("Elenco: {}", source.name);
+    let source_id = source.id.to_owned();
+    let (run_id, inserted) = crate::database::blocking(move || {
+        let db = open_db(&app)?;
+        let geography = Geography::load(&db)?;
+        let leads = crate::public_datasets::leads_from_dataset(
+            dataset,
+            &bytes,
+            &download_url,
+            &geography,
+            &now,
+        )?;
+        let run_id = create_run(
+            &db,
+            &RunRecord {
+                kind: "directory",
+                query_text: &label,
+                source_id: Some(&source_id),
+                seed_count: 1,
+                now: &now,
+            },
+            "running",
+        )?;
+        let inserted = append_leads(&db, &run_id, leads)?;
+        finish_run(&db, &run_id, "completed", 1, 0, &[])?;
+        Ok((run_id, inserted))
+    })
+    .await?;
+    Ok(SearchRunSummary {
+        run_id,
+        lead_count: inserted as i64,
+        page_count: 1,
+        pdf_found: 0,
+        errors: Vec::new(),
+    })
+}
+
+async fn fetch_directory_bytes(url: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .user_agent("database-contatti/1.0")
+        .build()
+        .map_err(|error| format!("Elenco non raggiungibile: {error}"))?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("Elenco non raggiungibile: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Elenco non raggiungibile: HTTP {}",
+            response.status()
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err("Elenco troppo grande".to_owned());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("Elenco non leggibile: {error}"))?;
+    if bytes.len() > limit {
+        return Err("Elenco troppo grande".to_owned());
+    }
+    Ok(bytes.to_vec())
 }
 
 async fn fetch_directory_csv(url: &str) -> Result<String, String> {
@@ -2328,6 +2449,43 @@ mod tests {
         assert_eq!(cai.archive, 1);
         assert_eq!(cai.visited_pages, 2);
         assert_eq!(cai.completed_at.as_deref(), Some(now));
+    }
+
+    #[test]
+    fn coverage_report_folds_mismatched_pairs_and_flags_generic_rows() {
+        let db = Connection::open_in_memory().unwrap();
+        setup_schema(&db).unwrap();
+        for (id, category, subcategory) in [
+            ("c1", "Istruzione", Some("Biblioteca")),
+            ("c2", "Istruzione", None),
+        ] {
+            db.execute(
+                "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,
+                    validation_notes,source_file,category,subcategory,contact_kind,paese,
+                    classification_method,classification_confidence,classification_evidence,
+                    needs_review,regione)
+                 VALUES(?1,?1||'@example.test',?1,'example.test','test','valid','[]','x',
+                    ?2,?3,'non_determinato','Italia','discovery',0,'[]',0,'Lombardia')",
+                params![id, category, subcategory],
+            )
+            .unwrap();
+        }
+        let rows = coverage_report_for(&db).unwrap();
+        assert!(rows.iter().all(|row| row.taxonomy_valid));
+        let find = |category: &str, subcategory: &str| {
+            rows.iter()
+                .find(|row| {
+                    row.category == category && row.subcategory.as_deref() == Some(subcategory)
+                })
+                .unwrap()
+        };
+        assert_eq!(find("Cultura", "Biblioteca").contacts, 1);
+        assert!(find("Cultura", "Biblioteca").catalog_lists >= 2);
+        assert_eq!(find("Istruzione", "Altro ente formativo").contacts, 1);
+        assert!(find("Istruzione", "Altro ente formativo").generic);
+        assert!(!find("Istruzione", "Primaria").generic);
+        assert!(find("Istruzione", "Primaria").catalog_lists >= 2);
+        assert!(find("Pubblica amministrazione", "Comune").catalog_lists >= 1);
     }
 
     #[test]
