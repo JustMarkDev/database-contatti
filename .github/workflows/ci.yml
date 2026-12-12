@@ -42,8 +42,6 @@ jobs:
               - '.github/workflows/**'
             native:
               - 'src-tauri/**'
-              - 'package.json'
-              - 'bun.lock'
               - '.github/workflows/**'
 
   frontend-checks:
