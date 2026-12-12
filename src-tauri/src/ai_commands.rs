@@ -253,6 +253,22 @@ pub(crate) async fn start_ai_classification(
 ) -> Result<AiEnrichmentReport, String> {
     request.thinking = true;
     request.timeout_seconds = request.timeout_seconds.max(600);
+    let needs_default_escalation = request
+        .selection
+        .provider
+        .trim()
+        .eq_ignore_ascii_case(crate::ai_selection::PROVIDER_CASCADE)
+        && request
+            .selection
+            .escalation_model
+            .as_deref()
+            .is_none_or(|model| model.trim().is_empty());
+    if needs_default_escalation {
+        let status = crate::ai_opencode::detect_opencode().await?;
+        if !status.selected_model.is_empty() {
+            request.selection.escalation_model = Some(status.selected_model);
+        }
+    }
     request.selection = request.selection.normalize()?;
     let provider = request.selection.provider.clone();
     let model = request.selection.run_model_label();

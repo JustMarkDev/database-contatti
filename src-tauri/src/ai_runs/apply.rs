@@ -215,8 +215,8 @@ pub(super) fn inference_source_label(source: Option<&str>) -> &'static str {
     match source {
         Some("jev") => "Jev",
         Some("snap") => "SubQ Snap",
-        Some("muse-minimal") => "Muse Spark",
-        Some("muse-high") => "Muse Spark (retry)",
+        Some("muse-minimal") => "OpenCode",
+        Some("muse-high") => "OpenCode (retry)",
         _ => "IA",
     }
 }

@@ -18,7 +18,8 @@ import { platform } from "../platform";
 import { Button } from "../components/ui/button";
 import { Card, CardContent, CardHeader } from "../components/ui/card";
 import { Icon } from "../components/Icon";
-import { withOpenCodePrefs } from "../features/opencodePrefs";
+import { confirmDialog } from "../components/ui/confirm-dialog";
+import { loadOpenCodePrefs, withOpenCodePrefs } from "../features/opencodePrefs";
 import { Progress } from "../components/ui/progress";
 import type {
   AiFieldChange,
@@ -42,8 +43,6 @@ const CASCADE_REQUEST: AiStartRequest = {
   model: "subq-snap-1.3",
   decisionModel: "subq-snap-1.3",
   escalationProvider: "opencode",
-  escalationModel: "opencode-go/muse-spark-1.3-contributor",
-  escalationEffort: "xhigh",
   confidenceThreshold: 0.6,
   gapNoulThreshold: 0.55,
   subcategoryFloor: 0.5,
@@ -121,9 +120,9 @@ function sourceLabel(evidence: string[]): string | null {
     case "jev":
       return "Jev";
     case "muse-minimal":
-      return "Muse Spark";
+      return "OpenCode";
     case "muse-high":
-      return "Muse Spark (retry)";
+      return "OpenCode (retry)";
     default:
       return marker.slice(4);
   }
@@ -423,7 +422,18 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
       ? "<0.1"
       : percent.toFixed(percent % 1 === 0 ? 0 : 1);
 
-  async function start() {
+  async function startReclassifyAll() {
+    const confirmed = await confirmDialog({
+      title: "Riclassificare tutto il database?",
+      description:
+        "Rielabora tutti i contatti, anche quelli già classificati, con il modello scelto nelle Impostazioni. Richiede più tempo e più crediti.",
+      actionLabel: "Riclassifica tutto",
+      cancelLabel: "Annulla",
+    });
+    if (confirmed) await start(true);
+  }
+
+  async function start(force = false) {
     setPendingAction("start");
     setActionMessage("Avvio arricchimento…");
     setProgress(null);
@@ -433,12 +443,12 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
       {
         id: `start:${Date.now()}`,
         at: Date.now(),
-        text: "Avvio arricchimento Cascade SubQ Snap → Muse Spark 1.3",
+        text: `${force ? "Avvio riclassificazione completa" : "Avvio arricchimento"} SubQ Snap → ${loadOpenCodePrefs().model ?? "modello OpenCode predefinito"}`,
       },
     ]);
     try {
       window.setTimeout(() => void refreshLifecycle(), 50);
-      await startAiClassification(withOpenCodePrefs(CASCADE_REQUEST));
+      await startAiClassification(withOpenCodePrefs({ ...CASCADE_REQUEST, force }));
       await refresh();
       await refreshLifecycle();
     } catch (error) {
@@ -569,6 +579,15 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
                 />
                 {primaryLabel}
               </Button>
+              {!runActive && !runPaused && (
+                <Button
+                  variant="outline"
+                  onClick={() => void startReclassifyAll()}
+                  disabled={primaryDisabled}
+                >
+                  Riclassifica tutto
+                </Button>
+              )}
               {(runActive || runPaused) && (
                 <Button
                   variant="outline"

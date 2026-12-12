@@ -558,6 +558,37 @@ describe("App orchestration", () => {
     expect(await screen.findByText("Indirizzo aggiunto alla blacklist")).toBeInTheDocument();
   });
 
+  it("reclassify all starts a forced run with the model chosen in settings", async () => {
+    localStorage.setItem(
+      "opencode_prefs",
+      JSON.stringify({ model: "opencode/deepseek-v4.1-flash-free", effort: null }),
+    );
+    invoke.mockImplementation((command: string) =>
+      command === "start_ai_classification"
+        ? Promise.resolve({ processed: 0, updated: 0, skipped: 0, errors: [], misclassified: [] })
+        : defaultInvoke(command),
+    );
+    render(<App />);
+    await screen.findByText("info@example.it");
+    await userEvent.click(screen.getByTitle("Classificazione IA"));
+    await userEvent.click(screen.getByRole("button", { name: "Riclassifica tutto" }));
+    const dialog = await screen.findByRole("alertdialog");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Riclassifica tutto" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "start_ai_classification",
+        expect.objectContaining({
+          request: expect.objectContaining({
+            provider: "cascade",
+            force: true,
+            escalationModel: "opencode/deepseek-v4.1-flash-free",
+          }),
+        }),
+      ),
+    );
+    localStorage.removeItem("opencode_prefs");
+  });
+
   it("disables conflicting actions and renders AI progress while a run is active", async () => {
     let started = false;
     invoke.mockImplementation((command: string) => {
@@ -603,12 +634,14 @@ describe("App orchestration", () => {
             provider: "cascade",
             mode: "full",
             escalationProvider: "opencode",
-            escalationModel: "opencode-go/muse-spark-1.3-contributor",
-            escalationEffort: "xhigh",
           }),
         }),
       ),
     );
+    const startCall = vi
+      .mocked(invoke)
+      .mock.calls.find(([command]) => command === "start_ai_classification");
+    expect(startCall?.[1]).not.toHaveProperty("request.escalationModel");
     expect(await screen.findByRole("button", { name: "Ferma" })).toBeEnabled();
     fireEvent.click(screen.getByTitle("Contatti"));
     expect(screen.getByRole("button", { name: /Importa contatti/ })).toBeEnabled();

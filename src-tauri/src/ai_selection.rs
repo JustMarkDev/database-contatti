@@ -7,9 +7,6 @@ pub const DEFAULT_CASCADE_CONFIDENCE: f64 = 0.6;
 pub const DEFAULT_GAP_NOUL_THRESHOLD: f64 = 0.55;
 pub const DEFAULT_SUBCATEGORY_FLOOR: f64 = 0.5;
 pub const DEFAULT_CHEAP_SKIP_SUB_ABOVE: f64 = 0.88;
-pub const DEFAULT_OPENCODE_ESCALATION_MODEL: &str = "opencode-go/muse-spark-1.3-contributor";
-pub const DEFAULT_OPENCODE_ESCALATION_EFFORT: &str = "xhigh";
-pub const DEFAULT_OPENCODE_RETRY_EFFORT: &str = "xhigh";
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
@@ -68,8 +65,8 @@ impl Default for ProviderSelection {
             model: SUBQ_DEFAULT_MODEL.to_owned(),
             effort: None,
             escalation_provider: Some(PROVIDER_OPENCODE.to_owned()),
-            escalation_model: Some(DEFAULT_OPENCODE_ESCALATION_MODEL.to_owned()),
-            escalation_effort: Some(DEFAULT_OPENCODE_ESCALATION_EFFORT.to_owned()),
+            escalation_model: None,
+            escalation_effort: None,
             decision_model: default_decision_model(),
             confidence_threshold: default_confidence(),
             gap_noul_threshold: default_gap_threshold(),
@@ -96,23 +93,10 @@ impl ProviderSelection {
                     "Provider di escalation non supportato: {escalation_provider}"
                 ));
             }
-            if self
-                .escalation_model
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .is_empty()
-            {
-                self.escalation_model = Some(DEFAULT_OPENCODE_ESCALATION_MODEL.to_owned());
-            }
-            if self
-                .escalation_effort
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .is_empty()
-            {
-                self.escalation_effort = Some(DEFAULT_OPENCODE_ESCALATION_EFFORT.to_owned());
+            for value in [&mut self.escalation_model, &mut self.escalation_effort] {
+                if value.as_deref().is_some_and(|text| text.trim().is_empty()) {
+                    *value = None;
+                }
             }
             if is_retired_decision_model(&self.decision_model) {
                 self.decision_model = default_decision_model();
@@ -170,9 +154,7 @@ impl ProviderSelection {
 
     pub fn generative_model(&self) -> &str {
         if self.provider == PROVIDER_CASCADE {
-            self.escalation_model
-                .as_deref()
-                .unwrap_or(self.model.as_str())
+            self.escalation_model.as_deref().unwrap_or("")
         } else {
             self.model.as_str()
         }
@@ -187,11 +169,7 @@ impl ProviderSelection {
     }
 
     pub fn generative_retry_effort(&self) -> Option<&str> {
-        if self.provider == PROVIDER_CASCADE && self.generative_provider_id() == PROVIDER_OPENCODE {
-            Some(DEFAULT_OPENCODE_RETRY_EFFORT)
-        } else {
-            self.generative_effort()
-        }
+        self.generative_effort()
     }
 
     pub fn run_model_label(&self) -> String {
@@ -233,44 +211,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cascade_defaults_escalation_to_opencode_muse_spark() {
-        assert_eq!(
-            DEFAULT_OPENCODE_ESCALATION_MODEL,
-            "opencode-go/muse-spark-1.3-contributor"
-        );
-        assert_eq!(DEFAULT_OPENCODE_ESCALATION_EFFORT, "xhigh");
+    fn cascade_never_forces_an_escalation_model_or_effort() {
         let selection = ProviderSelection {
             provider: PROVIDER_CASCADE.to_owned(),
             model: String::new(),
             escalation_provider: None,
-            escalation_model: None,
-            escalation_effort: None,
+            escalation_model: Some("  ".to_owned()),
+            escalation_effort: Some(String::new()),
             ..ProviderSelection::default()
         }
         .normalize()
         .unwrap();
         assert_eq!(selection.generative_provider_id(), PROVIDER_OPENCODE);
+        assert_eq!(selection.escalation_model, None);
+        assert_eq!(selection.escalation_effort, None);
+        assert_eq!(selection.generative_retry_effort(), None);
+        assert_eq!(selection.generative_model(), "");
+        let chosen = ProviderSelection {
+            provider: PROVIDER_CASCADE.to_owned(),
+            escalation_model: Some("opencode/deepseek-v4.1-flash-free".to_owned()),
+            escalation_effort: Some("low".to_owned()),
+            ..ProviderSelection::default()
+        }
+        .normalize()
+        .unwrap();
         assert_eq!(
-            selection.escalation_model.as_deref(),
-            Some(DEFAULT_OPENCODE_ESCALATION_MODEL)
+            chosen.generative_model(),
+            "opencode/deepseek-v4.1-flash-free"
         );
+        assert_eq!(chosen.generative_effort(), Some("low"));
+        assert_eq!(chosen.generative_retry_effort(), Some("low"));
         assert_eq!(
-            selection.escalation_effort.as_deref(),
-            Some(DEFAULT_OPENCODE_ESCALATION_EFFORT)
+            chosen.run_model_label(),
+            "cascade/subq-snap-1.3+opencode/deepseek-v4.1-flash-free"
         );
-        assert_eq!(
-            selection.generative_retry_effort(),
-            Some(DEFAULT_OPENCODE_RETRY_EFFORT)
-        );
-        assert_eq!(selection.generative_effort(), Some("xhigh"));
-        assert_eq!(selection.generative_retry_effort(), Some("xhigh"));
-        let label = selection.run_model_label();
-        assert!(label.starts_with("cascade/"));
-        assert_eq!(
-            label,
-            "cascade/subq-snap-1.3+opencode-go/muse-spark-1.3-contributor"
-        );
-        assert!(!label.contains("opencode/opencode-go"));
     }
 
     #[test]
@@ -298,7 +272,7 @@ mod tests {
             provider: PROVIDER_CASCADE.to_owned(),
             escalation_provider: Some(PROVIDER_OPENCODE.to_owned()),
             escalation_model: Some("muse-spark-1.3-contributor".to_owned()),
-            escalation_effort: Some(DEFAULT_OPENCODE_ESCALATION_EFFORT.to_owned()),
+            escalation_effort: Some("xhigh".to_owned()),
             ..ProviderSelection::default()
         }
         .normalize()

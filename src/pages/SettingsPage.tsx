@@ -68,7 +68,7 @@ function isFreeModel(id: string) {
   return /(?:^|[-_:])free$/i.test(id);
 }
 
-const OPENCODE_PROVIDER_ORDER = ["opencode-go", "opencode"];
+const OPENCODE_PROVIDER_ORDER = ["opencode", "opencode-go"];
 const OPENCODE_PROVIDER_LABELS: Record<string, string> = {
   "opencode-go": "OpenCode Go (abbonamento)",
   opencode: "OpenCode",

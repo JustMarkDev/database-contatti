@@ -541,9 +541,9 @@ async fn process_ai_run_provider_batched(
                                         Some("muse-minimal") => selection
                                             .generative_effort()
                                             .unwrap_or("minimal"),
-                                        Some("muse-high") => {
-                                            crate::ai_selection::DEFAULT_OPENCODE_RETRY_EFFORT
-                                        }
+                                        Some("muse-high") => selection
+                                            .generative_retry_effort()
+                                            .unwrap_or("default"),
                                         _ => "low",
                                     }
                                 })
@@ -627,7 +627,7 @@ async fn process_ai_run_provider_batched(
                                             "{} · {}",
                                             item.contact.email,
                                             if cascade_retry {
-                                                "coda Muse Spark (xhigh) · Muse Spark senza output"
+                                                "coda OpenCode (xhigh) · OpenCode senza output"
                                             } else {
                                                 "pianificato per riesame ad alto sforzo"
                                             }
@@ -1037,10 +1037,10 @@ async fn process_ai_run_provider_batched(
                                         Some("muse-minimal") => selection
                                             .generative_effort()
                                             .unwrap_or("minimal"),
-                                        Some("muse-high") => {
-                                            crate::ai_selection::DEFAULT_OPENCODE_RETRY_EFFORT
-                                        }
-                                        _ => crate::ai_selection::DEFAULT_OPENCODE_ESCALATION_EFFORT,
+                                        Some("muse-high") => selection
+                                            .generative_retry_effort()
+                                            .unwrap_or("default"),
+                                        _ => selection.generative_effort().unwrap_or("default"),
                                     }
                                 })
                                 .to_string();
@@ -1106,9 +1106,10 @@ async fn process_ai_run_provider_batched(
                                     "provider": usage_provider.provider_id(),
                                     "batch_size": BATCH_SIZE,
                                     "effort": if cascade_retry {
-                                        crate::ai_selection::DEFAULT_OPENCODE_RETRY_EFFORT
+                                        selection.generative_retry_effort().unwrap_or("default")
                                     } else {
-                                        crate::ai_selection::DEFAULT_OPENCODE_ESCALATION_EFFORT                                    }
+                                        selection.generative_effort().unwrap_or("default")
+                                    }
                                 })
                                 .to_string();
 

@@ -186,6 +186,21 @@ fn check_authenticated(binary: &PathBuf) -> bool {
         .is_some_and(|output| auth_output_authenticated(&String::from_utf8_lossy(&output.stdout)))
 }
 
+pub(crate) fn default_model(models: &[OpenCodeModelInfo]) -> String {
+    let free_base = |id: &str| {
+        id.strip_prefix(&format!("{OPENCODE_PROVIDER_ID}/"))
+            .is_some_and(|name| name.ends_with("-free"))
+    };
+    let base = |id: &str| id.starts_with(&format!("{OPENCODE_PROVIDER_ID}/"));
+    models
+        .iter()
+        .find(|model| free_base(&model.id))
+        .or_else(|| models.iter().find(|model| base(&model.id)))
+        .or_else(|| models.first())
+        .map(|model| model.id.clone())
+        .unwrap_or_default()
+}
+
 fn inspect_opencode() -> OpenCodeStatus {
     let Some(binary) = binary_path() else {
         return OpenCodeStatus {
@@ -205,12 +220,7 @@ fn inspect_opencode() -> OpenCodeStatus {
         Err(error) => (Vec::new(), Some(error)),
     };
     let authenticated = check_authenticated(&binary);
-    let selected_model = models
-        .iter()
-        .map(|model| model.id.clone())
-        .find(|id| id.contains("muse-spark"))
-        .or_else(|| models.first().map(|model| model.id.clone()))
-        .unwrap_or_default();
+    let selected_model = default_model(&models);
     let selected_effort = models
         .iter()
         .find(|model| model.id == selected_model)
@@ -571,6 +581,23 @@ impl InferenceProvider for OpenCodeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_model_prefers_free_base_opencode_over_go_subscription() {
+        let models = parse_models_plain(
+            "opencode-go/muse-spark-1.3-contributor\nopencode-go/subq-savant-1.4-free\nopencode/big-pickle\nopencode/deepseek-v4.1-flash-free\n",
+        );
+        assert_eq!(default_model(&models), "opencode/deepseek-v4.1-flash-free");
+        let models =
+            parse_models_plain("opencode-go/muse-spark-1.3-contributor\nopencode/big-pickle\n");
+        assert_eq!(default_model(&models), "opencode/big-pickle");
+        let models = parse_models_plain("opencode-go/muse-spark-1.3-contributor\n");
+        assert_eq!(
+            default_model(&models),
+            "opencode-go/muse-spark-1.3-contributor"
+        );
+        assert_eq!(default_model(&[]), "");
+    }
 
     #[test]
     fn parse_version_output_reads_version() {
