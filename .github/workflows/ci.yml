@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -9,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   detect-changed-areas:
@@ -55,6 +57,12 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
           bun-version: 1.4.4
+      - name: Cache Bun downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
       - name: Install locked dependencies
         run: bun install --frozen-lockfile
       - name: Check
@@ -66,18 +74,19 @@ jobs:
       - name: Audit Bun dependencies
         run: bun audit
 
-  native-checks:
-    name: Rust and Tauri checks
+  # Fast Rust signal on Linux for every pull request. No Windows or macOS
+  # runners here: the app ships for Windows only, and the full Windows build
+  # is validated on main and again by the release workflow.
+  rust-checks:
+    name: Rust checks
     needs: detect-changed-areas
     if: needs.detect-changed-areas.outputs.native == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - windows-latest
-          - macos-latest
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
@@ -90,16 +99,53 @@ jobs:
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: src-tauri
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457
         with:
           tool: cargo-audit,cargo-nextest
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
       - name: Check Rust
         run: bun run check:rust
       - name: Test Rust backend
         run: bun run test:rust
       - name: Audit Cargo dependencies
-        run: cargo audit --file src-tauri/Cargo.lock --target-os macos --target-os windows
+        run: cargo audit --file src-tauri/Cargo.lock --target-os windows
+
+  # Windows-only platform validation, kept off pull requests so feedback stays
+  # under a few minutes. Runs after merge and before the next release.
+  windows-checks:
+    name: Windows checks
+    needs: detect-changed-areas
+    if: github.event_name == 'push' && needs.detect-changed-areas.outputs.native == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: src-tauri
+          shared-key: windows
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457
+        with:
+          tool: cargo-audit,cargo-nextest
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
+      - name: Check Rust
+        run: bun run check:rust
+      - name: Test Rust backend
+        run: bun run test:rust
 
   final-required-gate:
     name: CI
@@ -109,13 +155,16 @@ jobs:
     needs:
       - detect-changed-areas
       - frontend-checks
-      - native-checks
+      - rust-checks
+      - windows-checks
     env:
       DETECT_RESULT: ${{ needs.detect-changed-areas.result }}
       FRONTEND_CHANGED: ${{ needs.detect-changed-areas.outputs.frontend }}
       FRONTEND_RESULT: ${{ needs.frontend-checks.result }}
       NATIVE_CHANGED: ${{ needs.detect-changed-areas.outputs.native }}
-      NATIVE_RESULT: ${{ needs.native-checks.result }}
+      RUST_RESULT: ${{ needs.rust-checks.result }}
+      WINDOWS_EXPECTED: ${{ github.event_name == 'push' }}
+      WINDOWS_RESULT: ${{ needs.windows-checks.result }}
     steps:
       - name: Verify required job states
         shell: bash
@@ -130,7 +179,11 @@ jobs:
           fi
 
           if [[ "$NATIVE_CHANGED" == "true" ]]; then
-            test "$NATIVE_RESULT" = "success"
+            test "$RUST_RESULT" = "success"
           else
-            test "$NATIVE_RESULT" = "skipped"
+            test "$RUST_RESULT" = "skipped"
+          fi
+
+          if [[ "$WINDOWS_EXPECTED" == "true" && "$NATIVE_CHANGED" == "true" ]]; then
+            test "$WINDOWS_RESULT" = "success"
           fi
