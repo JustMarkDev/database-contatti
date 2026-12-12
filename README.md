@@ -69,7 +69,7 @@ blacklist conserva i contatti già importati.
 
 L'app stessa fa da server [MCP](https://modelcontextprotocol.io) su stdio quando
 viene avviata con `--mcp`. Il comando esatto da registrare nel client è in
-**Impostazioni → Automazioni**, con il pulsante per copiarlo. Per esempio con
+**Impostazioni → Servizi**, con il pulsante per copiarlo. Per esempio con
 Claude Code:
 
 ```sh
@@ -83,19 +83,21 @@ aperta e aggiornata l'app. In sviluppo si può usare anche il binario
 `database-contatti-mcp`.
 
 Strumenti in lettura: `search_contacts`, `list_filter_options`, `get_overview`,
-`list_automations`, `list_search_runs`, `list_found_contacts`, `search_blacklist`.
+`get_task`, `list_tasks`, `list_search_runs`, `list_found_contacts`,
+`search_blacklist`.
 
-Strumenti in scrittura: `create_automation`, `update_automation`,
-`run_automation_now`, `delete_automation`, `add_found_contacts`,
-`add_to_blacklist`, `remove_from_blacklist`, `delete_contacts`.
+Strumenti in scrittura: `start_contact_search`, `start_ai_enrichment`,
+`cancel_task`, `add_found_contacts`, `add_to_blacklist`, `remove_from_blacklist`,
+`delete_contacts`.
 
-Le automazioni sono ricerche contatti (stessa logica di **Cerca contatti** a
-partire da una richiesta in linguaggio naturale) o arricchimenti IA, una tantum o
-ripetuti (minimo ogni ora). Le esegue l'app mentre è aperta, una alla volta e solo
-quando non è già in corso una ricerca, un'importazione o un'esecuzione IA; quelle
-scadute ad app chiusa partono alla riapertura. Usano il modello OpenCode e le
-pagine per sito scelti nelle Impostazioni. Attenzione: i dati letti vengono
-inviati al fornitore dell'assistente collegato.
+`start_contact_search` mette in coda una ricerca con la stessa logica di **Cerca
+contatti**, a partire da una richiesta in linguaggio naturale; `start_ai_enrichment`
+mette in coda un arricchimento IA. L'app aperta esegue le attività in coda una
+alla volta, solo quando non è già in corso una ricerca, un'importazione o
+un'esecuzione IA, con il modello OpenCode e le pagine per sito scelti nelle
+Impostazioni. L'esito si legge con `get_task`. La pianificazione (ripetere una
+ricerca ogni giorno, per esempio) spetta al client MCP. Attenzione: i dati letti
+vengono inviati al fornitore dell'assistente collegato.
 
 ## Prerequisiti
 

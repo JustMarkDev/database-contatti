@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { detectOpencode, detectSubq, getSubqApiKey, setSubqApiKey } from "../api/ai";
-import { syncAutomationPrefs } from "../api/automations";
+import { getMcpCommand, syncAutomationPrefs } from "../api/agentTasks";
 import { exportDatabaseBackup, importDatabaseBackup } from "../api/backup";
 import { clearBlacklist } from "../api/blacklist";
 import { clearContacts, refreshDashboard } from "../api/contacts";
@@ -35,7 +35,6 @@ import {
 } from "../components/ui/select";
 import { Icon } from "../components/Icon";
 import { PageTabs } from "../components/PageTabs";
-import { AutomationsTab } from "./AutomationsTab";
 import {
   loadExplorePrefs,
   PAGES_PER_SITE_OPTIONS,
@@ -95,7 +94,7 @@ function formatCount(value: number) {
   return value.toLocaleString("it-IT");
 }
 
-type Tab = "services" | "credits" | "automations" | "data";
+type Tab = "services" | "credits" | "data";
 
 type Props = {
   active: boolean;
@@ -238,6 +237,7 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
   const [contextdevKey, setContextdevKey] = useState<ApiKeyView | null>(null);
   const [loading, setLoading] = useState(true);
   const [prefs, setPrefs] = useState<OpenCodePrefs>(loadOpenCodePrefs);
+  const [mcpCommand, setMcpCommand] = useState<string | null>(null);
 
   function updatePrefs(next: OpenCodePrefs) {
     setPrefs(next);
@@ -252,6 +252,10 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
       detectSubq().then(setSubq, () => setSubq(null)),
       getSubqApiKey().then(setSubqKey, () => setSubqKey(null)),
       getContextdevApiKey().then(setContextdevKey, () => setContextdevKey(null)),
+      getMcpCommand().then(
+        (command) => setMcpCommand(typeof command === "string" ? command : null),
+        () => setMcpCommand(null),
+      ),
     ]);
     setLoading(false);
   }, []);
@@ -435,6 +439,31 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
           onSave={saveContextdevKey}
         />
       </ServiceRow>
+      {mcpCommand && (
+        <ServiceRow
+          name="Agenti esterni (MCP)"
+          role="Leggono i contatti e avviano ricerche: registra questo comando nel client MCP"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <code className="settings-code" aria-label="Comando MCP">
+              {mcpCommand}
+            </code>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() =>
+                void navigator.clipboard.writeText(mcpCommand).then(
+                  () => toast.success("Comando copiato."),
+                  () => toast.error("Copia non riuscita: seleziona il testo e copialo a mano."),
+                )
+              }
+            >
+              Copia
+            </Button>
+          </div>
+        </ServiceRow>
+      )}
     </SettingsGroup>
   );
 }
@@ -865,7 +894,6 @@ export function SettingsPage({
         tabs={[
           { value: "services", label: "Servizi" },
           { value: "credits", label: "Crediti" },
-          { value: "automations", label: "Automazioni" },
           { value: "data", label: "Dati" },
         ]}
       />
@@ -873,7 +901,6 @@ export function SettingsPage({
       <div className="settings-body">
         {tab === "services" && <ServicesTab active={active} onOpenSetup={onOpenSetup} />}
         {tab === "credits" && <CreditsTab active={active} />}
-        {tab === "automations" && <AutomationsTab active={active} />}
         {tab === "data" && (
           <>
             <SettingsGroup title="Backup">

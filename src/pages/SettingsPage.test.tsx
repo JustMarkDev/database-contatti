@@ -23,6 +23,10 @@ vi.mock("../api/backup", () => ({
   importDatabaseBackup: vi.fn(),
 }));
 vi.mock("../api/blacklist", () => ({ clearBlacklist: vi.fn() }));
+vi.mock("../api/agentTasks", () => ({
+  getMcpCommand: vi.fn(() => Promise.resolve('"C:\\App\\Database Contatti.exe" --mcp')),
+  syncAutomationPrefs: vi.fn(() => Promise.resolve()),
+}));
 vi.mock("../api/contacts", () => ({
   clearContacts: vi.fn(),
   refreshDashboard: vi.fn(),
@@ -58,6 +62,10 @@ describe("SettingsPage", () => {
     );
 
     expect(await screen.findByText("v1.2.3")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Comando MCP")).toHaveTextContent(
+      '"C:\\App\\Database Contatti.exe" --mcp',
+    );
+    expect(screen.queryByRole("tab", { name: "Automazioni" })).not.toBeInTheDocument();
     expect(screen.getByLabelText("Versione applicazione 1.2.3")).toBeInTheDocument();
   });
 });

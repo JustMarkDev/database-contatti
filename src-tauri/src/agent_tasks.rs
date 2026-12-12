@@ -5,49 +5,23 @@ use std::time::Duration;
 pub(crate) const KIND_CONTACT_SEARCH: &str = "contact_search";
 pub(crate) const KIND_AI_ENRICHMENT: &str = "ai_enrichment";
 const PREFS_KEY: &str = "automation_prefs";
-const MIN_EVERY_MINUTES: i64 = 60;
 const MAX_SITES_PER_RUN: usize = 500;
 const MAX_EXPLORE_ROUNDS: usize = 50;
-const TICK: Duration = Duration::from_secs(30);
+const TICK: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
-pub(crate) struct ScheduledJob {
+pub(crate) struct Task {
     pub(crate) id: String,
     pub(crate) kind: String,
     pub(crate) label: String,
     pub(crate) request: String,
     pub(crate) reclassify_all: bool,
-    pub(crate) every_minutes: Option<i64>,
-    pub(crate) enabled: bool,
-    pub(crate) next_run_at: Option<String>,
     pub(crate) status: String,
-    pub(crate) last_started_at: Option<String>,
-    pub(crate) last_finished_at: Option<String>,
-    pub(crate) last_outcome: Option<String>,
-    pub(crate) last_summary: Option<String>,
-    pub(crate) run_count: i64,
+    pub(crate) queued_at: Option<String>,
+    pub(crate) started_at: Option<String>,
+    pub(crate) finished_at: Option<String>,
+    pub(crate) result: Option<String>,
     pub(crate) created_by: String,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(crate) struct NewJob {
-    pub(crate) kind: String,
-    pub(crate) label: Option<String>,
-    pub(crate) request: Option<String>,
-    pub(crate) reclassify_all: bool,
-    pub(crate) every_minutes: Option<i64>,
-    pub(crate) start_in_minutes: Option<i64>,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(crate) struct JobPatch {
-    pub(crate) label: Option<String>,
-    pub(crate) request: Option<String>,
-    pub(crate) reclassify_all: Option<bool>,
-    pub(crate) every_minutes: Option<i64>,
-    pub(crate) enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -65,176 +39,102 @@ fn iso(seconds: Option<i64>) -> Option<String> {
         .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
-fn job_from_row(row: &Row<'_>) -> rusqlite::Result<ScheduledJob> {
-    Ok(ScheduledJob {
+fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
+    let running = row.get::<_, String>("status")? == "running";
+    let queued: bool = row.get("enabled")?;
+    let outcome: Option<String> = row.get("last_outcome")?;
+    let status = if running {
+        "running"
+    } else if queued {
+        "queued"
+    } else if outcome.as_deref() == Some("ok") {
+        "done"
+    } else {
+        "failed"
+    };
+    Ok(Task {
         id: row.get("id")?,
         kind: row.get("kind")?,
         label: row.get("label")?,
         request: row.get("request")?,
         reclassify_all: row.get("reclassify_all")?,
-        every_minutes: row.get("every_minutes")?,
-        enabled: row.get("enabled")?,
-        next_run_at: iso(row.get("next_run_at")?),
-        status: row.get("status")?,
-        last_started_at: iso(row.get("last_started_at")?),
-        last_finished_at: iso(row.get("last_finished_at")?),
-        last_outcome: row.get("last_outcome")?,
-        last_summary: row.get("last_summary")?,
-        run_count: row.get("run_count")?,
+        status: status.to_owned(),
+        queued_at: iso(row.get("created_at")?),
+        started_at: iso(row.get("last_started_at")?),
+        finished_at: iso(row.get("last_finished_at")?),
+        result: row.get("last_summary")?,
         created_by: row.get("created_by")?,
     })
 }
 
-fn clean(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
-fn validate_every(every_minutes: Option<i64>) -> Result<Option<i64>, String> {
-    match every_minutes {
-        None | Some(0) => Ok(None),
-        Some(minutes) if minutes >= MIN_EVERY_MINUTES => Ok(Some(minutes)),
-        Some(_) => Err(format!(
-            "La ripetizione minima è ogni {MIN_EVERY_MINUTES} minuti"
-        )),
-    }
-}
-
-fn default_label(kind: &str, request: &str, reclassify_all: bool) -> String {
-    match kind {
-        KIND_CONTACT_SEARCH => format!("Cerca contatti: {request}"),
-        _ if reclassify_all => "Riclassifica tutto il database".to_owned(),
-        _ => "Arricchisci database".to_owned(),
-    }
-}
-
-pub(crate) fn get_job(db: &Connection, id: &str) -> Result<ScheduledJob, String> {
+pub(crate) fn get_task(db: &Connection, id: &str) -> Result<Task, String> {
     db.query_row(
         "SELECT * FROM scheduled_jobs WHERE id=?1",
         params![id],
-        job_from_row,
+        task_from_row,
     )
     .optional()
     .map_err(|error| error.to_string())?
-    .ok_or_else(|| format!("Automazione non trovata: {id}"))
+    .ok_or_else(|| format!("Attività non trovata: {id}"))
 }
 
-pub(crate) fn list_jobs(db: &Connection) -> Result<Vec<ScheduledJob>, String> {
+pub(crate) fn list_tasks(db: &Connection, limit: usize) -> Result<Vec<Task>, String> {
     let mut statement = db
-        .prepare(
-            "SELECT * FROM scheduled_jobs
-             ORDER BY enabled DESC, coalesce(next_run_at, 9223372036854775807), created_at",
-        )
+        .prepare("SELECT * FROM scheduled_jobs ORDER BY created_at DESC, rowid DESC LIMIT ?1")
         .map_err(|error| error.to_string())?;
     statement
-        .query_map([], job_from_row)
+        .query_map(params![limit as i64], task_from_row)
         .map_err(|error| error.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())
 }
 
-pub(crate) fn create_job(
+pub(crate) fn queue_task(
     db: &Connection,
-    job: &NewJob,
+    kind: &str,
+    request: &str,
+    reclassify_all: bool,
     created_by: &str,
     now: i64,
-) -> Result<ScheduledJob, String> {
-    let kind = job.kind.trim();
-    if kind != KIND_CONTACT_SEARCH && kind != KIND_AI_ENRICHMENT {
-        return Err(format!(
-            "Tipo di automazione non valido: {kind:?} (usa {KIND_CONTACT_SEARCH} o {KIND_AI_ENRICHMENT})"
-        ));
-    }
-    let request = clean(job.request.as_deref()).unwrap_or_default();
-    if kind == KIND_CONTACT_SEARCH && request.is_empty() {
-        return Err("Scrivi cosa cercare, per esempio «pro loco in Lombardia»".to_owned());
-    }
-    let reclassify_all = kind == KIND_AI_ENRICHMENT && job.reclassify_all;
-    let every = validate_every(job.every_minutes)?;
-    let start = now + job.start_in_minutes.unwrap_or(0).max(0) * 60;
-    let label = clean(job.label.as_deref())
-        .unwrap_or_else(|| default_label(kind, &request, reclassify_all));
+) -> Result<Task, String> {
+    let request = request.trim();
+    let label = match kind {
+        KIND_CONTACT_SEARCH if request.is_empty() => {
+            return Err("Scrivi cosa cercare, per esempio «pro loco in Lombardia»".to_owned());
+        }
+        KIND_CONTACT_SEARCH => format!("Cerca contatti: {request}"),
+        KIND_AI_ENRICHMENT if reclassify_all => "Riclassifica tutto il database".to_owned(),
+        KIND_AI_ENRICHMENT => "Arricchisci database".to_owned(),
+        other => return Err(format!("Tipo di attività non valido: {other:?}")),
+    };
     let id = crate::contacts::new_contact_id();
     db.execute(
         "INSERT INTO scheduled_jobs(id,kind,label,request,reclassify_all,every_minutes,enabled,
              next_run_at,status,created_by,created_at,updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,1,?7,'idle',?8,?9,?9)",
-        params![
-            id,
-            kind,
-            label,
-            request,
-            reclassify_all,
-            every,
-            start,
-            created_by,
-            now
-        ],
+         VALUES (?1,?2,?3,?4,?5,NULL,1,?6,'idle',?7,?6,?6)",
+        params![id, kind, label, request, reclassify_all, now, created_by],
     )
     .map_err(|error| error.to_string())?;
-    get_job(db, &id)
+    get_task(db, &id)
 }
 
-pub(crate) fn update_job(
-    db: &Connection,
-    id: &str,
-    patch: &JobPatch,
-    now: i64,
-) -> Result<ScheduledJob, String> {
-    let current = get_job(db, id)?;
-    let request = match patch.request.as_deref() {
-        Some(value) => clean(Some(value)).unwrap_or_default(),
-        None => current.request.clone(),
-    };
-    if current.kind == KIND_CONTACT_SEARCH && request.is_empty() {
-        return Err("La richiesta di ricerca non può essere vuota".to_owned());
+pub(crate) fn cancel_task(db: &Connection, id: &str) -> Result<(), String> {
+    let task = get_task(db, id)?;
+    if task.status != "queued" {
+        return Err(format!(
+            "L'attività è {}: si possono annullare solo quelle in coda",
+            task.status
+        ));
     }
-    let every = match patch.every_minutes {
-        Some(value) => validate_every(Some(value))?,
-        None => current.every_minutes,
-    };
-    let enabled = patch.enabled.unwrap_or(current.enabled);
-    let reclassify_all = current.kind == KIND_AI_ENRICHMENT
-        && patch.reclassify_all.unwrap_or(current.reclassify_all);
-    let label = clean(patch.label.as_deref()).unwrap_or(current.label);
-    let resume = enabled && !current.enabled;
     db.execute(
-        "UPDATE scheduled_jobs SET label=?2,request=?3,reclassify_all=?4,every_minutes=?5,enabled=?6,
-             next_run_at=CASE WHEN ?7 THEN ?8 WHEN next_run_at IS NULL AND ?6 THEN ?8 ELSE next_run_at END,
-             updated_at=?8
-         WHERE id=?1",
-        params![id, label, request, reclassify_all, every, enabled, resume, now],
+        "DELETE FROM scheduled_jobs WHERE id=?1 AND status='idle' AND enabled=1",
+        params![id],
     )
     .map_err(|error| error.to_string())?;
-    get_job(db, id)
-}
-
-pub(crate) fn delete_job(db: &Connection, id: &str) -> Result<(), String> {
-    let deleted = db
-        .execute("DELETE FROM scheduled_jobs WHERE id=?1", params![id])
-        .map_err(|error| error.to_string())?;
-    if deleted == 0 {
-        return Err(format!("Automazione non trovata: {id}"));
-    }
     Ok(())
 }
 
-pub(crate) fn run_job_now(db: &Connection, id: &str, now: i64) -> Result<ScheduledJob, String> {
-    let changed = db
-        .execute(
-            "UPDATE scheduled_jobs SET enabled=1,next_run_at=?2,updated_at=?2 WHERE id=?1",
-            params![id, now],
-        )
-        .map_err(|error| error.to_string())?;
-    if changed == 0 {
-        return Err(format!("Automazione non trovata: {id}"));
-    }
-    get_job(db, id)
-}
-
-pub(crate) fn claim_due_job(db: &Connection, now: i64) -> Result<Option<ScheduledJob>, String> {
+pub(crate) fn claim_next_task(db: &Connection, now: i64) -> Result<Option<Task>, String> {
     db.query_row(
         "UPDATE scheduled_jobs SET status='running',last_started_at=?1,updated_at=?1
          WHERE id=(SELECT id FROM scheduled_jobs
@@ -242,13 +142,13 @@ pub(crate) fn claim_due_job(db: &Connection, now: i64) -> Result<Option<Schedule
                    ORDER BY next_run_at, created_at LIMIT 1)
          RETURNING *",
         params![now],
-        job_from_row,
+        task_from_row,
     )
     .optional()
     .map_err(|error| error.to_string())
 }
 
-pub(crate) fn finish_job(
+pub(crate) fn finish_task(
     db: &Connection,
     id: &str,
     outcome: Result<String, String>,
@@ -259,11 +159,8 @@ pub(crate) fn finish_job(
         Err(error) => ("error", error),
     };
     db.execute(
-        "UPDATE scheduled_jobs SET status='idle',last_finished_at=?2,last_outcome=?3,last_summary=?4,
-             run_count=run_count+1,
-             next_run_at=CASE WHEN every_minutes IS NULL THEN NULL ELSE ?2+every_minutes*60 END,
-             enabled=CASE WHEN every_minutes IS NULL THEN 0 ELSE enabled END,
-             updated_at=?2
+        "UPDATE scheduled_jobs SET status='idle',enabled=0,next_run_at=NULL,last_finished_at=?2,
+             last_outcome=?3,last_summary=?4,run_count=run_count+1,updated_at=?2
          WHERE id=?1",
         params![id, now, label, summary],
     )
@@ -271,11 +168,9 @@ pub(crate) fn finish_job(
     Ok(())
 }
 
-pub(crate) fn release_interrupted_jobs(db: &Connection, now: i64) -> Result<usize, String> {
+pub(crate) fn requeue_interrupted_tasks(db: &Connection, now: i64) -> Result<usize, String> {
     db.execute(
-        "UPDATE scheduled_jobs SET status='idle',last_outcome='error',
-             last_summary='Interrotta dalla chiusura dell''app: riprovo alla prossima occasione',
-             next_run_at=coalesce(next_run_at,?1),enabled=1,updated_at=?1
+        "UPDATE scheduled_jobs SET status='idle',enabled=1,next_run_at=?1,updated_at=?1
          WHERE status='running'",
         params![now],
     )
@@ -539,7 +434,7 @@ pub(crate) async fn run_ai_enrichment(
     })
 }
 
-async fn execute(app: &tauri::AppHandle, job: &ScheduledJob) -> Result<String, String> {
+async fn execute(app: &tauri::AppHandle, job: &Task) -> Result<String, String> {
     match job.kind.as_str() {
         KIND_CONTACT_SEARCH => run_contact_search(app, &job.request).await,
         KIND_AI_ENRICHMENT => run_ai_enrichment(app, job.reclassify_all).await,
@@ -554,69 +449,31 @@ async fn tick(app: &tauri::AppHandle) -> Result<(), String> {
         {
             return Ok(None);
         }
-        claim_due_job(db, now())
+        claim_next_task(db, now())
     })
     .await?;
-    let Some(job) = claimed else {
+    let Some(task) = claimed else {
         return Ok(());
     };
-    println!("[automations] avvio {} \"{}\"", job.id, job.label);
-    let outcome = execute(app, &job).await;
-    println!("[automations] fine {} {:?}", job.id, outcome);
-    let id = job.id.clone();
-    blocking(app, move |db| finish_job(db, &id, outcome, now())).await?;
-    use tauri::Emitter;
-    let _ = app.emit("automations-changed", ());
-    Ok(())
+    println!("[tasks] avvio {} \"{}\"", task.id, task.label);
+    let outcome = execute(app, &task).await;
+    println!("[tasks] fine {} {:?}", task.id, outcome);
+    let id = task.id.clone();
+    blocking(app, move |db| finish_task(db, &id, outcome, now())).await
 }
 
 pub(crate) fn start(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = blocking(&app, |db| release_interrupted_jobs(db, now())).await {
-            eprintln!("[automations] ripristino fallito: {error}");
+        if let Err(error) = blocking(&app, |db| requeue_interrupted_tasks(db, now())).await {
+            eprintln!("[tasks] ripristino fallito: {error}");
         }
         loop {
             tokio::time::sleep(TICK).await;
             if let Err(error) = tick(&app).await {
-                eprintln!("[automations] {error}");
+                eprintln!("[tasks] {error}");
             }
         }
     });
-}
-
-#[tauri::command]
-pub(crate) async fn list_automations(app: tauri::AppHandle) -> Result<Vec<ScheduledJob>, String> {
-    blocking(&app, list_jobs).await
-}
-
-#[tauri::command]
-pub(crate) async fn create_automation(
-    app: tauri::AppHandle,
-    job: NewJob,
-) -> Result<ScheduledJob, String> {
-    blocking(&app, move |db| create_job(db, &job, "app", now())).await
-}
-
-#[tauri::command]
-pub(crate) async fn update_automation(
-    app: tauri::AppHandle,
-    id: String,
-    patch: JobPatch,
-) -> Result<ScheduledJob, String> {
-    blocking(&app, move |db| update_job(db, &id, &patch, now())).await
-}
-
-#[tauri::command]
-pub(crate) async fn delete_automation(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    blocking(&app, move |db| delete_job(db, &id)).await
-}
-
-#[tauri::command]
-pub(crate) async fn run_automation_now(
-    app: tauri::AppHandle,
-    id: String,
-) -> Result<ScheduledJob, String> {
-    blocking(&app, move |db| run_job_now(db, &id, now())).await
 }
 
 #[tauri::command]

@@ -1,4 +1,3 @@
-use crate::automations::{JobPatch, NewJob};
 use crate::{FieldFilter, ListFilters, contacts::facet_options, load_contacts};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
@@ -128,73 +127,60 @@ fn tools() -> Value {
         {
             "name": "get_overview",
             "description": "Database totals: contacts, deliverable contacts, blacklist size, \
-                saved search runs, automations and whether the app is running a crawl or AI run.",
+                saved search runs, queued tasks and whether the app is running a crawl or AI run.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true}
         },
         {
-            "name": "list_automations",
-            "description": "Scheduled jobs the Database Contatti app runs by itself while it is open: \
-                recurring contact searches and AI enrichment. Shows schedule, last result and next run.",
-            "inputSchema": {"type": "object", "properties": {}},
-            "annotations": {"readOnlyHint": true}
-        },
-        {
-            "name": "create_automation",
-            "description": "Schedule work for the Database Contatti app. kind=contact_search runs the \
-                same search as the app's Cerca contatti page for `request` (Italian natural language, \
-                e.g. \"pro loco in Lombardia\"): plans categories, reads known sites, directories and the \
-                web, and stores the addresses found as search results. kind=ai_enrichment classifies \
-                the database with the AI model chosen in the app settings; reclassify_all=true also \
-                redoes contacts already classified. every_minutes repeats the job (minimum 60); omit \
-                it to run once. Jobs run only while the app is open; a job due while it was closed \
-                runs at the next start.",
+            "name": "start_contact_search",
+            "description": "Ask the Database Contatti app to run a contact search now, the same as its \
+                Cerca contatti page: `request` is Italian natural language (e.g. \"pro loco in \
+                Lombardia\"). The app plans categories, reads known sites, directories and the web, \
+                and stores the addresses found as search results. Returns a task: poll get_task until \
+                status is done or failed (a search can take many minutes), then use list_search_runs \
+                and list_found_contacts. Tasks run one at a time and only while the app is open; a \
+                queued task waits for the app to be idle. The search stops if OpenCode hits its limit.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "kind": {"type": "string", "enum": ["contact_search", "ai_enrichment"]},
-                    "request": {"type": "string", "description": "What to search, required for contact_search"},
-                    "every_minutes": {"type": "integer", "description": "Repeat interval in minutes (>= 60). Omit or 0 to run once"},
-                    "start_in_minutes": {"type": "integer", "description": "Delay before the first run, default 0"},
-                    "reclassify_all": {"type": "boolean", "description": "ai_enrichment only: also redo contacts already classified"},
-                    "label": {"type": "string", "description": "Optional display name"}
-                },
-                "required": ["kind"]
+                "properties": {"request": {"type": "string"}},
+                "required": ["request"]
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true}
+        },
+        {
+            "name": "start_ai_enrichment",
+            "description": "Ask the app to classify the database with the AI model chosen in its settings. \
+                reclassify_all=true also redoes contacts already classified. The task finishes when the \
+                run has started; follow it with get_overview (ai_run_active).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"reclassify_all": {"type": "boolean"}}
             },
             "annotations": {"readOnlyHint": false, "destructiveHint": false}
         },
         {
-            "name": "update_automation",
-            "description": "Change an automation: request, label, interval (every_minutes, 0 = run once), \
-                enabled (false pauses it, true resumes it from now), reclassify_all.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string"},
-                    "request": {"type": "string"},
-                    "label": {"type": "string"},
-                    "every_minutes": {"type": "integer"},
-                    "enabled": {"type": "boolean"},
-                    "reclassify_all": {"type": "boolean"}
-                },
-                "required": ["id"]
-            },
-            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true}
-        },
-        {
-            "name": "run_automation_now",
-            "description": "Queue an automation to run at the next check (within about 30 seconds while the \
-                app is open and idle).",
+            "name": "get_task",
+            "description": "Status of a task started with start_contact_search or start_ai_enrichment: \
+                queued, running, done or failed, with the result summary or error.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}},
                 "required": ["id"]
             },
-            "annotations": {"readOnlyHint": false, "destructiveHint": false}
+            "annotations": {"readOnlyHint": true}
         },
         {
-            "name": "delete_automation",
-            "description": "Delete an automation. Results it already produced stay in the database.",
+            "name": "list_tasks",
+            "description": "Most recent tasks, newest first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"limit": {"type": "integer", "description": "Default 20, max 200"}}
+            },
+            "annotations": {"readOnlyHint": true}
+        },
+        {
+            "name": "cancel_task",
+            "description": "Remove a task that is still queued. Running tasks are stopped from the app.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}},
@@ -332,28 +318,30 @@ fn call_tool(db: &Connection, name: &str, args: &Value) -> Result<Value, String>
             Ok(Value::Array(values))
         }
         "get_overview" => overview(db),
-        "list_automations" => to_value(crate::automations::list_jobs(db)?),
-        "create_automation" => {
-            let job: NewJob = parse(args)?;
-            to_value(crate::automations::create_job(db, &job, "mcp", now())?)
-        }
-        "update_automation" => {
-            let patch: JobPatch = parse(args)?;
-            to_value(crate::automations::update_job(
-                db,
-                required(args, "id")?,
-                &patch,
-                now(),
-            )?)
-        }
-        "run_automation_now" => to_value(crate::automations::run_job_now(
+        "start_contact_search" => to_value(crate::agent_tasks::queue_task(
             db,
-            required(args, "id")?,
+            crate::agent_tasks::KIND_CONTACT_SEARCH,
+            required(args, "request")?,
+            false,
+            "mcp",
             now(),
         )?),
-        "delete_automation" => {
-            crate::automations::delete_job(db, required(args, "id")?)?;
-            Ok(json!({"deleted": true}))
+        "start_ai_enrichment" => to_value(crate::agent_tasks::queue_task(
+            db,
+            crate::agent_tasks::KIND_AI_ENRICHMENT,
+            "",
+            args["reclassify_all"].as_bool().unwrap_or(false),
+            "mcp",
+            now(),
+        )?),
+        "get_task" => to_value(crate::agent_tasks::get_task(db, required(args, "id")?)?),
+        "list_tasks" => to_value(crate::agent_tasks::list_tasks(
+            db,
+            arg_usize(args, "limit", 20).min(200),
+        )?),
+        "cancel_task" => {
+            crate::agent_tasks::cancel_task(db, required(args, "id")?)?;
+            Ok(json!({"cancelled": true}))
         }
         "list_search_runs" => {
             let mut runs = crate::discovery::list_runs(db)?;
@@ -412,24 +400,6 @@ fn to_value(value: impl serde::Serialize) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|error| error.to_string())
 }
 
-fn parse<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T, String> {
-    let mut camel = serde_json::Map::new();
-    for (key, value) in args.as_object().into_iter().flatten() {
-        let mut parts = key.split('_');
-        let mut name = parts.next().unwrap_or_default().to_owned();
-        for part in parts {
-            let mut chars = part.chars();
-            if let Some(first) = chars.next() {
-                name.extend(first.to_uppercase());
-                name.push_str(chars.as_str());
-            }
-        }
-        camel.insert(name, value.clone());
-    }
-    serde_json::from_value(Value::Object(camel))
-        .map_err(|error| format!("Argomenti non validi: {error}"))
-}
-
 fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args[key]
         .as_str()
@@ -486,8 +456,8 @@ fn overview(db: &Connection) -> Result<Value, String> {
         "deliverable_contacts": deliverable,
         "blacklist": count(db, "SELECT count(*) FROM blacklist")?,
         "search_runs": count(db, "SELECT count(*) FROM search_runs")?,
-        "automations": count(db, "SELECT count(*) FROM scheduled_jobs")?,
-        "automations_enabled": count(db, "SELECT count(*) FROM scheduled_jobs WHERE enabled=1")?,
+        "tasks_queued": count(db, "SELECT count(*) FROM scheduled_jobs WHERE enabled=1 AND status='idle'")?,
+        "task_running": count(db, "SELECT count(*) FROM scheduled_jobs WHERE status='running'")? > 0,
         "crawl_running": count(db, "SELECT count(*) FROM search_runs WHERE status='running'")? > 0,
         "ai_run_active": count(db, "SELECT count(*) FROM ai_classification_runs WHERE status IN ('running','pausing')")? > 0,
         "schema_version": crate::schema::LATEST_SCHEMA_VERSION,
@@ -546,9 +516,9 @@ pub(crate) fn handle(db: &Connection, message: &Value) -> Option<Value> {
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "database-contatti", "version": env!("CARGO_PKG_VERSION")},
             "instructions": "Database Contatti: Italian institutional email contacts. Read with search_contacts. \
-                Schedule recurring contact searches and AI enrichment with create_automation; the desktop \
-                app executes them while it is open. Review results with list_search_runs and \
-                list_found_contacts, then add_found_contacts to import them."
+                Start a contact search with start_contact_search and poll get_task; the desktop app runs \
+                it while open. Review results with list_search_runs and list_found_contacts, then \
+                add_found_contacts to import them. Scheduling is up to the client."
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),

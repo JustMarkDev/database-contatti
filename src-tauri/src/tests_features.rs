@@ -4587,7 +4587,7 @@ fn mcp_server_searches_read_only_and_lists_filter_options() {
 }
 
 #[test]
-fn mcp_server_schedules_automations_and_edits_blacklist_and_contacts() {
+fn mcp_server_queues_tasks_and_edits_blacklist_and_contacts() {
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
     let contact = test_contact();
@@ -4609,51 +4609,31 @@ fn mcp_server_schedules_automations_and_edits_blacklist_and_contacts() {
         )
     };
 
-    let (error, created) = call(
-        "create_automation",
-        serde_json::json!({"kind": "contact_search", "request": "pro loco in Lombardia", "every_minutes": 1440}),
+    let (error, task) = call(
+        "start_contact_search",
+        serde_json::json!({"request": "pro loco in Lombardia"}),
     );
-    assert!(!error, "{created}");
-    assert_eq!(created["kind"], "contact_search");
-    assert_eq!(created["every_minutes"], 1440);
-    assert_eq!(created["created_by"], "mcp");
-    assert_eq!(created["label"], "Cerca contatti: pro loco in Lombardia");
-    let id = created["id"].as_str().unwrap().to_owned();
-    assert!(
-        call(
-            "create_automation",
-            serde_json::json!({"kind": "contact_search"})
-        )
-        .0
-    );
-    assert!(
-        call(
-            "create_automation",
-            serde_json::json!({"kind": "contact_search", "request": "x", "every_minutes": 5})
-        )
-        .0
-    );
-    assert!(call("create_automation", serde_json::json!({"kind": "drop"})).0);
-
-    let (_, paused) = call(
-        "update_automation",
-        serde_json::json!({"id": id, "enabled": false}),
-    );
-    assert_eq!(paused["enabled"], false);
-    let (_, queued) = call("run_automation_now", serde_json::json!({"id": id}));
-    assert_eq!(queued["enabled"], true);
-    let (_, list) = call("list_automations", serde_json::json!({}));
-    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert!(!error, "{task}");
+    assert_eq!(task["status"], "queued");
+    assert_eq!(task["kind"], "contact_search");
+    assert_eq!(task["created_by"], "mcp");
+    assert_eq!(task["label"], "Cerca contatti: pro loco in Lombardia");
+    let id = task["id"].as_str().unwrap().to_owned();
+    assert!(call("start_contact_search", serde_json::json!({"request": "  "})).0);
+    let (_, fetched) = call("get_task", serde_json::json!({"id": id}));
+    assert_eq!(fetched["status"], "queued");
 
     let (error, enrich) = call(
-        "create_automation",
-        serde_json::json!({"kind": "ai_enrichment", "reclassify_all": true}),
+        "start_ai_enrichment",
+        serde_json::json!({"reclassify_all": true}),
     );
     assert!(!error);
     assert_eq!(enrich["reclassify_all"], true);
-    assert_eq!(enrich["every_minutes"], serde_json::Value::Null);
-    assert!(!call("delete_automation", serde_json::json!({"id": enrich["id"]})).0);
-    assert!(call("delete_automation", serde_json::json!({"id": enrich["id"]})).0);
+    assert_eq!(enrich["label"], "Riclassifica tutto il database");
+    let (_, list) = call("list_tasks", serde_json::json!({}));
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert!(!call("cancel_task", serde_json::json!({"id": enrich["id"]})).0);
+    assert!(call("cancel_task", serde_json::json!({"id": enrich["id"]})).0);
 
     let (_, before) = call("search_contacts", serde_json::json!({}));
     assert_eq!(before["total"], 1);
@@ -4687,7 +4667,7 @@ fn mcp_server_schedules_automations_and_edits_blacklist_and_contacts() {
     insert_contact_record(&db, &other).unwrap();
     let (_, overview) = call("get_overview", serde_json::json!({}));
     assert_eq!(overview["contacts"], 1);
-    assert_eq!(overview["automations"], 1);
+    assert_eq!(overview["tasks_queued"], 1);
 
     let (_, deleted) = call(
         "delete_contacts",
@@ -4699,64 +4679,42 @@ fn mcp_server_schedules_automations_and_edits_blacklist_and_contacts() {
 }
 
 #[test]
-fn automations_claim_due_jobs_once_and_reschedule_recurring_ones() {
-    use crate::automations::*;
+fn agent_tasks_run_once_in_order_and_survive_a_crash() {
+    use crate::agent_tasks::*;
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
-    let recurring = create_job(
+    let first = queue_task(
         &db,
-        &NewJob {
-            kind: KIND_CONTACT_SEARCH.to_owned(),
-            request: Some("pro loco in Lombardia".to_owned()),
-            every_minutes: Some(60),
-            ..NewJob::default()
-        },
-        "app",
+        KIND_CONTACT_SEARCH,
+        "pro loco in Lombardia",
+        false,
+        "mcp",
         1_000,
     )
     .unwrap();
-    let once = create_job(
-        &db,
-        &NewJob {
-            kind: KIND_AI_ENRICHMENT.to_owned(),
-            start_in_minutes: Some(10),
-            ..NewJob::default()
-        },
-        "app",
-        1_000,
-    )
-    .unwrap();
-    assert!(claim_due_job(&db, 999).unwrap().is_none());
-    let claimed = claim_due_job(&db, 1_000).unwrap().unwrap();
-    assert_eq!(claimed.id, recurring.id);
+    let second = queue_task(&db, KIND_AI_ENRICHMENT, "", false, "mcp", 1_001).unwrap();
+    assert!(queue_task(&db, "drop", "", false, "mcp", 1_002).is_err());
+    assert!(claim_next_task(&db, 999).unwrap().is_none());
+    let claimed = claim_next_task(&db, 1_005).unwrap().unwrap();
+    assert_eq!(claimed.id, first.id);
     assert_eq!(claimed.status, "running");
+    assert!(cancel_task(&db, &first.id).is_err(), "running tasks stay");
+    finish_task(&db, &first.id, Ok("3 indirizzi".to_owned()), 1_100).unwrap();
+    let done = get_task(&db, &first.id).unwrap();
+    assert_eq!(done.status, "done");
+    assert_eq!(done.result.as_deref(), Some("3 indirizzi"));
     assert!(
-        claim_due_job(&db, 1_000).unwrap().is_none(),
-        "a running job is not claimed twice"
+        claim_next_task(&db, 999_999)
+            .unwrap()
+            .is_some_and(|task| task.id == second.id),
+        "a finished task never runs again"
     );
-    finish_job(&db, &recurring.id, Ok("3 indirizzi".to_owned()), 1_100).unwrap();
-    let after = get_job(&db, &recurring.id).unwrap();
-    assert_eq!(after.status, "idle");
-    assert_eq!(after.last_outcome.as_deref(), Some("ok"));
-    assert_eq!(after.run_count, 1);
-    assert!(after.enabled);
-    assert_eq!(
-        after.next_run_at,
-        chrono::DateTime::from_timestamp(1_100 + 3_600, 0)
-            .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-    );
-
-    let due = claim_due_job(&db, 1_600).unwrap().unwrap();
-    assert_eq!(due.id, once.id);
-    finish_job(&db, &once.id, Err("OpenCode non pronto".to_owned()), 1_700).unwrap();
-    let finished = get_job(&db, &once.id).unwrap();
-    assert!(!finished.enabled, "one-off jobs disable themselves");
-    assert_eq!(finished.next_run_at, None);
-    assert_eq!(finished.last_outcome.as_deref(), Some("error"));
-
-    let stuck = claim_due_job(&db, 10_000).unwrap().unwrap();
-    assert_eq!(release_interrupted_jobs(&db, 10_001).unwrap(), 1);
-    assert_eq!(get_job(&db, &stuck.id).unwrap().status, "idle");
+    assert_eq!(requeue_interrupted_tasks(&db, 2_000).unwrap(), 1);
+    assert_eq!(get_task(&db, &second.id).unwrap().status, "queued");
+    let again = claim_next_task(&db, 2_000).unwrap().unwrap();
+    finish_task(&db, &again.id, Err("OpenCode non pronto".to_owned()), 2_100).unwrap();
+    assert_eq!(get_task(&db, &second.id).unwrap().status, "failed");
+    assert!(claim_next_task(&db, 999_999).unwrap().is_none());
 
     save_prefs(
         &db,
