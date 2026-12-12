@@ -47,3 +47,6 @@ new-emails.diff
 
 # contact corpus moved out of data/
 /corpus/
+
+# tear failure recordings
+.tear-failures/
