@@ -443,7 +443,7 @@ export function SetupPage({ active, onNavigate }: Props) {
                 <div className="mt-4 flex flex-wrap gap-2">
                   <Button type="button" onClick={() => onNavigate("search")}>
                     <Icon name="sparkle" size={16} className="size-4" />
-                    Apri Cerca lead
+                    Apri Cerca contatti
                   </Button>
                   <Button type="button" variant="outline" onClick={() => onNavigate("contacts")}>
                     Vai ai contatti

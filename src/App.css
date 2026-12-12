@@ -1859,6 +1859,17 @@
   color: var(--muted);
   font-size: 0.75rem;
 }
+.settings-code {
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  white-space: nowrap;
+  user-select: all;
+}
 .settings-stats {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));

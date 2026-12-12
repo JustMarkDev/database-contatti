@@ -280,6 +280,29 @@ describe("SearchPage", () => {
     expect(toastSuccess).toHaveBeenCalledWith("2 indirizzi nuovi trovati.");
   });
 
+  it("stops the whole search when OpenCode hits its limit", async () => {
+    const stop =
+      "Ricerca fermata per limite OpenCode: OpenCode ha rifiutato il modello gratuito per limite d'uso.";
+    invoke.mockImplementation((command: string) => {
+      if (command === "explore_seeds") {
+        return Promise.resolve({
+          run_id: "run-stop",
+          lead_count: 0,
+          page_count: 3,
+          pdf_found: 0,
+          errors: [stop],
+        });
+      }
+      return defaultInvoke(command);
+    });
+    await renderPage();
+    await sendMessage("pro loco in Lombardia");
+    await userEvent.click(await screen.findByRole("button", { name: /Sì, procedi/ }));
+    expect(await screen.findByText(stop)).toBeInTheDocument();
+    expect(invoke.mock.calls.filter(([command]) => command === "explore_seeds")).toHaveLength(1);
+    expect(invoke).not.toHaveBeenCalledWith("discover_by_search", expect.anything());
+  });
+
   it("searches the web when no known site exists", async () => {
     coveragePending = 0;
     invoke.mockImplementation((command: string) => {

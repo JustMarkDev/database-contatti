@@ -24,6 +24,12 @@ const MAX_AI_DIRECTORY_PAGES: usize = 15;
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
+pub(crate) const AI_LIMIT_STOP: &str = "Ricerca fermata per limite OpenCode";
+
+fn stopped_by_ai_limit(limit: Option<&str>, host_errors: &[String]) -> bool {
+    limit.is_some_and(|limit| host_errors.iter().any(|error| error.contains(limit)))
+}
+
 pub(crate) fn crawl_running() -> bool {
     RUNNING.load(Ordering::SeqCst)
 }
@@ -1377,7 +1383,10 @@ pub(crate) async fn crawl_urls(
             let (settings, job, ai, geography, now, app, siblings) =
                 (&settings, &job, &ai, &geography, &now, &app, &siblings);
             async move {
-                if CANCEL.load(Ordering::Relaxed) || settings.context.stop_reason().is_some() {
+                if CANCEL.load(Ordering::Relaxed)
+                    || settings.context.stop_reason().is_some()
+                    || ai.limit_message().is_some()
+                {
                     return (
                         host,
                         HostCrawl::default(),
@@ -1424,6 +1433,9 @@ pub(crate) async fn crawl_urls(
     while let Some((host, crawl, leads, outbound, host_errors, skipped)) = stream.next().await {
         done += 1;
         if skipped {
+            continue;
+        }
+        if stopped_by_ai_limit(ai.limit_message().as_deref(), &host_errors) {
             continue;
         }
         page_count += crawl.pages.len() as i64;
@@ -1519,12 +1531,23 @@ pub(crate) async fn crawl_urls(
 
     let cancelled = CANCEL.load(Ordering::SeqCst);
     let halted = context.stop_reason();
+    let ai_limit = ai.limit_message();
+    if let Some(limit) = &ai_limit {
+        errors.retain(|error| !error.contains(limit));
+    }
     errors.truncate(MAX_RUN_ERRORS);
     if let Some(reason) = &halted {
         errors.insert(0, format!("Ricerca fermata: {reason}"));
     }
+    if let Some(limit) = &ai_limit {
+        errors.insert(
+            0,
+            format!("{AI_LIMIT_STOP}: {limit} I siti non ancora descritti restano da leggere e verranno ripresi alla prossima ricerca."),
+        );
+    }
     let (finish_app, finish_run_id) = (app.clone(), run_id.clone());
     let status = match (&halted, cancelled) {
+        _ if ai_limit.is_some() => "failed",
         (Some(ContextError::BudgetReached), _) | (None, false) => "completed",
         (Some(_), _) => "failed",
         (None, true) => "cancelled",
@@ -2884,6 +2907,68 @@ mod tests {
         );
         assert_eq!(seeds[0].context.subcategory.as_deref(), Some("Parrocchia"));
         assert_eq!(seeds[0].context.comune.as_deref(), Some("Bergamo"));
+    }
+
+    #[tokio::test]
+    async fn lead_crawl_drops_a_site_the_model_could_not_describe_after_a_limit() {
+        use crate::ai_provider::testing::ScriptedProvider;
+        let db = Connection::open_in_memory().unwrap();
+        setup_schema(&db).unwrap();
+        let geography = Geography::load(&db).unwrap();
+        let crawl = HostCrawl {
+            pages: vec![FetchedPage {
+                url: "https://www.prolocoesempio.it/contatti".to_owned(),
+                html: "<p>Scrivici: info@prolocoesempio.it</p>".to_owned(),
+                via: "archivio",
+            }],
+            ..HostCrawl::default()
+        };
+        let seed = SeedRow {
+            url: Some("https://www.prolocoesempio.it".to_owned()),
+            name: Some("Pro Loco Esempio".to_owned()),
+            context: LeadContext::default(),
+        };
+        let job = CrawlJob {
+            label: "test".to_owned(),
+            kind: "crawl",
+            source_id: None,
+            max_pages: 5,
+            max_pdfs: 0,
+            directory: None,
+            max_credits: 0,
+            ai_model: String::new(),
+            ai_effort: None,
+        };
+        let ai = LeadAi::with_provider(
+            std::sync::Arc::new(ScriptedProvider::new(vec![Err(
+                crate::ai_provider::ProviderError::quota("limite gratuito OpenCode"),
+            )])),
+            Vec::new(),
+        );
+        let (leads, _, errors) = host_leads(
+            &crawl,
+            "www.prolocoesempio.it",
+            &seed,
+            &job,
+            Some(&ai),
+            &geography,
+            "2026-12-12T10:00:00Z",
+            &HashSet::new(),
+            &[],
+        )
+        .await;
+        assert_eq!(leads.len(), 1);
+        let limit = ai.limit_message();
+        assert_eq!(limit.as_deref(), Some("limite gratuito OpenCode"));
+        assert!(
+            stopped_by_ai_limit(limit.as_deref(), &errors),
+            "the site is not saved without its description: {errors:?}"
+        );
+        assert!(!stopped_by_ai_limit(None, &errors));
+        assert!(!stopped_by_ai_limit(
+            limit.as_deref(),
+            &["altro.it: timeout".to_owned()]
+        ));
     }
 
     #[tokio::test]

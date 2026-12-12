@@ -72,12 +72,12 @@ fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .map_err(|err| format!("Cartella dati non disponibile: {err}"))
 }
 
-fn operation_in_progress(db: &Connection) -> Result<Option<&'static str>, String> {
+pub(crate) fn operation_in_progress(db: &Connection) -> Result<Option<&'static str>, String> {
     if crate::imports::import_running() {
         return Ok(Some("un'importazione"));
     }
     if crate::lead_crawl::crawl_running() {
-        return Ok(Some("una ricerca lead"));
+        return Ok(Some("una ricerca contatti"));
     }
     let active = |sql: &str| -> Result<bool, String> {
         db.query_row(sql, [], |row| row.get::<_, bool>(0))

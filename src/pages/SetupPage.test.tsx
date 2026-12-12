@@ -94,7 +94,7 @@ describe("SetupPage", () => {
     expect(openExternal).toHaveBeenCalledWith("https://opencode.ai/v2/install");
   });
 
-  it("shows the completed state and opens Cerca lead", async () => {
+  it("shows the completed state and opens Cerca contatti", async () => {
     detectOpencode.mockResolvedValue(
       status({
         available: true,
@@ -114,7 +114,7 @@ describe("SetupPage", () => {
     getContextdevApiKey.mockResolvedValue(key(true));
     render(<SetupPage active={true} onNavigate={onNavigate} />);
     expect(await screen.findByText("Puoi iniziare")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Apri Cerca lead" }));
+    await userEvent.click(screen.getByRole("button", { name: "Apri Cerca contatti" }));
     expect(onNavigate).toHaveBeenCalledWith("search");
   });
 

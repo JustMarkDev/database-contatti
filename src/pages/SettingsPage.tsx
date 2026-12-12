@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { detectOpencode, detectSubq, getSubqApiKey, setSubqApiKey } from "../api/ai";
+import { syncAutomationPrefs } from "../api/automations";
 import { exportDatabaseBackup, importDatabaseBackup } from "../api/backup";
 import { clearBlacklist } from "../api/blacklist";
 import { clearContacts, refreshDashboard } from "../api/contacts";
@@ -34,6 +35,7 @@ import {
 } from "../components/ui/select";
 import { Icon } from "../components/Icon";
 import { PageTabs } from "../components/PageTabs";
+import { AutomationsTab } from "./AutomationsTab";
 import {
   loadExplorePrefs,
   PAGES_PER_SITE_OPTIONS,
@@ -93,7 +95,7 @@ function formatCount(value: number) {
   return value.toLocaleString("it-IT");
 }
 
-type Tab = "services" | "credits" | "data";
+type Tab = "services" | "credits" | "automations" | "data";
 
 type Props = {
   active: boolean;
@@ -240,6 +242,7 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
   function updatePrefs(next: OpenCodePrefs) {
     setPrefs(next);
     saveOpenCodePrefs(next);
+    void syncAutomationPrefs();
   }
 
   const refresh = useCallback(async () => {
@@ -562,6 +565,7 @@ function CreditsTab({ active }: { active: boolean }) {
   function updateExplore(next: ExplorePrefs) {
     setExplore(next);
     saveExplorePrefs(next);
+    void syncAutomationPrefs();
   }
 
   useEffect(() => {
@@ -861,6 +865,7 @@ export function SettingsPage({
         tabs={[
           { value: "services", label: "Servizi" },
           { value: "credits", label: "Crediti" },
+          { value: "automations", label: "Automazioni" },
           { value: "data", label: "Dati" },
         ]}
       />
@@ -868,6 +873,7 @@ export function SettingsPage({
       <div className="settings-body">
         {tab === "services" && <ServicesTab active={active} onOpenSetup={onOpenSetup} />}
         {tab === "credits" && <CreditsTab active={active} />}
+        {tab === "automations" && <AutomationsTab active={active} />}
         {tab === "data" && (
           <>
             <SettingsGroup title="Backup">

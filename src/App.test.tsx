@@ -255,13 +255,13 @@ describe("App orchestration", () => {
       .getAllByRole("button")
       .map((button) => button.getAttribute("title"));
     expect(titles.slice(0, 2)).toEqual(["Contatti", "Classificazione IA"]);
-    expect(titles.indexOf("Cerca lead")).toBeLessThan(titles.indexOf("Blacklist"));
+    expect(titles.indexOf("Cerca contatti")).toBeLessThan(titles.indexOf("Blacklist"));
 
-    await userEvent.click(screen.getByTitle("Cerca lead"));
-    const island = await screen.findByRole("region", { name: "Cerca lead" });
+    await userEvent.click(screen.getByTitle("Cerca contatti"));
+    const island = await screen.findByRole("region", { name: "Cerca contatti" });
     expect(island).toHaveClass("content-island");
     expect(
-      within(island).getByRole("heading", { level: 1, name: "Cerca lead" }),
+      within(island).getByRole("heading", { level: 1, name: "Cerca contatti" }),
     ).toBeInTheDocument();
   });
 

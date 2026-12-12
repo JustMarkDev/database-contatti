@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { syncAutomationPrefs } from "./api/automations";
 import { createPortal } from "react-dom";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Loading03Icon } from "@hugeicons/core-free-icons";
@@ -54,7 +55,7 @@ type NavItem = { page: Page; label: string; icon: IconName };
 const NAV_ITEMS: NavItem[] = [
   { page: "contacts", label: "Contatti", icon: "contacts" },
   { page: "ai", label: "Classificazione IA", icon: "ai" },
-  { page: "search", label: "Cerca lead", icon: "search" },
+  { page: "search", label: "Cerca contatti", icon: "search" },
   { page: "sources", label: "Fonti", icon: "folder" },
   { page: "blacklist", label: "Blacklist", icon: "blacklist" },
 ];
@@ -200,6 +201,10 @@ export default function App() {
   const [overlayChrome, setOverlayChrome] = useState(() => usesMacOverlayTitlebar());
 
   useEffect(() => {
+    void syncAutomationPrefs();
+  }, []);
+
+  useEffect(() => {
     const overlay = usesMacOverlayTitlebar();
     setOverlayChrome(overlay);
     document.documentElement.dataset.windowChrome = resolveWindowChrome();
@@ -331,7 +336,7 @@ export default function App() {
             {loadedPages.has("search") && (
               <Suspense
                 fallback={
-                  activePage === "search" ? <PageLoading name="della ricerca lead" /> : null
+                  activePage === "search" ? <PageLoading name="della ricerca contatti" /> : null
                 }
               >
                 <SearchPage active={activePage === "search"} onContactsChanged={reloadContacts} />

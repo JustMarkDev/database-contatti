@@ -840,35 +840,42 @@ pub(crate) async fn add_blacklist_entry(
     note: Option<String>,
 ) -> Result<bool, String> {
     crate::database::blocking(move || {
-        let add_start = std::time::Instant::now();
-        let canonical = canonicalize_email(&email);
-        if !is_valid_email_syntax(&canonical) {
-            return Err("Indirizzo email non valido".to_owned());
-        }
-        let key = canonical.to_lowercase();
-        let mut db = open_db(&app)?;
-        let tx = db.transaction().map_err(|err| err.to_string())?;
-        let now = chrono::Utc::now().to_rfc3339();
-        let note_clean = note.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let changed = tx
-            .execute(
-                "INSERT OR IGNORE INTO blacklist(normalized_email,source_file,imported_at,note)
-         VALUES (?1,'manual',?2,?3)",
-                params![key, now, note_clean],
-            )
-            .map_err(|err| err.to_string())?;
-        let suppressed = suppress_blacklisted_email(&tx, &key, "manual", &now)?;
-        tx.commit().map_err(|err| err.to_string())?;
-        println!(
-            "[import][blacklist_entry] email=\"{}\" inserted={} suppressed_contacts={} duration_ms={:.2}",
-            key,
-            changed == 1,
-            suppressed,
-            add_start.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok(changed == 1)
+        add_blacklist_email(&*open_db(&app)?, &email, note.as_deref())
     })
     .await
+}
+
+pub(crate) fn add_blacklist_email(
+    db: &Connection,
+    email: &str,
+    note: Option<&str>,
+) -> Result<bool, String> {
+    let add_start = std::time::Instant::now();
+    let canonical = canonicalize_email(email);
+    if !is_valid_email_syntax(&canonical) {
+        return Err("Indirizzo email non valido".to_owned());
+    }
+    let key = canonical.to_lowercase();
+    let tx = db.unchecked_transaction().map_err(|err| err.to_string())?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let note_clean = note.map(str::trim).filter(|s| !s.is_empty());
+    let changed = tx
+        .execute(
+            "INSERT OR IGNORE INTO blacklist(normalized_email,source_file,imported_at,note)
+         VALUES (?1,'manual',?2,?3)",
+            params![key, now, note_clean],
+        )
+        .map_err(|err| err.to_string())?;
+    let suppressed = suppress_blacklisted_email(&tx, &key, "manual", &now)?;
+    tx.commit().map_err(|err| err.to_string())?;
+    println!(
+        "[import][blacklist_entry] email=\"{}\" inserted={} suppressed_contacts={} duration_ms={:.2}",
+        key,
+        changed == 1,
+        suppressed,
+        add_start.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(changed == 1)
 }
 
 #[tauri::command]
@@ -876,26 +883,28 @@ pub(crate) async fn remove_blacklist_entry(
     app: tauri::AppHandle,
     email: String,
 ) -> Result<(), String> {
-    crate::database::blocking(move || {
-        let delete_start = std::time::Instant::now();
-        let mut db = open_db(&app)?;
-        let tx = db.transaction().map_err(|err| err.to_string())?;
-        let key = email.trim().to_lowercase();
-        tx.execute(
+    crate::database::blocking(move || remove_blacklist_email(&*open_db(&app)?, &email).map(|_| ()))
+        .await
+}
+
+pub(crate) fn remove_blacklist_email(db: &Connection, email: &str) -> Result<bool, String> {
+    let delete_start = std::time::Instant::now();
+    let tx = db.unchecked_transaction().map_err(|err| err.to_string())?;
+    let key = email.trim().to_lowercase();
+    let removed = tx
+        .execute(
             "DELETE FROM blacklist WHERE normalized_email=?1 COLLATE NOCASE",
             params![key],
         )
         .map_err(|err| err.to_string())?;
-        lift_blacklist_suppression(&tx, &key, &chrono::Utc::now().to_rfc3339())?;
-        tx.commit().map_err(|err| err.to_string())?;
-        println!(
-            "[delete][blacklist_entry] email=\"{}\" suppression_lifted=true duration_ms={:.2}",
-            key,
-            delete_start.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok(())
-    })
-    .await
+    lift_blacklist_suppression(&tx, &key, &chrono::Utc::now().to_rfc3339())?;
+    tx.commit().map_err(|err| err.to_string())?;
+    println!(
+        "[delete][blacklist_entry] email=\"{}\" suppression_lifted=true duration_ms={:.2}",
+        key,
+        delete_start.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(removed > 0)
 }
 
 #[tauri::command]

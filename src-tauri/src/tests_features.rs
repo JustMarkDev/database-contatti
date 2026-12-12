@@ -2645,7 +2645,7 @@ fn discovery_pages() -> Vec<FetchedPage> {
 
 #[test]
 fn search_discovery_migration_creates_tables_fresh_and_upgrades_from_v46() {
-    assert_eq!(LATEST_SCHEMA_VERSION, 81);
+    assert_eq!(LATEST_SCHEMA_VERSION, 82);
 
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
@@ -4567,18 +4567,209 @@ fn mcp_server_searches_read_only_and_lists_filter_options() {
         &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     )
     .unwrap();
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 15);
     let notification = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
     assert!(crate::mcp::handle(&db, &notification).is_none());
 
-    let dir = std::env::temp_dir().join(format!("mcp-ro-{}", new_contact_id()));
+    let dir = std::env::temp_dir().join(format!("mcp-rw-{}", new_contact_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("contatti.sqlite3");
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch("CREATE TABLE t(x)")
+    let file = Connection::open(&path).unwrap();
+    file.pragma_update(None, "user_version", 1).unwrap();
+    let stale = crate::mcp::open_read_write(&path).unwrap_err();
+    assert!(stale.contains("aggiorna l'app"), "{stale}");
+    file.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)
         .unwrap();
-    let read_only = crate::mcp::open_read_only(&path).unwrap();
-    assert!(read_only.execute("INSERT INTO t VALUES (1)", []).is_err());
+    assert!(crate::mcp::open_read_write(&path).is_ok());
+    assert!(crate::mcp::open_read_write(&dir.join("missing.sqlite3")).is_err());
+    assert!(!dir.join("missing.sqlite3").exists());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn mcp_server_schedules_automations_and_edits_blacklist_and_contacts() {
+    let db = Connection::open_in_memory().unwrap();
+    setup_schema(&db).unwrap();
+    let contact = test_contact();
+    insert_contact_record(&db, &contact).unwrap();
+    let call = |name: &str, arguments: serde_json::Value| {
+        let message = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        });
+        let reply = crate::mcp::handle(&db, &message).unwrap();
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let error = reply["result"]["isError"].as_bool().unwrap();
+        (
+            error,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+        )
+    };
+
+    let (error, created) = call(
+        "create_automation",
+        serde_json::json!({"kind": "contact_search", "request": "pro loco in Lombardia", "every_minutes": 1440}),
+    );
+    assert!(!error, "{created}");
+    assert_eq!(created["kind"], "contact_search");
+    assert_eq!(created["every_minutes"], 1440);
+    assert_eq!(created["created_by"], "mcp");
+    assert_eq!(created["label"], "Cerca contatti: pro loco in Lombardia");
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert!(
+        call(
+            "create_automation",
+            serde_json::json!({"kind": "contact_search"})
+        )
+        .0
+    );
+    assert!(
+        call(
+            "create_automation",
+            serde_json::json!({"kind": "contact_search", "request": "x", "every_minutes": 5})
+        )
+        .0
+    );
+    assert!(call("create_automation", serde_json::json!({"kind": "drop"})).0);
+
+    let (_, paused) = call(
+        "update_automation",
+        serde_json::json!({"id": id, "enabled": false}),
+    );
+    assert_eq!(paused["enabled"], false);
+    let (_, queued) = call("run_automation_now", serde_json::json!({"id": id}));
+    assert_eq!(queued["enabled"], true);
+    let (_, list) = call("list_automations", serde_json::json!({}));
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    let (error, enrich) = call(
+        "create_automation",
+        serde_json::json!({"kind": "ai_enrichment", "reclassify_all": true}),
+    );
+    assert!(!error);
+    assert_eq!(enrich["reclassify_all"], true);
+    assert_eq!(enrich["every_minutes"], serde_json::Value::Null);
+    assert!(!call("delete_automation", serde_json::json!({"id": enrich["id"]})).0);
+    assert!(call("delete_automation", serde_json::json!({"id": enrich["id"]})).0);
+
+    let (_, before) = call("search_contacts", serde_json::json!({}));
+    assert_eq!(before["total"], 1);
+    let (error, added) = call(
+        "add_to_blacklist",
+        serde_json::json!({"emails": [contact.email, "not-an-email"], "note": "da agente"}),
+    );
+    assert!(!error);
+    assert_eq!(added["changed"], 1);
+    assert_eq!(added["invalid"].as_array().unwrap().len(), 1);
+    let (_, hidden) = call("search_contacts", serde_json::json!({}));
+    assert_eq!(hidden["total"], 0, "blacklisted contacts are suppressed");
+    let (_, listed) = call(
+        "search_blacklist",
+        serde_json::json!({"query": "moncalieri"}),
+    );
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["entries"][0]["note"], "da agente");
+    let (_, removed) = call(
+        "remove_from_blacklist",
+        serde_json::json!({"emails": [contact.email]}),
+    );
+    assert_eq!(removed["changed"], 1);
+    let (_, gone) = call("search_blacklist", serde_json::json!({}));
+    assert_eq!(gone["total"], 0);
+
+    let mut other = test_contact();
+    other.id = new_contact_id();
+    other.email = "segreteria@prolocoesempio.it".to_owned();
+    other.email_domain = "prolocoesempio.it".to_owned();
+    insert_contact_record(&db, &other).unwrap();
+    let (_, overview) = call("get_overview", serde_json::json!({}));
+    assert_eq!(overview["contacts"], 1);
+    assert_eq!(overview["automations"], 1);
+
+    let (_, deleted) = call(
+        "delete_contacts",
+        serde_json::json!({"ids": [other.id, "missing"]}),
+    );
+    assert_eq!(deleted["deleted"], 1);
+    let (_, empty) = call("get_overview", serde_json::json!({}));
+    assert_eq!(empty["contacts"], 0);
+}
+
+#[test]
+fn automations_claim_due_jobs_once_and_reschedule_recurring_ones() {
+    use crate::automations::*;
+    let db = Connection::open_in_memory().unwrap();
+    setup_schema(&db).unwrap();
+    let recurring = create_job(
+        &db,
+        &NewJob {
+            kind: KIND_CONTACT_SEARCH.to_owned(),
+            request: Some("pro loco in Lombardia".to_owned()),
+            every_minutes: Some(60),
+            ..NewJob::default()
+        },
+        "app",
+        1_000,
+    )
+    .unwrap();
+    let once = create_job(
+        &db,
+        &NewJob {
+            kind: KIND_AI_ENRICHMENT.to_owned(),
+            start_in_minutes: Some(10),
+            ..NewJob::default()
+        },
+        "app",
+        1_000,
+    )
+    .unwrap();
+    assert!(claim_due_job(&db, 999).unwrap().is_none());
+    let claimed = claim_due_job(&db, 1_000).unwrap().unwrap();
+    assert_eq!(claimed.id, recurring.id);
+    assert_eq!(claimed.status, "running");
+    assert!(
+        claim_due_job(&db, 1_000).unwrap().is_none(),
+        "a running job is not claimed twice"
+    );
+    finish_job(&db, &recurring.id, Ok("3 indirizzi".to_owned()), 1_100).unwrap();
+    let after = get_job(&db, &recurring.id).unwrap();
+    assert_eq!(after.status, "idle");
+    assert_eq!(after.last_outcome.as_deref(), Some("ok"));
+    assert_eq!(after.run_count, 1);
+    assert!(after.enabled);
+    assert_eq!(
+        after.next_run_at,
+        chrono::DateTime::from_timestamp(1_100 + 3_600, 0)
+            .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    );
+
+    let due = claim_due_job(&db, 1_600).unwrap().unwrap();
+    assert_eq!(due.id, once.id);
+    finish_job(&db, &once.id, Err("OpenCode non pronto".to_owned()), 1_700).unwrap();
+    let finished = get_job(&db, &once.id).unwrap();
+    assert!(!finished.enabled, "one-off jobs disable themselves");
+    assert_eq!(finished.next_run_at, None);
+    assert_eq!(finished.last_outcome.as_deref(), Some("error"));
+
+    let stuck = claim_due_job(&db, 10_000).unwrap().unwrap();
+    assert_eq!(release_interrupted_jobs(&db, 10_001).unwrap(), 1);
+    assert_eq!(get_job(&db, &stuck.id).unwrap().status, "idle");
+
+    save_prefs(
+        &db,
+        &AutomationPrefs {
+            ai_model: Some("opencode/deepseek-v4.1-flash-free".to_owned()),
+            ai_effort: Some("low".to_owned()),
+            pages_per_site: Some(2),
+            school_pdfs: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        load_prefs(&db).unwrap().ai_model.as_deref(),
+        Some("opencode/deepseek-v4.1-flash-free")
+    );
 }

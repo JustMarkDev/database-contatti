@@ -22,7 +22,7 @@ i dati applicativi sono conservati in SQLite.
 
 Il database dei contatti rimane sul computer. La classificazione IA invia batch
 di contatti a SubQ Snap e, solo per i gap di tassonomia, a OpenCode Muse Spark 1.3.
-Nella pagina **Cerca lead** i siti si leggono e si trovano con
+Nella pagina **Cerca contatti** i siti si leggono e si trovano con
 [context.dev](https://context.dev) (chiave nelle Impostazioni oppure variabile
 `CONTEXT_DEV_API_KEY`): context.dev riceve gli indirizzi delle pagine da leggere,
 i domini dei siti da mappare e il testo delle ricerche web e Google Maps, **mai**
@@ -67,21 +67,35 @@ blacklist conserva i contatti già importati.
 
 ## Accesso per assistenti (MCP)
 
-`database-contatti-mcp` è un server [MCP](https://modelcontextprotocol.io) su
-stdio, in sola lettura, che apre lo stesso database dell'app e riusa la ricerca
-e i filtri dell'interfaccia (blacklist e contatti soppressi non compaiono mai).
-Strumenti: `search_contacts` (testo libero, filtri include/exclude, paginazione)
-e `list_filter_options`. Compilarlo e registrarlo nel client:
+L'app stessa fa da server [MCP](https://modelcontextprotocol.io) su stdio quando
+viene avviata con `--mcp`. Il comando esatto da registrare nel client è in
+**Impostazioni → Automazioni**, con il pulsante per copiarlo. Per esempio con
+Claude Code:
 
 ```sh
-cargo build --release --manifest-path src-tauri/Cargo.toml --bin database-contatti-mcp
-claude mcp add contatti -- "$PWD/src-tauri/target/release/database-contatti-mcp"
+claude mcp add contatti -- "/percorso/Database Contatti" --mcp
 ```
 
-Il percorso del database è quello dell'app (cartella dati `com.mark.database-contatti`);
-`DATABASE_CONTATTI_DB` lo sostituisce. L'app deve essere stata avviata almeno una
-volta. Attenzione: i contatti restituiti vengono inviati al fornitore dell'assistente
-collegato.
+Il server apre lo stesso database dell'app (cartella dati
+`com.mark.database-contatti`; `DATABASE_CONTATTI_DB` lo sostituisce) e rifiuta di
+partire se il database non è alla versione dello schema dell'app: in quel caso va
+aperta e aggiornata l'app. In sviluppo si può usare anche il binario
+`database-contatti-mcp`.
+
+Strumenti in lettura: `search_contacts`, `list_filter_options`, `get_overview`,
+`list_automations`, `list_search_runs`, `list_found_contacts`, `search_blacklist`.
+
+Strumenti in scrittura: `create_automation`, `update_automation`,
+`run_automation_now`, `delete_automation`, `add_found_contacts`,
+`add_to_blacklist`, `remove_from_blacklist`, `delete_contacts`.
+
+Le automazioni sono ricerche contatti (stessa logica di **Cerca contatti** a
+partire da una richiesta in linguaggio naturale) o arricchimenti IA, una tantum o
+ripetuti (minimo ogni ora). Le esegue l'app mentre è aperta, una alla volta e solo
+quando non è già in corso una ricerca, un'importazione o un'esecuzione IA; quelle
+scadute ad app chiusa partono alla riapertura. Usano il modello OpenCode e le
+pagine per sito scelti nelle Impostazioni. Attenzione: i dati letti vengono
+inviati al fornitore dell'assistente collegato.
 
 ## Prerequisiti
 
@@ -326,7 +340,7 @@ manualmente `PRAGMA user_version`: lo schema viene aggiornato dalle migrazioni.
    metodo o la confidenza della classificazione non contano, e non ci sono
    parole chiave di campagna né bonus legati alla ricerca. È salvato nel
    contatto e il database lo ricalcola da solo ogni volta che cambia un dato
-   che lo determina (importazione, aggiunta da Cerca lead, modifica, IA). Poiché la freschezza cala col tempo, all'avvio
+   che lo determina (importazione, aggiunta da Cerca contatti, modifica, IA). Poiché la freschezza cala col tempo, all'avvio
    un ricalcolo completo, al più una volta al giorno, aggiorna solo i
    contatti il cui punteggio è cambiato. Il filtro **Punteggio minimo** vale
    per elenco ed esportazioni; la scheda **Dettagli** mostra il valore.
@@ -389,7 +403,7 @@ verificare (`conflicting` e gap di tassonomia in attesa); **Includi anche
 classificazioni da verificare** le aggiunge. I contatti con evidenza
 insufficiente secondo Jev conservano i valori precedenti e restano esportati.
 
-La pagina **Cerca lead** è un'area di prova con gli stessi campi dei contatti
+La pagina **Cerca contatti** è un'area di prova con gli stessi campi dei contatti
 (email, ente, ufficio, persona, ruolo, categoria, sottocategoria, indirizzo,
 CAP, comune, provincia, regione, PEC, sito, pagina di origine). Tutto ciò che
 importi o trovi finisce prima qui; **Aggiungi al database** copia nei contatti
@@ -412,7 +426,7 @@ e aggiungerlo lo cambia. Le regole in caso di valori diversi:
   ente: …");
 - il sito diverso si aggiunge dopo quello esistente con `|`, come nelle
   altre importazioni;
-- indirizzo e CAP restano nell'area Cerca lead e non vengono copiati nei
+- indirizzo e CAP restano nell'area Cerca contatti e non vengono copiati nei
   contatti.
 
 I lead non hanno un punteggio: ne ricevono uno quando diventano contatti con
@@ -459,7 +473,7 @@ rispondono solo così o rimandano al loro dominio). Quando un sito è condiviso 
 più enti (un comune con biblioteca, museo e teatro), un indirizzo che nomina uno
 di loro (`biblioteca@…`, o l'ufficio letto dal modello) prende ente, categoria e
 località di quel seed; gli altri restano con il primo. Il riquadro
-del tipo di ente scelto in **Cerca lead** mostra siti letti, indirizzi nuovi,
+del tipo di ente scelto in **Cerca contatti** mostra siti letti, indirizzi nuovi,
 crediti spesi e crediti per indirizzo nuovo.
 
 **Siti nuovi.** Tutti i canali passano dallo stesso filtro: si scartano i siti

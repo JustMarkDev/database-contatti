@@ -771,6 +771,7 @@ mod ai_registry;
 pub mod ai_runs;
 pub mod ai_selection;
 pub(crate) mod ai_subq;
+mod automations;
 pub mod benchmark;
 #[cfg(test)]
 pub mod benchmark_extended;
@@ -857,6 +858,7 @@ pub fn run() {
         .setup(|app| {
             #[cfg(windows)]
             updater::start(app.handle().clone());
+            automations::start(app.handle().clone());
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 if let Err(error) = open_db(&handle) {
@@ -866,6 +868,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            automations::list_automations,
+            automations::create_automation,
+            automations::update_automation,
+            automations::delete_automation,
+            automations::run_automation_now,
+            automations::sync_automation_prefs,
+            automations::mcp_command,
             imports::import_contact_path,
             imports::import_contact_paths,
             imports::control_import,

@@ -98,6 +98,7 @@ pub(crate) struct LeadAi {
     taxonomy: Taxonomy,
     slots: tokio::sync::Semaphore,
     waiting: std::sync::Mutex<Vec<DescribeJob>>,
+    limit_reached: std::sync::Mutex<Option<String>>,
 }
 
 type Described = Result<HashMap<String, AiContact>, String>;
@@ -129,7 +130,12 @@ impl LeadAi {
             taxonomy,
             slots: tokio::sync::Semaphore::new(MODEL_CONCURRENCY),
             waiting: std::sync::Mutex::new(Vec::new()),
+            limit_reached: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn limit_message(&self) -> Option<String> {
+        self.limit_reached.lock().ok()?.clone()
     }
 
     async fn ask(&self, user_prompt: String) -> Result<Value, String> {
@@ -142,6 +148,9 @@ impl LeadAi {
     }
 
     async fn ask_with_slot(&self, user_prompt: String) -> Result<Value, String> {
+        if let Some(message) = self.limit_message() {
+            return Err(message);
+        }
         let text = complete_with_retry_detailed(
             self.provider.as_ref(),
             InferenceRequest {
@@ -151,7 +160,14 @@ impl LeadAi {
             2,
         )
         .await
-        .map_err(|error| error.message)?;
+        .map_err(|error| {
+            if error.kind == crate::ai_provider::ProviderErrorKind::Quota
+                && let Ok(mut slot) = self.limit_reached.lock()
+            {
+                slot.get_or_insert_with(|| error.message.clone());
+            }
+            error.message
+        })?;
         let start = text.find('{').ok_or("risposta senza JSON")?;
         let end = text.rfind('}').ok_or("risposta senza JSON")?;
         serde_json::from_str(&text[start..=end])
@@ -718,6 +734,23 @@ mod tests {
             second["b@b.example.test"].organization.as_deref(),
             Some("Ente B")
         );
+    }
+
+    #[tokio::test]
+    async fn lead_ai_stops_calling_the_model_after_a_provider_limit() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Err(crate::ai_provider::ProviderError::quota("limite gratuito")),
+            Ok("{\"links\": [0]}".to_owned()),
+        ]));
+        let ai = LeadAi::with_provider(provider.clone(), taxonomy());
+        let anchors = [(
+            "https://example.test/contatti".to_owned(),
+            "Contatti".to_owned(),
+        )];
+        assert!(ai.choose_links("example.test", &anchors).await.is_err());
+        assert_eq!(ai.limit_message().as_deref(), Some("limite gratuito"));
+        assert!(ai.choose_links("example.test", &anchors).await.is_err());
+        assert_eq!(provider.request_count(), 1);
     }
 
     #[tokio::test]

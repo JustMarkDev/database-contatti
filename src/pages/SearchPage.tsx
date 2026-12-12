@@ -54,6 +54,12 @@ import type {
 
 const PAGE_SIZE = 100;
 const MAX_SITES_PER_RUN = 500;
+const AI_LIMIT_STOP = "Ricerca fermata per limite OpenCode";
+
+function throwIfAiStopped(summary: { errors?: string[] }) {
+  const stop = summary.errors?.find((error) => error.startsWith(AI_LIMIT_STOP));
+  if (stop) throw stop;
+}
 const REGIONI = [
   "Abruzzo",
   "Basilicata",
@@ -583,7 +589,7 @@ export function SearchPage({ active, onContactsChanged }: Props) {
     let totals: RunTotals = { lead_count: 0, page_count: 0 };
     let left = Number.POSITIVE_INFINITY;
     for (let index = 0; index < 50 && !stopped.current; index += 1) {
-      let part: RunTotals | null = null;
+      let part: RunTotals & { errors?: string[] };
       try {
         part = await exploreSeeds({
           listName: null,
@@ -599,6 +605,7 @@ export function SearchPage({ active, onContactsChanged }: Props) {
         if (String(error).includes("Nessun sito")) return totals;
         throw error;
       }
+      throwIfAiStopped(part);
       totals = addTotals(totals, part);
       const rows = await listSubcategoryCoverage(plan.regione || null).catch(() => null);
       if (!rows) break;
@@ -618,9 +625,11 @@ export function SearchPage({ active, onContactsChanged }: Props) {
       if (stopped.current) break;
       try {
         const summary = await exploreDirectory({ sourceId });
+        throwIfAiStopped(summary);
         leads += summary.lead_count;
         pages += summary.page_count;
       } catch (error) {
+        if (String(error).startsWith(AI_LIMIT_STOP)) throw error;
         push({ kind: "error", text: String(error) });
       }
     }
@@ -819,11 +828,11 @@ export function SearchPage({ active, onContactsChanged }: Props) {
   if (!active) return null;
 
   return (
-    <section className="content-island content-island-fill" aria-label="Cerca lead">
+    <section className="content-island content-island-fill" aria-label="Cerca contatti">
       <div className="island-section island-section-header">
         <header className="topbar">
           <div>
-            <h1>Cerca lead</h1>
+            <h1>Cerca contatti</h1>
             <p className="topbar-description">Trova contatti nuovi su siti ed elenchi pubblici.</p>
           </div>
           <div className="header-metrics">

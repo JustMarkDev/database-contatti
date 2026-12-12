@@ -927,3 +927,29 @@ pub(crate) fn migrate_contact_sort_indexes(db: &Connection) -> Result<(), String
     }
     Ok(())
 }
+
+pub(crate) fn migrate_scheduled_jobs(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS scheduled_jobs (
+             id TEXT PRIMARY KEY,
+             kind TEXT NOT NULL CHECK(kind IN ('contact_search','ai_enrichment')),
+             label TEXT NOT NULL,
+             request TEXT NOT NULL DEFAULT '',
+             reclassify_all INTEGER NOT NULL DEFAULT 0 CHECK(reclassify_all IN (0,1)),
+             every_minutes INTEGER CHECK(every_minutes IS NULL OR every_minutes>=60),
+             enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+             next_run_at INTEGER,
+             status TEXT NOT NULL DEFAULT 'idle' CHECK(status IN ('idle','running')),
+             last_started_at INTEGER,
+             last_finished_at INTEGER,
+             last_outcome TEXT CHECK(last_outcome IS NULL OR last_outcome IN ('ok','error')),
+             last_summary TEXT,
+             run_count INTEGER NOT NULL DEFAULT 0,
+             created_by TEXT NOT NULL DEFAULT 'app',
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled,status,next_run_at);",
+    )
+    .map_err(|error| error.to_string())
+}

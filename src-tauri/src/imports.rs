@@ -1757,51 +1757,51 @@ pub(crate) async fn refresh_dashboard(
 
 #[tauri::command]
 pub(crate) async fn delete_contact(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    crate::database::blocking(move || {
-        let delete_start = std::time::Instant::now();
-        let mut db = open_db(&app)?;
-        let tx = db.transaction().map_err(|e| e.to_string())?;
-        let candidate_ids = {
-            let mut statement = tx
-                .prepare("SELECT id FROM email_candidates WHERE contact_id=?1")
-                .map_err(|error| error.to_string())?;
+    crate::database::blocking(move || delete_contact_by_id(&*open_db(&app)?, &id).map(|_| ())).await
+}
 
-            statement
-                .query_map(params![id], |row| row.get::<_, String>(0))
-                .map_err(|error| error.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?
-        };
-        let now = chrono::Utc::now().to_rfc3339();
-        for candidate_id in &candidate_ids {
-            tx.execute(
-                "UPDATE candidate_dispositions SET is_current=0
-             WHERE candidate_id=?1 AND is_current=1",
-                params![candidate_id],
-            )
+pub(crate) fn delete_contact_by_id(db: &Connection, id: &str) -> Result<bool, String> {
+    let delete_start = std::time::Instant::now();
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let candidate_ids = {
+        let mut statement = tx
+            .prepare("SELECT id FROM email_candidates WHERE contact_id=?1")
             .map_err(|error| error.to_string())?;
-            tx.execute(
-                "INSERT INTO candidate_dispositions(
+        statement
+            .query_map(params![id], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    for candidate_id in &candidate_ids {
+        tx.execute(
+            "UPDATE candidate_dispositions SET is_current=0
+             WHERE candidate_id=?1 AND is_current=1",
+            params![candidate_id],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "INSERT INTO candidate_dispositions(
                 id,candidate_id,disposition,reason_code,is_current,created_at
              ) VALUES (?1,?2,'quarantined','manual_contact_removal',1,?3)",
-                params![new_contact_id(), candidate_id, now],
-            )
-            .map_err(|error| error.to_string())?;
-        }
-        tx.execute("UPDATE email_candidates SET contact_id=NULL,status='quarantined',current_disposition='quarantined',candidate_status='quarantined',outreach_eligible=0,disposition_reason='manual_contact_removal' WHERE contact_id=?1", params![id])
-            .map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM contacts WHERE id = ?1", params![id])
-            .map_err(|err| err.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        println!(
-            "[delete][contact] id=\"{}\" candidate_records_quarantined={} duration_ms={:.2}",
-            id,
-            candidate_ids.len(),
-            delete_start.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok(())
-    })
-    .await
+            params![new_contact_id(), candidate_id, now],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    tx.execute("UPDATE email_candidates SET contact_id=NULL,status='quarantined',current_disposition='quarantined',candidate_status='quarantined',outreach_eligible=0,disposition_reason='manual_contact_removal' WHERE contact_id=?1", params![id])
+        .map_err(|e| e.to_string())?;
+    let deleted = tx
+        .execute("DELETE FROM contacts WHERE id = ?1", params![id])
+        .map_err(|err| err.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    println!(
+        "[delete][contact] id=\"{}\" candidate_records_quarantined={} duration_ms={:.2}",
+        id,
+        candidate_ids.len(),
+        delete_start.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(deleted == 1)
 }
 
 #[tauri::command]

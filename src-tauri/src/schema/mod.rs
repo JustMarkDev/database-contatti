@@ -98,6 +98,7 @@ const MIGRATION_NAMES: [&str; LATEST_SCHEMA_VERSION as usize] = [
     "taxonomy-pair-repair",
     "index-safe-lookups",
     "prune-stale-history",
+    "scheduled-jobs",
 ];
 
 pub(crate) fn run_ordered_migrations(db: &Connection, fail_at: Option<i64>) -> Result<(), String> {
@@ -273,6 +274,7 @@ fn apply_migration(db: &Connection, version: i64) -> Result<(), String> {
         79 => migrate_taxonomy_pair_repair(db),
         80 => migrate_index_safe_lookups(db),
         81 => migrate_prune_stale_history(db),
+        82 => migrate_scheduled_jobs(db),
         _ => Err(format!("unknown migration {version}")),
     }
 }
@@ -302,7 +304,7 @@ pub(crate) fn setup_schema(db: &Connection) -> Result<(), String> {
     run_ordered_migrations(db, None)
 }
 
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 81;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 82;
 
 pub(crate) const ACTIVE_TAXONOMY_VERSION: &str = "taxonomy-v1";
 
