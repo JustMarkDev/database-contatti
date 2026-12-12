@@ -14,11 +14,44 @@ pub(crate) fn suppress_blacklisted_email(
     source_file: &str,
     created_at: &str,
 ) -> Result<usize, String> {
-    let key = comparison_key.trim().to_lowercase();
-    db.execute(
+    suppress_blacklisted_keys(db, &[comparison_key.to_owned()], source_file, created_at)
+}
+
+fn stage_blacklist_keys(db: &Connection, keys: &[String]) -> Result<(), String> {
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS blacklist_keys(key TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS blacklist_candidates(id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS blacklist_contacts(rowid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE);
+         DELETE FROM temp.blacklist_keys;
+         DELETE FROM temp.blacklist_candidates;
+         DELETE FROM temp.blacklist_contacts;",
+    )
+    .map_err(|err| err.to_string())?;
+    let mut insert = db
+        .prepare_cached("INSERT OR IGNORE INTO temp.blacklist_keys(key) VALUES (?1)")
+        .map_err(|err| err.to_string())?;
+    for key in keys {
+        insert
+            .execute(params![key.trim().to_lowercase()])
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn suppress_blacklisted_keys(
+    db: &Connection,
+    keys: &[String],
+    source_file: &str,
+    created_at: &str,
+) -> Result<usize, String> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    stage_blacklist_keys(db, keys)?;
+    db.prepare_cached(
         "INSERT INTO suppressions(
             comparison_key,canonical_email,reason,source_file,source_authority,created_at,lifted_at
-         ) VALUES (?1,?1,'blacklist',?2,'user_blacklist',?3,NULL)
+         ) SELECT key,key,'blacklist',?1,'user_blacklist',?2,NULL FROM temp.blacklist_keys WHERE true
          ON CONFLICT(comparison_key) DO UPDATE SET
             canonical_email=excluded.canonical_email,
             reason='blacklist',
@@ -26,57 +59,99 @@ pub(crate) fn suppress_blacklisted_email(
             source_authority='user_blacklist',
             lifted_at=NULL
          WHERE suppressions.reason<>'non_contact_mailbox' OR suppressions.lifted_at IS NOT NULL",
-        params![key, source_file, created_at],
     )
+    .and_then(|mut statement| statement.execute(params![source_file, created_at]))
     .map_err(|err| err.to_string())?;
-
-    let candidate_ids = {
-        let mut statement = db
-            .prepare(
-                "SELECT id FROM email_candidates
-                 WHERE (comparison_key=?1 COLLATE NOCASE OR canonical_email=?1 COLLATE NOCASE)
-                   AND coalesce(disposition_reason,'')<>'non_contact_mailbox'",
-            )
-            .map_err(|err| err.to_string())?;
-
-        statement
-            .query_map(params![key], |row| row.get::<_, String>(0))
-            .map_err(|err| err.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| err.to_string())?
-    };
-    for candidate_id in &candidate_ids {
-        db.execute(
-            "UPDATE candidate_dispositions SET is_current=0
-             WHERE candidate_id=?1 AND is_current=1",
-            params![candidate_id],
-        )
-        .map_err(|err| err.to_string())?;
-        db.execute(
-            "INSERT INTO candidate_dispositions(
-                id,candidate_id,disposition,reason_code,details_json,is_current,created_at
-             ) VALUES (?1,?2,'suppressed','blacklist','{}',1,?3)",
-            params![new_contact_id(), candidate_id, created_at],
-        )
-        .map_err(|err| err.to_string())?;
-    }
-    db.execute(
+    db.prepare_cached(
+        "INSERT OR IGNORE INTO temp.blacklist_candidates(id)
+         SELECT ec.id FROM temp.blacklist_keys k
+         CROSS JOIN email_candidates ec ON ec.comparison_key=k.key COLLATE NOCASE
+         WHERE coalesce(ec.disposition_reason,'')<>'non_contact_mailbox'
+         UNION
+         SELECT ec.id FROM temp.blacklist_keys k
+         CROSS JOIN email_candidates ec ON ec.canonical_email=k.key COLLATE NOCASE
+         WHERE coalesce(ec.disposition_reason,'')<>'non_contact_mailbox'",
+    )
+    .and_then(|mut statement| statement.execute([]))
+    .map_err(|err| err.to_string())?;
+    db.prepare_cached(
+        "UPDATE candidate_dispositions SET is_current=0
+         WHERE is_current=1 AND candidate_id IN (SELECT id FROM temp.blacklist_candidates)",
+    )
+    .and_then(|mut statement| statement.execute([]))
+    .map_err(|err| err.to_string())?;
+    db.prepare_cached(
+        "INSERT INTO candidate_dispositions(
+            id,candidate_id,disposition,reason_code,details_json,is_current,created_at
+         ) SELECT printf('%012x',CAST(unixepoch('subsec')*1000 AS INTEGER))||lower(hex(randomblob(10))),id,'suppressed','blacklist','{}',1,?1
+           FROM temp.blacklist_candidates",
+    )
+    .and_then(|mut statement| statement.execute(params![created_at]))
+    .map_err(|err| err.to_string())?;
+    db.prepare_cached(
         r#"UPDATE email_candidates
          SET status='suppressed',candidate_status='suppressed',current_disposition='suppressed',
              disposition_reason='blacklist',contact_id=NULL,outreach_eligible=0,quality_score=0,
-             score_factors_json='{"suppression":"blacklist"}',last_seen_at=?2
-         WHERE (comparison_key=?1 COLLATE NOCASE OR canonical_email=?1 COLLATE NOCASE)
-           AND coalesce(disposition_reason,'')<>'non_contact_mailbox'"#,
-        params![key, created_at],
+             score_factors_json='{"suppression":"blacklist"}',last_seen_at=?1
+         WHERE id IN (SELECT id FROM temp.blacklist_candidates)"#,
     )
+    .and_then(|mut statement| statement.execute(params![created_at]))
     .map_err(|err| err.to_string())?;
-
-    db.execute(
-        "DELETE FROM contacts
-         WHERE email_comparison_key=?1 COLLATE NOCASE OR email=?1 COLLATE NOCASE",
-        params![key],
+    db.prepare_cached(
+        "INSERT OR IGNORE INTO temp.blacklist_contacts(rowid,id)
+         SELECT c.rowid,c.id FROM temp.blacklist_keys k
+         CROSS JOIN contacts c ON c.email_comparison_key=k.key COLLATE NOCASE
+         UNION
+         SELECT c.rowid,c.id FROM temp.blacklist_keys k
+         CROSS JOIN contacts c ON c.email=k.key COLLATE NOCASE",
     )
+    .and_then(|mut statement| statement.execute([]))
+    .map_err(|err| err.to_string())?;
+    detach_contact_dependents(db)?;
+    db.prepare_cached(
+        "DELETE FROM contacts WHERE rowid IN (SELECT rowid FROM temp.blacklist_contacts ORDER BY rowid)",
+    )
+    .and_then(|mut statement| statement.execute([]))
     .map_err(|err| err.to_string())
+}
+
+fn detach_contact_dependents(db: &Connection) -> Result<(), String> {
+    let references = db
+        .prepare_cached(
+            "SELECT m.name,p.\"from\",p.on_delete FROM sqlite_schema m
+             JOIN pragma_foreign_key_list(m.name) p
+             WHERE m.type='table' AND p.\"table\"='contacts' AND p.on_delete IN ('CASCADE','SET NULL')
+             ORDER BY m.name",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|err| err.to_string())?;
+    for (table, column, action) in references {
+        let table = table.replace('"', "\"\"");
+        let column = column.replace('"', "\"\"");
+        let matching = format!(
+            "rowid IN (SELECT d.rowid FROM temp.blacklist_contacts v
+             CROSS JOIN \"{table}\" d ON d.\"{column}\"=v.id ORDER BY 1)"
+        );
+        let sql = if action == "CASCADE" {
+            format!("DELETE FROM \"{table}\" WHERE {matching}")
+        } else {
+            format!("UPDATE \"{table}\" SET \"{column}\"=NULL WHERE {matching}")
+        };
+        db.prepare_cached(&sql)
+            .and_then(|mut statement| statement.execute([]))
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
 }
 
 const BLACKLIST_SUPPRESSED_SQL: &str = "ec.current_disposition IN ('suppressed','blacklisted')
@@ -101,7 +176,11 @@ fn lift_blacklist_suppression(db: &Connection, key: &str, lifted_at: &str) -> Re
         let mut statement = db
             .prepare(&format!(
                 "SELECT id FROM email_candidates ec
-                     WHERE (comparison_key=?1 COLLATE NOCASE OR canonical_email=?1 COLLATE NOCASE)
+                     WHERE ec.id IN (
+                         SELECT id FROM email_candidates WHERE comparison_key=?1 COLLATE NOCASE
+                         UNION
+                         SELECT id FROM email_candidates WHERE canonical_email=?1 COLLATE NOCASE
+                     )
                        AND {}",
                 BLACKLIST_SUPPRESSED_SQL
             ))
@@ -286,6 +365,9 @@ pub(crate) fn load_blacklist_set_from_db(db: &Connection) -> Result<HashSet<Stri
         .map_err(|err| err.to_string())
 }
 
+const SCORE_FACTORS: &str = r#"{"routing":"not_checked","suppression":"blacklist"}"#;
+const VERIFICATION_DETAILS: &str = r#"{"source_kind":"blacklist"}"#;
+
 fn persist_blacklist_manifest(
     db: &Connection,
     file: &ImportFile,
@@ -364,12 +446,14 @@ fn persist_blacklist_manifest(
             source.sheet.as_deref().unwrap_or(""),
             source.source_row
         );
-        db.execute(
+        db.prepare_cached(
             "INSERT INTO source_rows(
                 id,import_id,source_sheet,row_number,raw_context,parse_status,error_message,
                 candidate_count,created_at
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![
+        )
+        .and_then(|mut statement| {
+            statement.execute(params![
                 row_id,
                 import_id,
                 source.sheet.as_deref().unwrap_or(""),
@@ -379,8 +463,8 @@ fn persist_blacklist_manifest(
                 source.error,
                 source.candidate_count as i64,
                 now,
-            ],
-        )
+            ])
+        })
         .map_err(|error| error.to_string())?;
     }
     let mut occurrences = HashMap::<(String, String), usize>::new();
@@ -407,7 +491,7 @@ fn persist_blacklist_manifest(
             "syntax_invalid"
         };
         let candidate_id = new_contact_id();
-        db.execute(
+        db.prepare_cached(
             "INSERT INTO email_candidates(
                 id,source_row_id,raw_email,canonical_email,comparison_key,normalization_method,
                 extraction_method,status,syntax_status,routing_status,mailbox_status,
@@ -415,7 +499,9 @@ fn persist_blacklist_manifest(
                 quality_score,score_factors_json,occurrence_index,first_seen_at,last_seen_at
              ) VALUES (?1,?2,?3,?4,?5,?6,'parser',?7,?8,'not_checked','unknown',
                        ?7,?7,?9,0,?10,?11,?12,?13,?13)",
-            params![
+        )
+        .and_then(|mut statement| {
+            statement.execute(params![
                 candidate_id,
                 source_row_id,
                 contact.raw_email,
@@ -430,33 +516,43 @@ fn persist_blacklist_manifest(
                 },
                 reason,
                 if syntax_ok { 0.0 } else { 0.05 },
-                serde_json::json!({"suppression":"blacklist","routing":"not_checked"}).to_string(),
+                SCORE_FACTORS,
                 occurrence_index as i64,
                 now,
-            ],
-        )
+            ])
+        })
         .map_err(|error| error.to_string())?;
-        db.execute(
+        db.prepare_cached(
             "INSERT INTO candidate_dispositions(
                 id,candidate_id,disposition,reason_code,created_at
              ) VALUES (?1,?2,?3,?4,?5)",
-            params![new_contact_id(), candidate_id, disposition, reason, now],
         )
+        .and_then(|mut statement| {
+            statement.execute(params![
+                new_contact_id(),
+                candidate_id,
+                disposition,
+                reason,
+                now
+            ])
+        })
         .map_err(|error| error.to_string())?;
-        db.execute(
+        db.prepare_cached(
             "INSERT INTO verification_events(
                 id,comparison_key,candidate_id,method,routing_status,mailbox_status,
                 error_class,details_json,checked_at
              ) VALUES (?1,?2,?3,'suppression','not_checked','unknown',?4,?5,?6)",
-            params![
+        )
+        .and_then(|mut statement| {
+            statement.execute(params![
                 new_contact_id(),
                 contact.comparison_key,
                 candidate_id,
                 reason,
-                serde_json::json!({"source_kind":"blacklist"}).to_string(),
+                VERIFICATION_DETAILS,
                 now,
-            ],
-        )
+            ])
+        })
         .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -563,26 +659,34 @@ pub(crate) fn import_blacklist_files_transaction(
         if parsed.contacts.is_empty() {
             invalid += 1;
         }
-        for contact in &parsed.contacts {
-            let canonical = canonicalize_email(&contact.normalized_email);
-            if !is_valid_email_syntax(&canonical) {
-                invalid += 1;
-                continue;
+        let source_file = display_name(&file);
+        let imported_at = chrono::Utc::now().to_rfc3339();
+        let mut keys = Vec::with_capacity(parsed.contacts.len());
+        {
+            let mut insert = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO blacklist(normalized_email,source_file,imported_at) VALUES (?1,?2,?3)",
+                )
+                .map_err(|err| err.to_string())?;
+            for contact in &parsed.contacts {
+                let canonical = canonicalize_email(&contact.normalized_email);
+                if !is_valid_email_syntax(&canonical) {
+                    invalid += 1;
+                    continue;
+                }
+                let email = canonical.to_lowercase();
+                let changed = insert
+                    .execute(params![email, source_file, imported_at])
+                    .map_err(|err| err.to_string())?;
+                if changed == 1 {
+                    inserted += 1;
+                } else {
+                    duplicates += 1;
+                }
+                keys.push(email);
             }
-            let email = canonical.to_lowercase();
-            let imported_at = chrono::Utc::now().to_rfc3339();
-            let changed = tx.execute(
-                "INSERT OR IGNORE INTO blacklist(normalized_email,source_file,imported_at) VALUES (?1,?2,?3)",
-                params![email, display_name(&file), imported_at],
-            ).map_err(|err| err.to_string())?;
-            if changed == 1 {
-                inserted += 1;
-            } else {
-                duplicates += 1;
-            }
-            removed_contacts +=
-                suppress_blacklisted_email(&tx, &email, &display_name(&file), &imported_at)?;
         }
+        removed_contacts += suppress_blacklisted_keys(&tx, &keys, &source_file, &imported_at)?;
     }
     if inject_before_commit {
         return Err("errore blacklist iniettato prima del commit".to_owned());
@@ -892,7 +996,7 @@ fn lift_all_blacklist_suppressions(db: &Connection, lifted_at: &str) -> Result<(
         db.execute(
             "INSERT INTO candidate_dispositions(
                 id,candidate_id,disposition,reason_code,details_json,is_current,created_at
-             ) VALUES (lower(hex(randomblob(16))),?1,'quarantined','blacklist_lifted','{}',1,?2)",
+             ) VALUES (printf('%012x',CAST(unixepoch('subsec')*1000 AS INTEGER))||lower(hex(randomblob(10))),?1,'quarantined','blacklist_lifted','{}',1,?2)",
             params![candidate_id, lifted_at],
         )
         .map_err(|err| err.to_string())?;
@@ -922,6 +1026,48 @@ pub(crate) fn load_blacklist_stats(db: &Connection) -> Result<usize, String> {
 mod tests {
     use super::*;
     use crate::schema::setup_schema;
+
+    fn plan(db: &Connection, sql: &str) -> Vec<String> {
+        let mut statement = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("explain");
+        statement
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("plan rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("plan")
+    }
+
+    #[test]
+    fn bulk_suppression_lookups_never_scan_contacts_or_candidates() {
+        let db = seeded_database();
+        stage_blacklist_keys(&db, &["Someone@Example.test".to_owned()]).expect("stage");
+        for sql in [
+            "SELECT ec.id FROM temp.blacklist_keys k
+             CROSS JOIN email_candidates ec ON ec.comparison_key=k.key COLLATE NOCASE
+             UNION
+             SELECT ec.id FROM temp.blacklist_keys k
+             CROSS JOIN email_candidates ec ON ec.canonical_email=k.key COLLATE NOCASE",
+            "SELECT c.rowid FROM temp.blacklist_keys k
+             CROSS JOIN contacts c ON c.email_comparison_key=k.key COLLATE NOCASE
+             UNION
+             SELECT c.rowid FROM temp.blacklist_keys k
+             CROSS JOIN contacts c ON c.email=k.key COLLATE NOCASE",
+            "UPDATE contacts SET is_exportable=0 WHERE rowid IN (
+                SELECT rowid FROM contacts WHERE email_comparison_key='a' COLLATE NOCASE
+                UNION SELECT rowid FROM contacts
+                WHERE email='a' COLLATE NOCASE AND +email_comparison_key IS NULL)",
+        ] {
+            let steps = plan(&db, sql);
+            assert!(
+                steps.iter().all(|step| !step.starts_with("SCAN ec")
+                    && !step.starts_with("SCAN c")
+                    && step != "SCAN contacts"
+                    && step != "SCAN email_candidates"),
+                "{steps:?}"
+            );
+        }
+    }
 
     fn seeded_database() -> Connection {
         let db = Connection::open_in_memory().expect("database");

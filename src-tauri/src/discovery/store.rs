@@ -788,12 +788,13 @@ pub(crate) fn promote_leads_inner(
             continue;
         }
         let existing: Option<[Option<String>; 7]> = transaction
-            .query_row(
+            .prepare_cached(
                 "SELECT subcategory, organization_name, official_code, comune, provincia, regione,
                         status
                  FROM contacts WHERE email_comparison_key=?1",
-                params![lead.comparison_key],
-                |row| {
+            )
+            .and_then(|mut statement| {
+                statement.query_row(params![lead.comparison_key], |row| {
                     Ok([
                         row.get(0)?,
                         row.get(1)?,
@@ -803,8 +804,8 @@ pub(crate) fn promote_leads_inner(
                         row.get(5)?,
                         row.get(6)?,
                     ])
-                },
-            )
+                })
+            })
             .optional()
             .map_err(|error| error.to_string())?;
         let blank = |index: usize| {
@@ -819,15 +820,19 @@ pub(crate) fn promote_leads_inner(
         let status = match existing.as_ref().and_then(|values| values[6].as_deref()) {
             Some(known) => crate::EmailStatus::from_db(known),
             None => match transaction
-                .query_row(
+                .prepare_cached(
                     "SELECT routing_status FROM domain_verification_cache WHERE domain=?1",
-                    params![
-                        lead.email
-                            .rsplit_once('@')
-                            .map_or(String::new(), |(_, host)| host.to_ascii_lowercase())
-                    ],
-                    |row| row.get::<_, String>(0),
                 )
+                .and_then(|mut statement| {
+                    statement.query_row(
+                        params![
+                            lead.email
+                                .rsplit_once('@')
+                                .map_or(String::new(), |(_, host)| host.to_ascii_lowercase())
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )
+                })
                 .optional()
                 .map_err(|error| error.to_string())?
                 .as_deref()
@@ -896,7 +901,7 @@ pub(crate) fn promote_leads_inner(
             crate::contacts::save_contact(&transaction, &contact, "", None, None, &now)?;
         if lead.subcategory.as_deref() == Some("AVIS") {
             transaction
-                .execute(
+                .prepare_cached(
                     "UPDATE contacts SET
                          category='Associazioni',
                          category_id=(SELECT id FROM categories WHERE name='Associazioni'),
@@ -909,12 +914,12 @@ pub(crate) fn promote_leads_inner(
                      WHERE id=?1
                        AND (subcategory IS NULL OR trim(subcategory)=''
                             OR lower(trim(subcategory))='volontariato / solidarietà')",
-                    params![result.contact_id],
                 )
+                .and_then(|mut statement| statement.execute(params![result.contact_id]))
                 .map_err(|error| error.to_string())?;
         }
         transaction
-            .execute(
+            .prepare_cached(
                 "UPDATE contacts SET
                     person_name=COALESCE(NULLIF(trim(person_name),''), ?1),
                     role=COALESCE(NULLIF(trim(role),''), ?2),
@@ -924,7 +929,9 @@ pub(crate) fn promote_leads_inner(
                     website=COALESCE(NULLIF(trim(website),''), ?8),
                     is_pec=MAX(is_pec, ?6)
                  WHERE id=?7",
-                params![
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
                     lead.person_name,
                     lead.role,
                     lead.department,
@@ -933,8 +940,8 @@ pub(crate) fn promote_leads_inner(
                     lead.is_pec as i64,
                     result.contact_id,
                     lead.website,
-                ],
-            )
+                ])
+            })
             .map_err(|error| error.to_string())?;
         if let Some(before) = before {
             let after = [
@@ -977,8 +984,7 @@ pub(crate) fn promote_leads_inner(
             });
             if !changes.is_empty() {
                 transaction
-                    .execute(
-                        "UPDATE contacts SET
+                    .prepare_cached("UPDATE contacts SET
                             organization_name=COALESCE(NULLIF(trim(?1),''), organization_name),
                             official_code=COALESCE(NULLIF(trim(?2),''), official_code),
                             comune=CASE WHEN ?6 THEN ?3 ELSE comune END,
@@ -986,8 +992,7 @@ pub(crate) fn promote_leads_inner(
                             regione=CASE WHEN ?6 THEN ?5 ELSE regione END,
                             classification_evidence=CASE WHEN ?7 IS NULL THEN classification_evidence
                                 ELSE json_insert(coalesce(NULLIF(classification_evidence,''),'[]'), '$[#]', ?7) END
-                         WHERE id=?8",
-                        params![
+                         WHERE id=?8").and_then(|mut statement| statement.execute(params![
                             after[0],
                             after[1],
                             after[2],
@@ -996,19 +1001,25 @@ pub(crate) fn promote_leads_inner(
                             has_place,
                             evidence,
                             result.contact_id,
-                        ],
-                    )
+                        ]))
                     .map_err(|error| error.to_string())?;
             }
         }
         transaction
-            .execute(
+            .prepare_cached(
                 "UPDATE contacts SET comune=?1, provincia=?2, regione=?3
                  WHERE id=?4 AND ?3 IS NOT NULL
                    AND trim(coalesce(comune,''))='' AND trim(coalesce(provincia,''))=''
                    AND trim(coalesce(regione,''))=''",
-                params![lead.comune, lead.provincia, lead.regione, result.contact_id],
             )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    lead.comune,
+                    lead.provincia,
+                    lead.regione,
+                    result.contact_id
+                ])
+            })
             .map_err(|error| error.to_string())?;
         if first {
             if result.is_new {

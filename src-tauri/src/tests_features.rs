@@ -2645,7 +2645,7 @@ fn discovery_pages() -> Vec<FetchedPage> {
 
 #[test]
 fn search_discovery_migration_creates_tables_fresh_and_upgrades_from_v46() {
-    assert_eq!(LATEST_SCHEMA_VERSION, 79);
+    assert_eq!(LATEST_SCHEMA_VERSION, 81);
 
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
@@ -4008,6 +4008,7 @@ fn exportable_projection_migration_backfills_a_v53_database() {
          DROP INDEX idx_contacts_list_pec; DROP INDEX idx_contacts_email_nocase;
          DROP INDEX idx_contacts_comparison_key_nocase;
          DROP INDEX idx_contacts_sort_organization; DROP INDEX idx_contacts_sort_category; DROP INDEX idx_contacts_sort_subcategory; DROP INDEX idx_contacts_sort_comune; DROP INDEX idx_contacts_sort_provincia; DROP INDEX idx_contacts_sort_regione; DROP INDEX idx_contacts_sort_pec; DROP INDEX idx_contacts_sort_sources; DROP INDEX idx_contacts_sort_score; DROP INDEX idx_contacts_sort_classification;
+         DROP INDEX idx_contacts_facets;
          ALTER TABLE contacts DROP COLUMN is_exportable;",
     )
     .unwrap();

@@ -30,7 +30,11 @@ pub(crate) fn suppress_non_contact_mailbox(
     .map_err(|error| error.to_string())?;
     db.execute(
         "UPDATE contacts SET suppression_status='suppressed'
-         WHERE email_comparison_key=?1 COLLATE NOCASE OR email=?2 COLLATE NOCASE",
+         WHERE rowid IN (
+             SELECT rowid FROM contacts WHERE email_comparison_key=?1 COLLATE NOCASE
+             UNION
+             SELECT rowid FROM contacts WHERE email=?2 COLLATE NOCASE
+         )",
         params![key, canonical_email],
     )
     .map_err(|error| error.to_string())?;
@@ -50,7 +54,7 @@ pub(crate) fn suppress_non_contact_mailbox(
         )
         .map_err(|error| error.to_string())?;
         db.execute("UPDATE email_candidates SET contact_id=NULL,status='suppressed',candidate_status='suppressed',current_disposition='suppressed',disposition_reason='non_contact_mailbox',outreach_eligible=0 WHERE id=?1",params![candidate_id]).map_err(|error|error.to_string())?;
-        db.execute("INSERT INTO candidate_dispositions(id,candidate_id,disposition,reason_code,is_current,created_at) VALUES (?1,?2,'suppressed','non_contact_mailbox',1,?3)",params![uuid::Uuid::new_v4().to_string(),candidate_id,created_at]).map_err(|error|error.to_string())?;
+        db.execute("INSERT INTO candidate_dispositions(id,candidate_id,disposition,reason_code,is_current,created_at) VALUES (?1,?2,'suppressed','non_contact_mailbox',1,?3)",params![uuid::Uuid::now_v7().to_string(),candidate_id,created_at]).map_err(|error|error.to_string())?;
     }
     Ok(())
 }
@@ -146,8 +150,9 @@ pub(crate) fn save_contact(
         insert_contact_record(db, &merged)?;
     }
 
-    let _ = db.execute(
-        "UPDATE contacts SET raw_email=COALESCE(raw_email,?1),
+    let _ = db
+        .prepare_cached(
+            "UPDATE contacts SET raw_email=COALESCE(raw_email,?1),
              email_comparison_key=COALESCE(email_comparison_key,?2),
              normalization_method=COALESCE(NULLIF(normalization_method,'legacy'),?3),
              routing_status=COALESCE(routing_status,?4),
@@ -155,19 +160,21 @@ pub(crate) fn save_contact(
              suppression_status='active',
              first_seen_at=COALESCE(first_seen_at,?5),last_seen_at=?5
          WHERE id=?6",
-        params![
-            contact.raw_email,
-            contact.comparison_key,
-            contact.normalization_method,
-            if matches!(contact.status, EmailStatus::Valid) {
-                "routing_ok"
-            } else {
-                "unknown"
-            },
-            seen_at,
-            merged.id,
-        ],
-    );
+        )
+        .and_then(|mut statement| {
+            statement.execute(params![
+                contact.raw_email,
+                contact.comparison_key,
+                contact.normalization_method,
+                if matches!(contact.status, EmailStatus::Valid) {
+                    "routing_ok"
+                } else {
+                    "unknown"
+                },
+                seen_at,
+                merged.id,
+            ])
+        });
     let source_added = insert_contact_source(db, &merged.id, contact, import_id, source_row_id)?;
     Ok((
         SaveContactResult {
@@ -255,11 +262,10 @@ pub(crate) fn save_contact_for_import(
             Some(needed) => needed,
             None => {
                 let needed: bool = db
-                    .query_row(
+                    .prepare_cached(
                         "SELECT EXISTS(SELECT 1 FROM contacts WHERE email_comparison_key IS NULL)",
-                        [],
-                        |row| row.get(0),
                     )
+                    .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
                     .unwrap_or(false);
                 cache.legacy_lookup_needed = Some(needed);
                 needed
@@ -291,8 +297,9 @@ pub(crate) fn save_contact_for_import(
 
     if had_existing {
         update_contact_record(db, &merged)?;
-        let _ = db.execute(
-            "UPDATE contacts SET raw_email=COALESCE(raw_email,?1),
+        let _ = db
+            .prepare_cached(
+                "UPDATE contacts SET raw_email=COALESCE(raw_email,?1),
                  email_comparison_key=COALESCE(email_comparison_key,?2),
                  normalization_method=COALESCE(NULLIF(normalization_method,'legacy'),?3),
                  routing_status=COALESCE(routing_status,?4),
@@ -300,19 +307,21 @@ pub(crate) fn save_contact_for_import(
                  suppression_status='active',
                  first_seen_at=COALESCE(first_seen_at,?5),last_seen_at=?5
              WHERE id=?6",
-            params![
-                contact.raw_email,
-                contact.comparison_key,
-                contact.normalization_method,
-                if matches!(contact.status, EmailStatus::Valid) {
-                    "routing_ok"
-                } else {
-                    "unknown"
-                },
-                seen_at,
-                merged.id,
-            ],
-        );
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    contact.raw_email,
+                    contact.comparison_key,
+                    contact.normalization_method,
+                    if matches!(contact.status, EmailStatus::Valid) {
+                        "routing_ok"
+                    } else {
+                        "unknown"
+                    },
+                    seen_at,
+                    merged.id,
+                ])
+            });
     } else {
         insert_contact_record_for_import(db, &merged, contact, seen_at)?;
     }
@@ -362,7 +371,7 @@ fn flush_pending_contact_sources(
     let mut insert = db
         .prepare_cached(
             "INSERT OR IGNORE INTO contact_sources(id,contact_id,import_id,source_file,source_sheet,source_row,raw_context,source_url,source_row_id)
-             VALUES (lower(hex(randomblob(16))),?1,?2,?3,?4,?5,?6,?7,?8)",
+             VALUES (printf('%012x',CAST(unixepoch('subsec')*1000 AS INTEGER))||lower(hex(randomblob(10))),?1,?2,?3,?4,?5,?6,?7,?8)",
         )
         .map_err(|err| err.to_string())?;
     let mut inserted = 0usize;
@@ -381,6 +390,14 @@ fn flush_pending_contact_sources(
             .map_err(|err| err.to_string())?;
     }
     Ok(inserted)
+}
+
+pub(crate) fn bulk_rebuild_is_cheaper(db: &Connection, incoming: usize) -> Result<bool, String> {
+    let existing: i64 = db
+        .prepare_cached("SELECT coalesce(max(rowid),0) FROM contacts")
+        .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
+        .map_err(|error| error.to_string())?;
+    Ok((incoming as i64).saturating_mul(4) >= existing)
 }
 
 pub(crate) fn suspend_contact_triggers(db: &Connection) -> Result<(), String> {
@@ -489,7 +506,7 @@ fn insert_contact_source(
 ) -> Result<bool, String> {
     db.prepare_cached(
         "INSERT OR IGNORE INTO contact_sources(id,contact_id,import_id,source_file,source_sheet,source_row,raw_context,source_url,source_row_id)
-         VALUES (lower(hex(randomblob(16))),?1,?2,?3,?4,?5,?6,?7,?8)",
+         VALUES (printf('%012x',CAST(unixepoch('subsec')*1000 AS INTEGER))||lower(hex(randomblob(10))),?1,?2,?3,?4,?5,?6,?7,?8)",
     ).map_err(|err| err.to_string())?
     .execute(params![
         contact_id,
@@ -705,7 +722,7 @@ pub(crate) fn recompute_primary_classification(
     contact_id: &str,
 ) -> Result<(), String> {
     let claim: Option<(String, Option<String>, f64, String)> = db
-        .query_row(
+        .prepare_cached(
             "SELECT category,subcategory,confidence,method
              FROM classification_claims
              WHERE contact_id=?1
@@ -713,20 +730,20 @@ pub(crate) fn recompute_primary_classification(
                  confidence DESC,
                  lower(category), lower(coalesce(subcategory,'')), id
              LIMIT 1",
-            params![contact_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
+        .and_then(|mut statement| {
+            statement.query_row(params![contact_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+        })
         .optional()
         .map_err(|e| e.to_string())?;
     if let Some((category, subcategory, confidence, method)) = claim {
-        db.execute(
-            "UPDATE contacts SET category=?1,subcategory=?2,
+        db.prepare_cached("UPDATE contacts SET category=?1,subcategory=?2,
                  classification_confidence=?3,classification_method=?4,
                  category_id=(SELECT id FROM categories WHERE name=?1),
                  subcategory_id=(SELECT s.id FROM subcategories s JOIN categories c ON c.id=s.category_id WHERE c.name=?1 AND lower(s.name)=lower(?2))
-             WHERE id=?5 AND lower(classification_method) NOT IN ('ai','deterministic')",
-            params![category, subcategory, confidence, method, contact_id],
-        )
+             WHERE id=?5 AND lower(classification_method) NOT IN ('ai','deterministic')").and_then(|mut statement| statement.execute(params![category, subcategory, confidence, method, contact_id]))
         .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -810,7 +827,7 @@ pub(crate) fn recompute_imported_classifications(
     db: &Connection,
     import_id: &str,
 ) -> Result<(), String> {
-    db.execute(
+    db.prepare_cached(
         "WITH touched AS (
              SELECT DISTINCT cc.contact_id
              FROM classification_claims cc
@@ -838,11 +855,10 @@ pub(crate) fn recompute_imported_classifications(
          FROM best
          WHERE contacts.id=best.contact_id
            AND lower(contacts.classification_method) NOT IN ('ai','deterministic')",
-        params![import_id],
     )
+    .and_then(|mut statement| statement.execute(params![import_id]))
     .map_err(|error| error.to_string())?;
-    db.execute(
-        "UPDATE contacts SET
+    db.prepare_cached("UPDATE contacts SET
            category_id=(SELECT id FROM categories WHERE name=contacts.category),
            subcategory_id=(SELECT s.id FROM subcategories s JOIN categories c ON c.id=s.category_id
                            WHERE c.name=contacts.category AND lower(s.name)=lower(contacts.subcategory))
@@ -850,9 +866,7 @@ pub(crate) fn recompute_imported_classifications(
            SELECT DISTINCT cc.contact_id FROM classification_claims cc
            JOIN source_rows sr ON sr.id=cc.source_row_id
            WHERE sr.import_id=?1 AND cc.contact_id IS NOT NULL
-         )",
-        params![import_id],
-    )
+         )").and_then(|mut statement| statement.execute(params![import_id]))
     .map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -1838,39 +1852,92 @@ const FACET_COLUMNS: [&str; 10] = [
     "classification_confidence",
 ];
 
+fn macroarea_for_regione(regione: &str) -> Option<&'static str> {
+    static LOOKUP: std::sync::OnceLock<HashMap<String, &'static str>> = std::sync::OnceLock::new();
+    let lookup = LOOKUP.get_or_init(|| {
+        crate::parsing::REGIONS
+            .iter()
+            .filter_map(|region| {
+                let macroarea = crate::ai_enrichment::macroarea_from_regione(region)?;
+                Some((region.replace('-', " ").to_lowercase(), macroarea))
+            })
+            .collect()
+    });
+    let key = regione
+        .trim_matches(' ')
+        .replace('-', " ")
+        .to_ascii_lowercase();
+    lookup.get(&key).copied()
+}
+
+const FACET_SELECT_COLUMNS: [usize; 10] = [9, 0, 1, 4, 5, usize::MAX, 2, 3, 6, 7];
+
 pub(crate) fn facet_options(db: &Connection) -> Result<crate::FilterOptions, String> {
     let mut raw = vec![HashMap::<String, usize>::new(); FACET_COLUMNS.len()];
     let mut pec = [0usize; 2];
     let mut statement = db
-        .prepare(
-            "SELECT source_file,category,subcategory,contact_kind,paese,macroarea,regione,
-                    provincia,classification_method,
-                    CAST(classification_confidence AS TEXT),is_pec
-             FROM contacts WHERE is_exportable=1",
+        .prepare_cached(
+            "SELECT category,subcategory,regione,provincia,contact_kind,paese,
+                    classification_method,CAST(classification_confidence AS TEXT),is_pec,source_file
+             FROM contacts INDEXED BY idx_contacts_facets WHERE is_exportable+0=1",
         )
         .map_err(|error| error.to_string())?;
     let mut rows = statement.query([]).map_err(|error| error.to_string())?;
-    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
-        for (index, counts) in raw.iter_mut().enumerate() {
-            let rusqlite::types::ValueRef::Text(bytes) =
-                row.get_ref(index).map_err(|error| error.to_string())?
-            else {
+    let mut previous: Vec<FacetValue> = vec![FacetValue::Other; 10];
+    let mut run = 0usize;
+    let mut flush = |values: &[FacetValue], count: usize, raw: &mut [HashMap<String, usize>]| {
+        if count == 0 {
+            return;
+        }
+        for (facet, &column) in FACET_SELECT_COLUMNS.iter().enumerate() {
+            let value = if column == usize::MAX {
+                values[2]
+                    .text()
+                    .map(String::from_utf8_lossy)
+                    .and_then(|regione| macroarea_for_regione(&regione))
+                    .map(|macroarea| macroarea.as_bytes())
+            } else {
+                values[column].text()
+            };
+            let Some(bytes) = value else {
                 continue;
             };
             let value = String::from_utf8_lossy(bytes);
             if value.trim().is_empty() {
                 continue;
             }
-            match counts.get_mut(value.as_ref()) {
-                Some(count) => *count += 1,
+            match raw[facet].get_mut(value.as_ref()) {
+                Some(total) => *total += count,
                 None => {
-                    counts.insert(value.into_owned(), 1);
+                    raw[facet].insert(value.into_owned(), count);
                 }
             }
         }
-        let is_pec: i64 = row.get(10).map_err(|error| error.to_string())?;
-        pec[usize::from(is_pec == 0)] += 1;
+        let is_pec = !matches!(values[8], FacetValue::Integer(0));
+        pec[usize::from(!is_pec)] += count;
+    };
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let mut same = run > 0;
+        if same {
+            for (index, slot) in previous.iter().enumerate() {
+                let current = row.get_ref(index).map_err(|error| error.to_string())?;
+                if !slot.matches(current) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if same {
+            run += 1;
+            continue;
+        }
+        flush(&previous, run, &mut raw);
+        for (index, slot) in previous.iter_mut().enumerate() {
+            *slot = FacetValue::from(row.get_ref(index).map_err(|error| error.to_string())?);
+        }
+        run = 1;
     }
+    flush(&previous, run, &mut raw);
     let mut raw = raw.into_iter();
     let mut next = |column: &str| facet_from_raw(column, raw.next().unwrap_or_default());
     Ok(crate::FilterOptions {
@@ -1893,6 +1960,41 @@ pub(crate) fn facet_options(db: &Connection) -> Result<crate::FilterOptions, Str
             })
             .collect(),
     })
+}
+
+#[derive(Clone)]
+enum FacetValue {
+    Text(Vec<u8>),
+    Integer(i64),
+    Other,
+}
+
+impl FacetValue {
+    fn from(value: rusqlite::types::ValueRef<'_>) -> Self {
+        match value {
+            rusqlite::types::ValueRef::Text(bytes) => Self::Text(bytes.to_vec()),
+            rusqlite::types::ValueRef::Integer(number) => Self::Integer(number),
+            _ => Self::Other,
+        }
+    }
+
+    fn text(&self) -> Option<&[u8]> {
+        match self {
+            Self::Text(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    fn matches(&self, current: rusqlite::types::ValueRef<'_>) -> bool {
+        match (self, current) {
+            (Self::Text(bytes), rusqlite::types::ValueRef::Text(current)) => bytes == current,
+            (Self::Integer(number), rusqlite::types::ValueRef::Integer(current)) => {
+                *number == current
+            }
+            (Self::Other, rusqlite::types::ValueRef::Null) => true,
+            _ => false,
+        }
+    }
 }
 
 fn facet_from_raw(column: &str, raw: HashMap<String, usize>) -> Vec<FilterOption> {
@@ -2040,7 +2142,7 @@ fn row_to_contact_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<ContactView>
 }
 
 pub(crate) fn new_contact_id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 
 pub(crate) fn normalize_category(value: &str) -> String {

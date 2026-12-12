@@ -371,6 +371,136 @@ pub(crate) fn refresh_stale_exportable_flags(db: &Connection) -> Result<usize, S
     .map_err(|error| error.to_string())
 }
 
+fn contacts_matching_email_sql(email: &str) -> String {
+    format!("rowid IN (SELECT rowid FROM contacts WHERE email={email} COLLATE NOCASE)")
+}
+
+fn contacts_matching_suppression_sql(key: &str) -> String {
+    format!(
+        "rowid IN (SELECT rowid FROM contacts WHERE email_comparison_key={key} COLLATE NOCASE
+                   UNION SELECT rowid FROM contacts
+                   WHERE email={key} COLLATE NOCASE AND +email_comparison_key IS NULL)"
+    )
+}
+
+pub(crate) fn exportable_dependency_triggers_sql() -> String {
+    let exportable = crate::contacts::exportable_contact_sql("contacts");
+    let stale = format!("is_exportable IS NOT ({exportable})");
+    let new_email = contacts_matching_email_sql("new.normalized_email");
+    let old_email = contacts_matching_email_sql("old.normalized_email");
+    let new_suppression = contacts_matching_suppression_sql("new.comparison_key");
+    let old_suppression = contacts_matching_suppression_sql("old.comparison_key");
+    format!(
+        "DROP TRIGGER IF EXISTS blacklist_exportable_ai;
+         CREATE TRIGGER blacklist_exportable_ai AFTER INSERT ON blacklist BEGIN
+             UPDATE contacts SET is_exportable=0
+             WHERE {new_email} AND is_exportable=1;
+         END;
+         DROP TRIGGER IF EXISTS blacklist_exportable_ad;
+         CREATE TRIGGER blacklist_exportable_ad AFTER DELETE ON blacklist BEGIN
+             UPDATE contacts SET is_exportable=({exportable})
+             WHERE {old_email} AND {stale};
+         END;
+         DROP TRIGGER IF EXISTS blacklist_exportable_au;
+         CREATE TRIGGER blacklist_exportable_au AFTER UPDATE ON blacklist BEGIN
+             UPDATE contacts SET is_exportable=({exportable})
+             WHERE ({old_email} OR {new_email}) AND {stale};
+         END;
+
+         DROP TRIGGER IF EXISTS suppressions_exportable_ai;
+         CREATE TRIGGER suppressions_exportable_ai AFTER INSERT ON suppressions BEGIN
+             UPDATE contacts SET is_exportable=({exportable})
+             WHERE {new_suppression} AND {stale};
+         END;
+         DROP TRIGGER IF EXISTS suppressions_exportable_ad;
+         CREATE TRIGGER suppressions_exportable_ad AFTER DELETE ON suppressions BEGIN
+             UPDATE contacts SET is_exportable=({exportable})
+             WHERE {old_suppression} AND {stale};
+         END;
+         DROP TRIGGER IF EXISTS suppressions_exportable_au;
+         CREATE TRIGGER suppressions_exportable_au AFTER UPDATE ON suppressions BEGIN
+             UPDATE contacts SET is_exportable=({exportable})
+             WHERE ({old_suppression} OR {new_suppression}) AND {stale};
+         END;"
+    )
+}
+
+pub(crate) fn migrate_index_safe_lookups(db: &Connection) -> Result<(), String> {
+    db.execute_batch(&format!(
+        "{}
+         CREATE INDEX IF NOT EXISTS idx_candidates_unrouted
+             ON email_candidates(source_row_id) WHERE routing_status<>'routing_ok';
+         DROP INDEX IF EXISTS idx_contacts_status;
+         CREATE INDEX IF NOT EXISTS idx_contacts_status_suppression
+             ON contacts(status, suppression_status);
+         CREATE INDEX IF NOT EXISTS idx_contacts_facets
+             ON contacts(category, subcategory, regione, provincia, contact_kind, paese,
+                         classification_method, classification_confidence, is_pec, source_file)
+             WHERE is_exportable+0=1;
+         CREATE INDEX IF NOT EXISTS idx_mailbox_tasks_contact
+             ON mailbox_verification_tasks(contact_id);
+         CREATE INDEX IF NOT EXISTS idx_mailbox_tasks_candidate
+             ON mailbox_verification_tasks(candidate_id);
+         CREATE INDEX IF NOT EXISTS idx_ai_run_retries_contact ON ai_run_retries(contact_id);
+         CREATE INDEX IF NOT EXISTS idx_taxonomy_candidates_origin_contact
+             ON taxonomy_change_candidates(origin_contact_id);
+         CREATE INDEX IF NOT EXISTS idx_search_leads_run ON search_leads(run_id);
+",
+        exportable_dependency_triggers_sql()
+    ))
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn migrate_prune_stale_history(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "DROP TABLE IF EXISTS quality_score_components;
+         DROP TABLE IF EXISTS quality_score_snapshots;
+         CREATE TABLE quality_score_snapshots (
+             id TEXT PRIMARY KEY,
+             contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+             score_version TEXT NOT NULL,
+             routing_confidence REAL CHECK(routing_confidence IS NULL OR (routing_confidence >= 0 AND routing_confidence <= 1)),
+             mailbox_confidence REAL CHECK(mailbox_confidence IS NULL OR (mailbox_confidence >= 0 AND mailbox_confidence <= 1)),
+             source_confidence REAL CHECK(source_confidence IS NULL OR (source_confidence >= 0 AND source_confidence <= 1)),
+             freshness_score REAL CHECK(freshness_score IS NULL OR (freshness_score >= 0 AND freshness_score <= 1)),
+             entity_match_confidence REAL CHECK(entity_match_confidence IS NULL OR (entity_match_confidence >= 0 AND entity_match_confidence <= 1)),
+             usefulness_score REAL CHECK(usefulness_score IS NULL OR (usefulness_score >= 0 AND usefulness_score <= 1)),
+             refresh_priority REAL CHECK(refresh_priority IS NULL OR (refresh_priority >= 0 AND refresh_priority <= 1)),
+             factors_json TEXT NOT NULL DEFAULT '{}',
+             created_at TEXT NOT NULL
+         );
+         CREATE INDEX idx_quality_scores_contact ON quality_score_snapshots(contact_id, created_at);
+         CREATE INDEX idx_quality_scores_contact_version ON quality_score_snapshots(contact_id, score_version);
+         CREATE TABLE quality_score_components (
+             snapshot_id TEXT NOT NULL REFERENCES quality_score_snapshots(id) ON DELETE CASCADE,
+             component TEXT NOT NULL,
+             value REAL,
+             evidence_json TEXT NOT NULL DEFAULT '{}',
+             PRIMARY KEY(snapshot_id, component)
+         );
+         CREATE INDEX idx_quality_components_component ON quality_score_components(component);
+         DELETE FROM ai_run_candidates
+         WHERE status='pending'
+           AND run_id IN (SELECT id FROM ai_classification_runs WHERE status IN ('cancelled','failed'));
+         DROP INDEX IF EXISTS idx_sources_contact;
+         DROP INDEX IF EXISTS idx_source_rows_import;
+         DROP INDEX IF EXISTS idx_candidates_status;
+         DROP INDEX IF EXISTS idx_candidates_category;
+         DROP INDEX IF EXISTS idx_candidates_status_detail;
+         DROP INDEX IF EXISTS idx_classification_claims_category;
+         DROP INDEX IF EXISTS idx_classification_claims_category_contact;
+         DROP INDEX IF EXISTS idx_classification_claims_subcategory_contact;
+         DROP TRIGGER IF EXISTS ai_runs_prune_unreachable_candidates;
+         CREATE TRIGGER ai_runs_prune_unreachable_candidates
+         AFTER UPDATE OF status ON ai_classification_runs
+         WHEN new.status IN ('cancelled','failed') AND old.status IS NOT new.status
+         BEGIN
+             DELETE FROM ai_run_candidates WHERE run_id=new.id AND status='pending';
+         END;",
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub(crate) fn migrate_exportable_contact_projection(db: &Connection) -> Result<(), String> {
     if !table_columns(db, "contacts")?
         .iter()
@@ -381,22 +511,13 @@ pub(crate) fn migrate_exportable_contact_projection(db: &Connection) -> Result<(
         )
         .map_err(|error| error.to_string())?;
     }
-    let exportable = crate::contacts::exportable_contact_sql("contacts");
-    let stale = format!("is_exportable IS NOT ({exportable})");
-    let contacts_matching_suppression = |key: &str| {
-        format!(
-            "email_comparison_key={key} COLLATE NOCASE
-             OR (email_comparison_key IS NULL AND email={key} COLLATE NOCASE)"
-        )
-    };
-    let new_suppression = contacts_matching_suppression("new.comparison_key");
-    let old_suppression = contacts_matching_suppression("old.comparison_key");
     let fts_triggers = if has_table(db, "contacts_fts")? {
         format!("DROP TRIGGER IF EXISTS contacts_fts_au;\n{CONTACTS_FTS_TRIGGERS}")
     } else {
         String::new()
     };
     let contact_triggers = contact_exportable_triggers_sql();
+    let dependency_triggers = exportable_dependency_triggers_sql();
     db.execute_batch(&format!(
         "CREATE INDEX IF NOT EXISTS idx_contacts_email_nocase ON contacts(email COLLATE NOCASE);
          CREATE INDEX IF NOT EXISTS idx_contacts_comparison_key_nocase
@@ -416,38 +537,7 @@ pub(crate) fn migrate_exportable_contact_projection(db: &Connection) -> Result<(
          DROP TRIGGER IF EXISTS contacts_exportable_au;
          {contact_triggers}
 
-         DROP TRIGGER IF EXISTS blacklist_exportable_ai;
-         CREATE TRIGGER blacklist_exportable_ai AFTER INSERT ON blacklist BEGIN
-             UPDATE contacts SET is_exportable=0
-             WHERE email=new.normalized_email COLLATE NOCASE AND is_exportable=1;
-         END;
-         DROP TRIGGER IF EXISTS blacklist_exportable_ad;
-         CREATE TRIGGER blacklist_exportable_ad AFTER DELETE ON blacklist BEGIN
-             UPDATE contacts SET is_exportable=({exportable})
-             WHERE email=old.normalized_email COLLATE NOCASE AND {stale};
-         END;
-         DROP TRIGGER IF EXISTS blacklist_exportable_au;
-         CREATE TRIGGER blacklist_exportable_au AFTER UPDATE ON blacklist BEGIN
-             UPDATE contacts SET is_exportable=({exportable})
-             WHERE (email=old.normalized_email COLLATE NOCASE
-                    OR email=new.normalized_email COLLATE NOCASE) AND {stale};
-         END;
-
-         DROP TRIGGER IF EXISTS suppressions_exportable_ai;
-         CREATE TRIGGER suppressions_exportable_ai AFTER INSERT ON suppressions BEGIN
-             UPDATE contacts SET is_exportable=({exportable})
-             WHERE ({new_suppression}) AND {stale};
-         END;
-         DROP TRIGGER IF EXISTS suppressions_exportable_ad;
-         CREATE TRIGGER suppressions_exportable_ad AFTER DELETE ON suppressions BEGIN
-             UPDATE contacts SET is_exportable=({exportable})
-             WHERE ({old_suppression}) AND {stale};
-         END;
-         DROP TRIGGER IF EXISTS suppressions_exportable_au;
-         CREATE TRIGGER suppressions_exportable_au AFTER UPDATE ON suppressions BEGIN
-             UPDATE contacts SET is_exportable=({exportable})
-             WHERE ({old_suppression} OR {new_suppression}) AND {stale};
-         END;"
+         {dependency_triggers}"
     ))
     .map_err(|error| error.to_string())?;
     refresh_stale_exportable_flags(db).map(|_| ())
@@ -703,15 +793,30 @@ pub(crate) fn score_unscored_contacts(db: &Connection) -> Result<usize, String> 
     .map_err(|error| error.to_string())
 }
 
+const SCORE_REFRESH_CHUNK: i64 = 25_000;
+
 pub(crate) fn refresh_stale_scores(db: &Connection) -> Result<usize, String> {
     let score = crate::contacts::contact_score_sql("contacts");
-    db.execute(
-        &format!(
-            "UPDATE contacts SET quality_score=({score}) WHERE quality_score IS NOT ({score})"
-        ),
-        [],
-    )
-    .map_err(|error| error.to_string())
+    let last: i64 = db
+        .query_row("SELECT coalesce(max(rowid),0) FROM contacts", [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| error.to_string())?;
+    let mut statement = db
+        .prepare(&format!(
+            "UPDATE contacts SET quality_score=({score})
+             WHERE rowid>=?1 AND rowid<?2 AND quality_score IS NOT ({score})"
+        ))
+        .map_err(|error| error.to_string())?;
+    let mut changed = 0;
+    let mut start = 0;
+    while start <= last {
+        changed += statement
+            .execute(params![start, start + SCORE_REFRESH_CHUNK])
+            .map_err(|error| error.to_string())?;
+        start += SCORE_REFRESH_CHUNK;
+    }
+    Ok(changed)
 }
 
 const SCORE_REFRESH_INTERVAL_SECONDS: i64 = 86_400;

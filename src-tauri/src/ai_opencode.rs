@@ -388,6 +388,7 @@ impl OpenCodeProvider {
         let deadline = std::time::Instant::now() + self.timeout;
         let mut text_parts = Vec::new();
         let mut usage: Option<Value> = None;
+        let mut last_error: Option<String> = None;
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let line = match lines_rx.recv_timeout(remaining) {
@@ -420,12 +421,21 @@ impl OpenCodeProvider {
             {
                 usage = Some(tokens.clone());
             }
-            if matches!(event_type, "step_finish" | "error") && step_hit_limit(&value) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ProviderError::rate_limited(
-                    "Limite OpenCode raggiunto; attesa e nuovo tentativo automatico",
-                ));
+            if matches!(event_type, "step_finish" | "error") {
+                if let Some(detail) = error_detail(&value) {
+                    eprintln!("[opencode][errore] {detail}");
+                    last_error = Some(detail);
+                }
+                if step_hit_limit(&value) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ProviderError::rate_limited(format!(
+                        "Limite OpenCode raggiunto ({}); attesa e nuovo tentativo automatico",
+                        last_error
+                            .as_deref()
+                            .unwrap_or("limite segnalato dal fornitore")
+                    )));
+                }
             }
         }
         let status = child
@@ -448,6 +458,9 @@ impl OpenCodeProvider {
         }
         let text = text_parts.join("");
         if text.trim().is_empty() {
+            if let Some(detail) = last_error {
+                return Err(ProviderError::unavailable(format!("OpenCode: {detail}")));
+            }
             return Err(ProviderError::terminal("opencode.empty_response"));
         }
         Ok(extract_json_payload(&text))
@@ -456,20 +469,55 @@ impl OpenCodeProvider {
 
 const STDERR_LIMIT: u64 = 64 * 1024;
 
+fn error_detail(event: &Value) -> Option<String> {
+    let error = event
+        .get("error")
+        .or_else(|| event.pointer("/part/error"))
+        .filter(|error| !error.is_null())?;
+    let name = error.get("name").and_then(Value::as_str);
+    let message = error
+        .pointer("/data/message")
+        .or_else(|| error.get("message"))
+        .and_then(Value::as_str);
+    let detail = match (name, message) {
+        (Some(name), Some(message)) => format!("{name}: {message}"),
+        (None, Some(message)) => message.to_owned(),
+        (Some(name), None) => name.to_owned(),
+        (None, None) => error.to_string(),
+    };
+    Some(detail.chars().take(300).collect())
+}
+
 fn step_hit_limit(step: &Value) -> bool {
-    let text = [
-        step.pointer("/part/reason"),
-        step.pointer("/part/error"),
-        step.get("error"),
+    let too_many_requests = [
+        step.pointer("/error/data/statusCode"),
+        step.pointer("/part/error/data/statusCode"),
     ]
     .into_iter()
     .flatten()
-    .map(Value::to_string)
-    .collect::<String>()
-    .to_lowercase();
-    ["quota", "rate limit", "usage limit", "429", "limit reached"]
-        .iter()
-        .any(|needle| text.contains(needle))
+    .filter_map(Value::as_u64)
+    .any(|status| status == 429);
+    if too_many_requests {
+        return true;
+    }
+    let reason = step
+        .pointer("/part/reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let text = format!("{reason} {}", error_detail(step).unwrap_or_default()).to_lowercase();
+    [
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "usage limit",
+        "quota exceeded",
+        "exceeded your quota",
+        "insufficient_quota",
+        "limit reached",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }
 
 fn extract_json_payload(text: &str) -> String {
@@ -637,6 +685,24 @@ mod tests {
         )
         .unwrap();
         assert!(step_hit_limit(&limited));
+        let status: Value = serde_json::from_str(
+            r#"{"type":"error","error":{"name":"APIError","data":{"message":"Too Many Requests","statusCode":429}}}"#,
+        )
+        .unwrap();
+        assert!(step_hit_limit(&status));
+    }
+
+    #[test]
+    fn unrelated_errors_mentioning_quota_or_429_are_not_a_rate_limit() {
+        let auth: Value = serde_json::from_str(
+            r#"{"type":"error","error":{"name":"ProviderAuthError","data":{"message":"Invalid API key","responseBody":"{\"docs\":\"https://example.test/quota-and-429\"}"}}}"#,
+        )
+        .unwrap();
+        assert!(!step_hit_limit(&auth));
+        assert_eq!(
+            error_detail(&auth).as_deref(),
+            Some("ProviderAuthError: Invalid API key")
+        );
     }
 
     #[cfg(unix)]

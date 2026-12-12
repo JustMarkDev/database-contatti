@@ -99,9 +99,15 @@ fn runtime_slot() -> &'static Mutex<Option<Arc<DatabaseRuntime>>> {
     DATABASE_RUNTIME.get_or_init(|| Mutex::new(None))
 }
 
-fn configure_connection(db: &mut Connection, set_wal: bool) -> Result<(), String> {
+pub(crate) fn configure_connection(db: &mut Connection, set_wal: bool) -> Result<(), String> {
     db.busy_timeout(std::time::Duration::from_secs(15))
         .map_err(|err| err.to_string())?;
+    db.set_prepared_statement_cache_capacity(256);
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+        true,
+    )
+    .map_err(|err| err.to_string())?;
     let pragmas = if set_wal {
         "PRAGMA foreign_keys=ON;
          PRAGMA journal_mode=WAL;
@@ -131,11 +137,6 @@ fn initialize_runtime(
     consolidate_legacy_blacklist(&mut primary, &legacy_blacklist_path, false)?;
     normalize_orphaned_ai_runs(&primary, chrono::Utc::now().timestamp())?;
     crate::discovery::close_orphaned_runs(&primary)?;
-    match crate::schema::refresh_scores_if_due(&primary, chrono::Utc::now().timestamp()) {
-        Ok(Some(changed)) => println!("[db] Punteggi contatti aggiornati: {changed}"),
-        Ok(None) => {}
-        Err(error) => eprintln!("[db] Ricalcolo punteggi fallito: {error}"),
-    }
 
     let mut connections = vec![primary];
     for _ in 1..DB_POOL_SIZE {
@@ -146,6 +147,17 @@ fn initialize_runtime(
     let pool = Arc::new(DatabasePool {
         available: Mutex::new(connections),
         returned: Condvar::new(),
+    });
+    let refresh_pool = Arc::clone(&pool);
+    std::thread::spawn(move || {
+        let Ok(db) = refresh_pool.checkout() else {
+            return;
+        };
+        match crate::schema::refresh_scores_if_due(&db, chrono::Utc::now().timestamp()) {
+            Ok(Some(changed)) => println!("[db] Punteggi contatti aggiornati: {changed}"),
+            Ok(None) => {}
+            Err(error) => eprintln!("[db] Ricalcolo punteggi fallito: {error}"),
+        }
     });
     Ok(Arc::new(DatabaseRuntime {
         path: path.clone(),
@@ -247,4 +259,19 @@ pub(crate) fn claim_ai_run(db: &mut Connection, run_id: &str, now: i64) -> Resul
         return Err("L'esecuzione non è in pausa o è già stata presa in carico".to_owned());
     }
     tx.commit().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_connections_keep_cached_statements_stable() {
+        let mut db = Connection::open_in_memory().expect("database");
+        configure_connection(&mut db, false).expect("configure");
+        assert!(
+            db.db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG)
+                .expect("qpsg")
+        );
+    }
 }

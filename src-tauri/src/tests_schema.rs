@@ -3668,22 +3668,17 @@ fn sanita_migration_deletes_health_contacts_and_rescues_caritas() {
 }
 
 #[test]
-fn claims_facet_covering_indexes_exist_after_migration() {
+fn facet_covering_index_exists_after_migration() {
     let mut db = Connection::open_in_memory().expect("database");
     migrate_database(&mut db, None, false).expect("migration");
-    for name in [
-        "idx_classification_claims_category_contact",
-        "idx_classification_claims_subcategory_contact",
-    ] {
-        let present: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
-                params![name],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(present, 1, "missing covering index {name}");
-    }
+    let present: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_contacts_facets'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(present, 1, "missing covering index idx_contacts_facets");
 }
 
 #[test]
@@ -4381,4 +4376,56 @@ fn taxonomy_pair_repair_moves_contacts_into_valid_pairs_and_records_changes() {
         )
         .unwrap();
     assert_eq!(changes, 2);
+}
+
+#[test]
+fn stale_history_is_pruned_and_ended_runs_drop_unreachable_candidates() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    setup_schema(&db).unwrap();
+    db.execute_batch(
+        "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,validation_notes,source_file,category,contact_kind,paese,classification_method,classification_confidence,classification_evidence,needs_review)
+           VALUES('contact-1','case@example.test','case','example.test','test','valid','[]','file.csv','Istruzione','istituzionale','Italia','source',1,'[]',0);
+         INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at) VALUES
+           ('cancelled-run','m','l','v','cancelled',1,'now'),
+           ('paused-run','m','l','v','paused',1,'now'),
+           ('live-run','m','l','v','running',1,'now');
+         INSERT INTO ai_run_candidates(run_id,contact_id,ordinal,status) VALUES
+           ('cancelled-run','contact-1',0,'pending'),
+           ('paused-run','contact-1',0,'pending'),
+           ('live-run','contact-1',0,'pending');
+         INSERT INTO quality_score_snapshots(id,contact_id,score_version,created_at)
+           VALUES ('snapshot-1','contact-1','v1','now');
+         INSERT INTO quality_score_components(snapshot_id,component,value)
+           VALUES ('snapshot-1','routing',0.9);",
+    )
+    .unwrap();
+    migrate_prune_stale_history(&db).unwrap();
+    let remaining = |db: &Connection| {
+        db.prepare("SELECT run_id FROM ai_run_candidates ORDER BY run_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(remaining(&db), vec!["live-run", "paused-run"]);
+    let snapshots: i64 = db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM quality_score_snapshots)+(SELECT COUNT(*) FROM quality_score_components)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(snapshots, 0);
+    transition_ai_run(&db, "live-run", &["running"], "cancelled").unwrap();
+    assert_eq!(remaining(&db), vec!["paused-run"]);
+    let redundant: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('idx_sources_contact','idx_source_rows_import','idx_candidates_status','idx_candidates_category','idx_candidates_status_detail','idx_classification_claims_category','idx_classification_claims_category_contact','idx_classification_claims_subcategory_contact')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(redundant, 0);
 }

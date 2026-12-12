@@ -827,6 +827,8 @@ mod tests_features;
 #[cfg(test)]
 mod tests_performance;
 #[cfg(test)]
+mod tests_performance_scale;
+#[cfg(test)]
 mod tests_schema;
 #[cfg(windows)]
 mod updater;

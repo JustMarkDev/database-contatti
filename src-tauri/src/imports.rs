@@ -583,8 +583,8 @@ pub(crate) async fn import_contact_files_inner(
         let derivation_backfill_import_ids = {
             let mut statement = db.prepare(
                 "SELECT DISTINCT sr.import_id
-                 FROM source_rows sr
-                 JOIN email_candidates ec ON ec.source_row_id=sr.id
+                 FROM email_candidates ec
+                 CROSS JOIN source_rows sr ON sr.id=ec.source_row_id
                  WHERE ec.routing_status<>'routing_ok' AND NOT EXISTS (
                      SELECT 1 FROM verification_events ve
                      WHERE ve.candidate_id=ec.id AND ve.method='suppression'
@@ -893,7 +893,10 @@ pub(crate) async fn import_contact_files_inner(
             let mut counts = PersistCounts::default();
             let mut updated_contact_ids = HashSet::new();
             let mut contact_cache = crate::contacts::ContactImportCache::default();
-            crate::contacts::suspend_contact_triggers(&tx)?;
+            let bulk_rebuild = crate::contacts::bulk_rebuild_is_cheaper(&tx, parser_contacts.len())?;
+            if bulk_rebuild {
+                crate::contacts::suspend_contact_triggers(&tx)?;
+            }
             let mut current_source_row = (String::new(), usize::MAX, String::new());
             let mut occurrence_indexes = HashMap::<String, usize>::new();
             let mut insert_candidate = tx.prepare_cached(
@@ -906,7 +909,7 @@ pub(crate) async fn import_contact_files_inner(
             ).map_err(|err| err.to_string())?;
             let mut insert_disposition = tx.prepare_cached(
                 "INSERT INTO candidate_dispositions(id,candidate_id,disposition,reason_code,created_at)
-                 VALUES (lower(hex(randomblob(16))),?1,?2,?3,?4)"
+                 VALUES (printf('%012x',CAST(unixepoch('subsec')*1000 AS INTEGER))||lower(hex(randomblob(10))),?1,?2,?3,?4)"
             ).map_err(|err| err.to_string())?;
             let score_factors_ok = r#"{"routing":0.9,"source":1}"#;
             let score_factors_bad = r#"{"routing":0.1,"source":1}"#;
@@ -1007,7 +1010,9 @@ pub(crate) async fn import_contact_files_inner(
                 crate::contacts::flush_contact_import_cache(&tx, &mut contact_cache, &now)?;
             counts.existing_contacts_updated = updated_contact_ids.len();
             crate::contacts::recompute_imported_classifications(&tx, &import_id_for_db)?;
-            crate::contacts::resume_contact_triggers(&tx)?;
+            if bulk_rebuild {
+                crate::contacts::resume_contact_triggers(&tx)?;
+            }
             let persisted_rows: usize = tx.query_row(
                 "SELECT COUNT(*) FROM source_rows WHERE import_id=?1",
                 params![import_id_for_db], |row| Ok(row.get::<_, i64>(0)? as usize),
@@ -1355,7 +1360,7 @@ pub(crate) fn derive_imported_contacts(
                    id,comparison_key,candidate_id,contact_id,method,provider,routing_status,
                    ttl_seconds,observed_ttl_seconds,effective_cache_ttl_seconds,mx_hosts_json,
                    dns_rcode,dns_checked_at,dns_expires_at,mailbox_status,error_class,details_json,checked_at)
-                 SELECT lower(hex(randomblob(16))), ec.comparison_key, ec.id, ec.contact_id,
+                 SELECT printf('%012x',CAST(unixepoch('subsec')*1000 AS INTEGER))||lower(hex(randomblob(10))), ec.comparison_key, ec.id, ec.contact_id,
                    'suppression',
                    CASE WHEN ec.routing_status IN ('routing_ok','no_routing','temporary_failure') THEN 'hickory' END,
                    CASE ec.routing_status WHEN 'routing_ok' THEN 'routing_ok' WHEN 'no_routing' THEN 'no_routing' ELSE 'temporary_failure' END,
