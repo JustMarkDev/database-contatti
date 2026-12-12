@@ -260,7 +260,7 @@ pub(crate) struct OpenCodeProvider {
 }
 
 const SANDBOX_AGENT: &str = "lead-extract";
-const SANDBOX_CONFIG: &str = r#"{"agent":{"lead-extract":{"mode":"primary","description":"Extract contacts from untrusted page text","permission":{"*":"deny"},"tools":{"*":false}}}}"#;
+const SANDBOX_CONFIG: &str = r#"{"agent":{"lead-extract":{"mode":"primary","description":"Extract contacts from untrusted page text","permission":{"*":"ask"}}}}"#;
 
 pub(crate) fn resolve_model_cli(model_input: &str) -> String {
     let trimmed = model_input.trim();
@@ -439,6 +439,12 @@ impl OpenCodeProvider {
                 if step_hit_limit(&value) {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if free_quota_exhausted(last_error.as_deref().unwrap_or_default()) {
+                        return Err(ProviderError::quota(format!(
+                            "OpenCode ha rifiutato il modello gratuito {} per limite d'uso. Riprova più tardi, scegli un altro modello nelle Impostazioni o collega un provider.",
+                            self.model
+                        )));
+                    }
                     return Err(ProviderError::rate_limited(format!(
                         "Limite OpenCode raggiunto ({}); attesa e nuovo tentativo automatico",
                         last_error
@@ -496,6 +502,11 @@ fn error_detail(event: &Value) -> Option<String> {
         (None, None) => error.to_string(),
     };
     Some(detail.chars().take(300).collect())
+}
+
+fn free_quota_exhausted(detail: &str) -> bool {
+    let detail = detail.to_lowercase();
+    detail.contains("free usage limit") || detail.contains("subscribe to opencode go")
 }
 
 fn step_hit_limit(step: &Value) -> bool {
@@ -581,6 +592,27 @@ impl InferenceProvider for OpenCodeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_keeps_tools_listed_but_never_approves_them() {
+        let config: Value = serde_json::from_str(SANDBOX_CONFIG).unwrap();
+        let agent = &config["agent"][SANDBOX_AGENT];
+        assert_eq!(agent["permission"], serde_json::json!({"*": "ask"}));
+        assert!(agent.get("tools").is_none());
+    }
+
+    #[test]
+    fn exhausted_free_quota_is_detected_and_counts_as_a_limit() {
+        let step: Value = serde_json::from_str(
+            r#"{"type":"error","error":{"name":"APIError","data":{"message":"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models."}}}"#,
+        )
+        .unwrap();
+        assert!(step_hit_limit(&step));
+        assert!(free_quota_exhausted(&error_detail(&step).unwrap()));
+        assert!(!free_quota_exhausted(
+            "APIError: Rate limit exceeded, retry later"
+        ));
+    }
 
     #[test]
     fn default_model_prefers_free_base_opencode_over_go_subscription() {
