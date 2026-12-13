@@ -620,6 +620,7 @@ fn error_message(status: reqwest::StatusCode, body: &Value) -> String {
         "OWN_DOMAIN_VERIFIED" | "BUILTIN_DOMAIN_RECIPIENT" | "BUILTIN_DOMAIN_UNSUPPORTED" => {
             "Il mittente deve usare il tuo dominio verificato."
         }
+        "CAMPAIGN_INCOMPLETE" => "Manca il mittente: scegli chi firma le email.",
         "ACCOUNT_SUSPENDED" | "SENDING_PAUSED" => {
             "L'invio è sospeso su Nightmail: apri il sito di Nightmail per i dettagli."
         }
@@ -1554,6 +1555,9 @@ pub(crate) async fn save_email_draft(
     draft: DraftContent,
 ) -> Result<DraftState, String> {
     let (nightmail, state) = client(&app).await?;
+    if state.sender.is_none() {
+        return Err("Manca il mittente: scegli chi firma le email.".to_owned());
+    }
     match save_draft(
         &nightmail,
         state.sender.as_ref(),
@@ -3349,6 +3353,13 @@ mod tests {
                 &json!({ "error": { "code": "OTHER", "message": "Boom" } })
             ),
             "Nightmail: Boom (OTHER)"
+        );
+        assert_eq!(
+            error_message(
+                status,
+                &json!({ "error": { "code": "CAMPAIGN_INCOMPLETE", "message": "x" } })
+            ),
+            "Manca il mittente: scegli chi firma le email."
         );
         assert!(error_message(reqwest::StatusCode::UNAUTHORIZED, &Value::Null).contains("chiave"));
     }

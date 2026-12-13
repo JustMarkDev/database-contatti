@@ -10,17 +10,34 @@ export function gradeTone(grade: string | null | undefined) {
   return "bad";
 }
 
-function Stamp({ check, busy }: { check: ContentCheck | null; busy: boolean }) {
+function Stamp({
+  check,
+  busy,
+  failed,
+}: {
+  check: ContentCheck | null;
+  busy: boolean;
+  failed: boolean;
+}) {
+  const broken = failed && !busy;
   return (
     <div
       className="email-stamp"
-      data-tone={gradeTone(check?.grade)}
-      data-busy={busy}
+      data-tone={broken ? "bad" : gradeTone(check?.grade)}
+      data-busy={busy || (!check && !broken)}
       role="img"
-      aria-label={check ? `Voto Nightmail ${check.grade}, ${check.score} su 100` : "Voto in arrivo"}
+      aria-label={
+        broken
+          ? "Voto non disponibile"
+          : check
+            ? `Voto Nightmail ${check.grade}, ${check.score} su 100`
+            : "Voto in arrivo"
+      }
     >
-      <span className="email-stamp-grade">{check?.grade ?? "…"}</span>
-      <span className="email-stamp-score">{check ? `${check.score}/100` : "Nightmail"}</span>
+      <span className="email-stamp-grade">{broken ? "!" : (check?.grade ?? "…")}</span>
+      <span className="email-stamp-score">
+        {broken ? "senza voto" : check ? `${check.score}/100` : "voto"}
+      </span>
     </div>
   );
 }
@@ -81,7 +98,7 @@ function CompatLine({
   if (selected) {
     return selected.notes.length ? (
       <div className="email-compat" data-severity={selected.severity ?? "ok"}>
-        <strong>Con {selected.label}:</strong>
+        <strong>In {selected.label}:</strong>
         <ul>
           {selected.notes.map((note) => (
             <li key={note}>{note}</li>
@@ -91,19 +108,16 @@ function CompatLine({
       </div>
     ) : (
       <p className="email-compat" data-severity="ok">
-        Con {selected.label} si vede come nell'anteprima.
+        In {selected.label} si vede uguale.
       </p>
     );
   }
-  if (failed) return null;
-  if (!previews) {
-    return <p className="email-compat">Controllo come appare nei programmi di posta…</p>;
-  }
+  if (failed || !previews) return null;
   const changed = previews.filter((preview) => preview.notes.length > 0);
   if (!changed.length) {
     return (
       <p className="email-compat" data-severity="ok">
-        Si vede bene in tutti gli {previews.length} programmi di posta provati.
+        Si vede bene in tutti i {previews.length} programmi di posta.
       </p>
     );
   }
@@ -112,11 +126,7 @@ function CompatLine({
       className="email-compat"
       data-severity={changed.some((preview) => preview.severity === "error") ? "error" : "warning"}
     >
-      <p>
-        Si vede bene in {previews.length - changed.length} programmi su {previews.length}. Qualche
-        dettaglio cambia con {changed.map((preview) => preview.label).join(", ")}: sceglilo in Vista
-        per vedere cosa.
-      </p>
+      <p>Piccole differenze in {changed.map((preview) => preview.label).join(", ")}.</p>
       <FixButton hints={changed.flatMap((preview) => preview.hints)} onFix={onFix} />
     </div>
   );
@@ -154,7 +164,7 @@ export function EmailPreview({
   const mobile = view ? Boolean(selected?.mobile) : phone;
   const initial = (senderName.trim()[0] ?? "?").toUpperCase();
   const options = light.previews ?? [];
-  let empty = error ?? (busy ? "Preparo l'anteprima…" : "L'anteprima compare qui.");
+  let empty = busy ? "Preparo l'anteprima…" : (error ?? "Preparo l'anteprima…");
   if (view && !selected)
     empty = clients.failed ? "Anteprima non disponibile." : "Preparo l'anteprima…";
   if (view && selected && !selected.html) {
@@ -188,16 +198,16 @@ export function EmailPreview({
             <p className="email-sheet-empty">{empty}</p>
           )}
         </div>
-        <Stamp check={review?.check ?? null} busy={busy} />
+        <Stamp check={review?.check ?? null} busy={busy} failed={Boolean(error)} />
       </div>
       <div className="email-view-bar">
         <label className="email-view-pick">
           <span>Vista</span>
           <select value={view} onChange={(event) => setView(event.target.value)}>
-            <option value="">Anteprima</option>
+            <option value="">Normale</option>
             {options.map((preview) => (
               <option key={preview.client} value={preview.client}>
-                {preview.notes.length ? `${preview.label} (cambia qualcosa)` : preview.label}
+                {preview.notes.length ? `${preview.label}, con differenze` : preview.label}
               </option>
             ))}
           </select>

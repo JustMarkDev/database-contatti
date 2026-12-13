@@ -19,6 +19,17 @@ import {
   syncEmailSuppressions,
   uploadEmailImage,
 } from "../api/email";
+import {
+  emptyAudience,
+  forgetAudience,
+  hasAnyFilter,
+  loadSession,
+  looksPasted,
+  planRequest,
+  recallAudience,
+  rememberAudience,
+  saveSession,
+} from "../features/emailSession";
 import { CheckDetails, EmailPreview, gradeTone } from "../components/EmailPreview";
 import { Icon } from "../components/Icon";
 import { Badge } from "../components/ui/badge";
@@ -42,14 +53,13 @@ import type {
 } from "../types";
 
 const REFRESH_MS = 30_000;
-
 const STATE_LABELS: Record<string, string> = {
   draft: "Bozza",
   preparing: "In preparazione",
   scheduled: "Programmata",
   sending: "In invio",
   paused: "In pausa",
-  done: "Completata",
+  done: "Inviata",
   failed: "Non riuscita",
   canceled: "Annullata",
 };
@@ -76,12 +86,6 @@ function hasArea(audience: CampaignAudience) {
   );
 }
 
-function hasAnyFilter(audience: CampaignAudience) {
-  return AUDIENCE_GROUPS.some(
-    ({ key }) => audience[key].include.length > 0 || audience[key].exclude.length > 0,
-  );
-}
-
 function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return (
     <label className="email-field">
@@ -95,9 +99,11 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 function SetupCard({
   setup,
   onChange,
+  onClose,
 }: {
   setup: EmailSetup;
   onChange: (setup: EmailSetup) => void;
+  onClose?: () => void;
 }) {
   const readyDomains = setup.domains.filter((domain) => domain.ready);
   const [key, setKey] = useState("");
@@ -113,7 +119,7 @@ function SetupCard({
     try {
       onChange(await setNightmailApiKey(value));
       setKey("");
-      toast.success(value ? "Nightmail collegato" : "Chiave rimossa");
+      toast.success(value ? "Nightmail collegato" : "Nightmail scollegato");
     } catch (error) {
       toast.error(errorText(error));
     } finally {
@@ -125,7 +131,8 @@ function SetupCard({
     setSaving(true);
     try {
       onChange(await saveEmailProfile({ senderEmail, senderName, postalAddress }));
-      toast.success("Impostazioni di invio salvate");
+      toast.success("Mittente salvato");
+      onClose?.();
     } catch (error) {
       toast.error(errorText(error));
     } finally {
@@ -133,40 +140,33 @@ function SetupCard({
     }
   }
 
+  const keyBroken = Boolean(setup.problem?.startsWith("La chiave"));
+  const needsKey = !setup.keyConfigured || keyBroken;
+
   return (
     <Card className="island-section">
       <CardHeader className="section-heading section-heading-row">
-        <h2>Impostazioni di invio</h2>
-        {setup.ready ? (
-          <Badge>Pronto</Badge>
-        ) : (
-          setup.problem && <Badge variant="warning">{setup.problem}</Badge>
+        <h2>{needsKey ? "Collega Nightmail" : "Chi firma le email"}</h2>
+        {onClose && (
+          <Button variant="ghost" size="sm" onClick={onClose}>
+            Chiudi
+          </Button>
         )}
       </CardHeader>
       <CardContent className="email-setup">
-        <section className="settings-row" aria-label="Collegamento Nightmail">
-          <div className="settings-row-label">
-            <strong>1. Collega Nightmail</strong>
-            <span>Il servizio che spedisce le email.</span>
-          </div>
-          <div className="settings-row-control">
-            {setup.keyConfigured ? (
-              <p className="settings-note">
-                Collegato{setup.workspaceName ? ` a «${setup.workspaceName}»` : ""}
-                {setup.keyFromEnv ? " con la chiave da NIGHTMAIL_API_KEY." : "."}
-              </p>
-            ) : (
-              <p className="settings-note">
-                Su nightmail.dev apri API keys, crea una chiave e incollala qui. Basta farlo una
-                volta.
-              </p>
-            )}
-            <form
-              className="key-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void saveKey(key.trim());
-              }}
+        {needsKey ? (
+          <form
+            className="email-setup-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void saveKey(key.trim());
+            }}
+          >
+            <Field
+              label="Chiave Nightmail"
+              hint={
+                keyBroken ? (setup.problem ?? undefined) : "La trovi su nightmail.dev in API keys."
+              }
             >
               <Input
                 aria-label="Chiave Nightmail"
@@ -174,10 +174,66 @@ function SetupCard({
                 autoComplete="off"
                 value={key}
                 onChange={(event) => setKey(event.target.value)}
-                placeholder={setup.keyConfigured ? "Sostituisci la chiave" : "Incolla la chiave"}
+                placeholder="nm_…"
               />
-              <Button type="submit" variant="outline" disabled={!key.trim() || saving}>
+            </Field>
+            <div>
+              <Button type="submit" disabled={!key.trim() || saving}>
                 Collega
+              </Button>
+            </div>
+          </form>
+        ) : (
+          <form
+            className="email-setup-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void saveProfile();
+            }}
+          >
+            <div className="email-setup-grid">
+              <Field label="Nome">
+                <Input
+                  aria-label="Nome mittente"
+                  value={senderName}
+                  placeholder="Es. Sergio Procopio"
+                  onChange={(event) => setSenderName(event.target.value)}
+                />
+              </Field>
+              <Field
+                label="Indirizzo email"
+                hint={
+                  readyDomains.length === 0
+                    ? "Nessun dominio verificato su Nightmail."
+                    : `Deve finire con @${readyDomains.map((domain) => domain.name).join(" o @")}`
+                }
+              >
+                <Input
+                  aria-label="Indirizzo mittente"
+                  type="email"
+                  value={senderEmail}
+                  onChange={(event) => setSenderEmail(event.target.value)}
+                />
+              </Field>
+            </div>
+            <Field label="Indirizzo postale" hint="Obbligatorio: compare in piccolo in fondo.">
+              <textarea
+                aria-label="Indirizzo postale"
+                className="native-textarea"
+                rows={2}
+                value={postalAddress}
+                onChange={(event) => setPostalAddress(event.target.value)}
+                placeholder={"Via e numero\nCAP Città (Provincia)"}
+              />
+            </Field>
+            <div className="email-setup-actions">
+              <Button
+                type="submit"
+                disabled={
+                  saving || !senderName.trim() || !senderEmail.trim() || !postalAddress.trim()
+                }
+              >
+                Salva
               </Button>
               {setup.keyConfigured && !setup.keyFromEnv && (
                 <Button
@@ -186,75 +242,11 @@ function SetupCard({
                   disabled={saving}
                   onClick={() => void saveKey("")}
                 >
-                  Scollega
+                  Scollega Nightmail
                 </Button>
               )}
-            </form>
-          </div>
-        </section>
-        {setup.keyConfigured && (
-          <section className="settings-row" aria-label="Mittente">
-            <div className="settings-row-label">
-              <strong>2. Chi firma le email</strong>
-              <span>Nome, indirizzo e recapito postale.</span>
             </div>
-            <form
-              className="settings-row-control"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void saveProfile();
-              }}
-            >
-              <div className="flex flex-wrap gap-1.5">
-                {setup.domains.length === 0 && (
-                  <Badge variant="warning">Nessun dominio su Nightmail</Badge>
-                )}
-                {setup.domains.map((domain) => (
-                  <Badge key={domain.name} variant={domain.ready ? "default" : "warning"}>
-                    {domain.name} {domain.ready ? "verificato" : "in verifica"}
-                  </Badge>
-                ))}
-              </div>
-              <Field label="Nome mittente">
-                <Input
-                  aria-label="Nome mittente"
-                  value={senderName}
-                  onChange={(event) => setSenderName(event.target.value)}
-                />
-              </Field>
-              <Field label="Indirizzo mittente" hint="Deve usare un dominio verificato.">
-                <Input
-                  aria-label="Indirizzo mittente"
-                  type="email"
-                  value={senderEmail}
-                  onChange={(event) => setSenderEmail(event.target.value)}
-                />
-              </Field>
-              <Field
-                label="Indirizzo postale"
-                hint="Compare in piccolo in fondo a ogni campagna, come richiesto dalla legge."
-              >
-                <textarea
-                  aria-label="Indirizzo postale"
-                  className="native-textarea"
-                  rows={3}
-                  value={postalAddress}
-                  onChange={(event) => setPostalAddress(event.target.value)}
-                  placeholder={"Via e numero\nCAP Città (Provincia)"}
-                />
-              </Field>
-              <div>
-                <Button
-                  type="submit"
-                  disabled={
-                    saving || !senderName.trim() || !senderEmail.trim() || !postalAddress.trim()
-                  }
-                >
-                  Salva
-                </Button>
-              </div>
-            </form>
-          </section>
+          </form>
         )}
       </CardContent>
     </Card>
@@ -279,8 +271,13 @@ function SelectionChips({
   return (
     <>
       {chips.map(({ value, excluded }) => (
-        <span key={`${excluded}-${value}`} className="email-chip" data-excluded={excluded}>
-          <span className="text-faint">{excluded ? `Escludi ${label.toLowerCase()}` : label}</span>
+        <span
+          key={`${excluded}-${value}`}
+          className="email-chip"
+          data-excluded={excluded}
+          title={excluded ? `${label} esclusa` : label}
+        >
+          {excluded && <span className="text-faint">tranne</span>}
           <strong>{value}</strong>
           <button
             type="button"
@@ -309,26 +306,22 @@ function SenderStrip({ status }: { status: SenderStatus }) {
       ? "pending"
       : gradeTone(status.grade ?? undefined);
   const progress = status.needed > 0 ? Math.min(100, (status.sent / status.needed) * 100) : 100;
+  const limit = status.unlimited ? null : `max ${number(status.dailyLimit ?? 0)} al giorno`;
   return (
     <div className="email-sender-strip" data-tone={tone}>
-      <span className="email-sender-grade" aria-hidden>
-        {status.warmingUp ? "⋯" : (status.grade ?? "–")}
-      </span>
       <span className="email-sender-text">
         <strong>
           {status.standing
             ? "Nightmail ha limitato gli invii"
             : status.warmingUp
               ? "Mittente in rodaggio"
-              : `Reputazione del mittente: ${status.grade ?? "in calcolo"}`}
+              : `Reputazione ${status.grade ?? "in calcolo"}`}
         </strong>
         <span>
           {status.warmingUp
-            ? `Nightmail valuta i primi ${number(status.needed)} destinatari (finora ${number(status.sent)}). `
-            : ""}
-          {status.unlimited
-            ? "Nessun limite giornaliero."
-            : `Fino a ${number(status.dailyLimit ?? 0)} email al giorno.`}
+            ? `${number(status.sent)} di ${number(status.needed)} invii`
+            : (limit ?? "nessun limite giornaliero")}
+          {status.warmingUp && limit ? `, ${limit}` : ""}
         </span>
       </span>
       {status.warmingUp && (
@@ -340,12 +333,7 @@ function SenderStrip({ status }: { status: SenderStatus }) {
   );
 }
 
-const SUGGESTIONS = [
-  "Rendila più bella, con colori eleganti",
-  "Più breve",
-  "Più formale",
-  "Aggiungi un pulsante verso sergioprocopio.it",
-];
+const SUGGESTIONS = ["Più breve", "Più formale", "Più elegante"];
 
 const CONTENT_KEYS = ["name", "subject", "previewText", "html"] as const;
 
@@ -360,14 +348,17 @@ function usedAttachments(content: EmailContent, images: EmailImage[]) {
   return [...new Set([...content.attachments, ...used])];
 }
 
-function useNightmailDraft(content: EmailContent | null, enabled: boolean) {
-  const [draftId, setDraftId] = useState<string | null>(null);
-  const [draftUrl, setDraftUrl] = useState<string | null>(null);
+function useNightmailDraft(
+  content: EmailContent | null,
+  enabled: boolean,
+  initialId: string | null,
+) {
+  const [draftId, setDraftId] = useState<string | null>(initialId);
   const [review, setReview] = useState<DraftReview | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [contentError, setContentError] = useState<string | null>(null);
-  const idRef = useRef<string | null>(null);
+  const idRef = useRef<string | null>(initialId);
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const generation = useRef(0);
 
@@ -388,7 +379,6 @@ function useNightmailDraft(content: EmailContent | null, enabled: boolean) {
               if (saved.contentError || !saved.id) return;
               idRef.current = saved.id;
               setDraftId(saved.id);
-              if (saved.url) setDraftUrl(saved.url);
               const next = await reviewEmailDraft(saved.id);
               if (current === generation.current) {
                 setReview(next);
@@ -406,17 +396,16 @@ function useNightmailDraft(content: EmailContent | null, enabled: boolean) {
     return () => window.clearTimeout(timer);
   }, [content, enabled]);
 
-  const forget = useCallback(() => {
+  const adopt = useCallback((id: string | null) => {
     generation.current += 1;
-    const id = idRef.current;
-    idRef.current = null;
-    setDraftId(null);
-    setDraftUrl(null);
+    const previous = idRef.current;
+    idRef.current = id;
+    setDraftId(id);
     setReview(null);
     setError(null);
     setContentError(null);
     setSaving(false);
-    return id;
+    return previous;
   }, []);
 
   const recheck = useCallback(() => {
@@ -438,7 +427,7 @@ function useNightmailDraft(content: EmailContent | null, enabled: boolean) {
       });
   }, []);
 
-  return { draftId, draftUrl, review, saving, error, contentError, forget, recheck };
+  return { draftId, review, saving, error, contentError, adopt, recheck };
 }
 
 function PostalAddressFix({
@@ -481,11 +470,8 @@ function PostalAddressFix({
         void save();
       }}
     >
-      <label htmlFor="email-postal-fix">
-        Manca l'indirizzo postale, obbligatorio in fondo alle email: aggiungilo e il voto sale.
-      </label>
       <textarea
-        id="email-postal-fix"
+        aria-label="Indirizzo postale"
         className="native-textarea"
         rows={2}
         value={address}
@@ -499,42 +485,120 @@ function PostalAddressFix({
   );
 }
 
+function StartForm({
+  busy,
+  onPrepare,
+}: {
+  busy: boolean;
+  onPrepare: (who: string, what: string) => void;
+}) {
+  const [who, setWho] = useState("");
+  const [what, setWhat] = useState("");
+  const pasted = looksPasted(what);
+  return (
+    <Card className="island-section">
+      <CardHeader className="section-heading">
+        <h2>Nuova email</h2>
+      </CardHeader>
+      <CardContent>
+        <form
+          className="email-start"
+          onSubmit={(event) => {
+            event.preventDefault();
+            onPrepare(who, what);
+          }}
+        >
+          <Field label="A chi?">
+            <Input
+              aria-label="A chi la mandi"
+              value={who}
+              onChange={(event) => setWho(event.target.value)}
+              placeholder="Es. parrocchie del Nord"
+            />
+          </Field>
+          <Field label="Cosa vuoi dire?">
+            <textarea
+              aria-label="Cosa vuoi dire"
+              className="native-textarea email-start-message"
+              rows={5}
+              value={what}
+              onChange={(event) => setWhat(event.target.value)}
+              placeholder="Due righe sull'idea, oppure incolla l'email già pronta."
+            />
+          </Field>
+          <div className="email-start-foot">
+            <span className="settings-note" aria-live="polite">
+              {pasted ? "Testo incollato: l'IA lo impagina senza cambiare le parole." : ""}
+            </span>
+            <Button type="submit" disabled={!who.trim() || !what.trim() || busy}>
+              <Icon name="sparkle" size={16} className="size-4" />
+              {busy ? "Preparo l'email…" : "Prepara l'email"}
+            </Button>
+          </div>
+        </form>
+      </CardContent>
+    </Card>
+  );
+}
+
 function Composer({
   setup,
   active,
+  resume,
   onCampaignsChanged,
   onSetupChange,
+  onDraftChange,
+  onResumed,
 }: {
   setup: EmailSetup;
   active: boolean;
+  resume: { id: string; nonce: number } | null;
+  onResumed: () => void;
   onCampaignsChanged: () => void;
   onSetupChange: (setup: EmailSetup) => void;
+  onDraftChange: (id: string | null) => void;
 }) {
-  const [request, setRequest] = useState("");
-  const [mode, setMode] = useState<"write" | "paste">("write");
-  const [message, setMessage] = useState("");
-  const [plan, setPlan] = useState<CampaignPlan | null>(null);
-  const [content, setContent] = useState<EmailContent | null>(null);
-  const [images, setImages] = useState<EmailImage[]>([]);
+  const [initial] = useState(() => loadSession());
+  const [plan, setPlan] = useState<CampaignPlan | null>(initial?.plan ?? null);
+  const [content, setContent] = useState<EmailContent | null>(initial?.content ?? null);
+  const [images, setImages] = useState<EmailImage[]>(initial?.images ?? []);
   const [preview, setPreview] = useState<AudiencePreview | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [ai, setAi] = useState<{ changes: string[]; before: EmailContent } | null>(null);
   const [aiBusy, setAiBusy] = useState<string | null>(null);
   const [ask, setAsk] = useState("");
+  const [audienceAsk, setAudienceAsk] = useState("");
   const [ready, setReady] = useState<CampaignSummary | null>(null);
-  const [editorOpened, setEditorOpened] = useState(false);
-  const autoFix = useRef(2);
+  const autoFix = useRef(initial ? 0 : 2);
   const previewGeneration = useRef(0);
 
   const saved = useMemo(
     () => content && { ...content, attachments: usedAttachments(content, images) },
     [content, images],
   );
-  const nightmail = useNightmailDraft(saved, active);
+  const nightmail = useNightmailDraft(saved, active, initial?.draftId ?? null);
+
+  useEffect(() => {
+    saveSession(plan && content ? { plan, content, images, draftId: nightmail.draftId } : null);
+  }, [plan, content, images, nightmail.draftId]);
+
+  useEffect(() => {
+    if (plan && nightmail.draftId && hasAnyFilter(plan.audience)) {
+      rememberAudience(nightmail.draftId, { audience: plan.audience, summary: plan.summary });
+    }
+  }, [plan, nightmail.draftId]);
+
+  useEffect(() => {
+    onDraftChange(nightmail.draftId);
+  }, [nightmail.draftId, onDraftChange]);
 
   const audience = plan?.audience;
   useEffect(() => {
     if (!audience || !active) return;
+    if (!hasAnyFilter(audience)) {
+      setPreview(null);
+      return;
+    }
     const current = ++previewGeneration.current;
     const timer = window.setTimeout(() => {
       previewCampaignAudience(audience).then(
@@ -595,49 +659,77 @@ function Composer({
     if (aiBusy || nightmail.saving || autoFix.current <= 0) return;
     if (nightmail.contentError) {
       autoFix.current -= 1;
-      void revise("", [nightmail.contentError], "Correggo l'impaginazione…");
+      void revise("", [nightmail.contentError], "Sistemo l'impaginazione…");
     } else if (fixable.length > 0) {
       autoFix.current -= 1;
       void revise(
         "",
         fixable.map((finding) => finding.hint),
-        "Sistemo quello che segnala Nightmail…",
+        "Sistemo il testo…",
       );
     }
   }, [fixable, nightmail.contentError, nightmail.saving, aiBusy, revise]);
 
-  useEffect(() => {
-    if (!editorOpened || !nightmail.draftId) return;
-    const id = nightmail.draftId;
-    const reload = () => {
-      loadEmailDraft(id).then(
-        (loaded) =>
-          setContent((current) => {
-            if (!current) return current;
-            const next = {
-              name: loaded.name || current.name,
-              subject: loaded.subject,
-              previewText: loaded.previewText,
-              html: loaded.html,
-              attachments: loaded.attachments,
-            };
-            if (sameContent(next, current)) return current;
-            autoFix.current = 0;
-            setAi(null);
-            return next;
-          }),
-        () => undefined,
-      );
-    };
-    window.addEventListener("focus", reload);
-    return () => window.removeEventListener("focus", reload);
-  }, [editorOpened, nightmail.draftId]);
+  const clear = useCallback(() => {
+    setPlan(null);
+    setContent(null);
+    setImages([]);
+    setPreview(null);
+    setReady(null);
+    setAi(null);
+    setAsk("");
+    setAudienceAsk("");
+  }, []);
 
-  async function prepare() {
+  const resumeId = resume?.id;
+  const resumeNonce = resume?.nonce;
+  useEffect(() => {
+    if (!resumeId || resumeNonce === undefined) return;
+    let current = true;
+    setBusy("resume");
+    loadEmailDraft(resumeId)
+      .then((loaded) => {
+        if (!current) return;
+        const remembered = recallAudience(resumeId);
+        clear();
+        autoFix.current = 0;
+        nightmail.adopt(resumeId);
+        setPlan({
+          audience: remembered?.audience ?? emptyAudience(),
+          summary: remembered?.summary ?? "",
+          name: loaded.name,
+          subject: loaded.subject,
+          previewText: loaded.previewText,
+          html: loaded.html,
+        });
+        setContent({
+          name: loaded.name,
+          subject: loaded.subject,
+          previewText: loaded.previewText,
+          html: loaded.html,
+          attachments: loaded.attachments,
+        });
+      })
+      .catch((error) => current && toast.error(errorText(error)))
+      .finally(() => {
+        if (!current) return;
+        setBusy(null);
+        onResumed();
+      });
+    return () => {
+      current = false;
+    };
+  }, [resumeId, resumeNonce, clear, nightmail.adopt, onResumed]);
+
+  async function prepare(who: string, what: string) {
     setBusy("plan");
     try {
-      const next = await planEmailCampaign(request, mode === "paste" ? message : null);
+      const { request, message } = planRequest(who, what);
+      const next = await planEmailCampaign(request, message);
+      nightmail.adopt(null);
       setPreview(null);
+      setReady(null);
+      setAi(null);
       setPlan(next);
       autoFix.current = 2;
       setContent({
@@ -647,6 +739,23 @@ function Composer({
         html: next.html,
         attachments: [],
       });
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function changeAudience(request: string) {
+    if (!content || !request.trim()) return;
+    setBusy("audience");
+    try {
+      const next = await planEmailCampaign(request, content.html);
+      setReady(null);
+      setPlan((current) =>
+        current ? { ...current, audience: next.audience, summary: next.summary } : current,
+      );
+      setAudienceAsk("");
     } catch (error) {
       toast.error(errorText(error));
     } finally {
@@ -707,7 +816,7 @@ function Composer({
     setBusy("test");
     try {
       await sendEmailCampaignTest(nightmail.draftId, to);
-      toast.success("Prova inviata", { description: `Controlla la casella ${to}.` });
+      toast.success("Prova inviata", { description: to });
     } catch (error) {
       toast.error(errorText(error));
     } finally {
@@ -732,26 +841,18 @@ function Composer({
       }
     }
     const eligible = target.eligible ?? 0;
-    const skipped = target.skipped ?? 0;
+    const notes = [
+      target.skipped
+        ? `${number(target.skipped)} indirizzi saltati perché disiscritti o a rischio.`
+        : "",
+      target.heldBack
+        ? `Mittente in rodaggio: ora partono i contatti più affidabili, gli altri ${number(target.heldBack)} dopo.`
+        : "",
+      target.planDays ? `Spedizione graduale in ${target.planDays} giorni.` : "",
+    ].filter(Boolean);
     const ok = await confirmDialog({
       title: `Inviare a ${number(eligible)} contatti?`,
-      description: [
-        skipped
-          ? `${number(skipped)} indirizzi vengono saltati perché disiscritti o a rischio.`
-          : "",
-        target.heldBack
-          ? `Nightmail sta ancora valutando il mittente: questa volta partono solo i contatti più affidabili. Gli altri ${number(target.heldBack)} li raggiungi mandando di nuovo la stessa email dopo il voto.`
-          : "",
-        preview?.recentlyMailed
-          ? `${number(preview.recentlyMailed)} contatti sono esclusi perché hanno già ricevuto un'email negli ultimi 30 giorni.`
-          : "",
-        target.planDays
-          ? `Nightmail la spedisce in ${target.planDays} giorni, a gruppi crescenti, per proteggere il dominio.`
-          : "",
-        "Puoi mettere in pausa quando vuoi dalla lista qui sotto.",
-      ]
-        .filter(Boolean)
-        .join(" "),
+      description: notes.join(" ") || "Puoi mettere in pausa quando vuoi.",
       actionLabel: "Invia",
     });
     if (!ok) return;
@@ -759,7 +860,8 @@ function Composer({
     try {
       await launchEmailCampaign(target.id);
       toast.success("Invio avviato");
-      nightmail.forget();
+      forgetAudience(target.id);
+      nightmail.adopt(null);
       clear();
       onCampaignsChanged();
     } catch (error) {
@@ -769,125 +871,67 @@ function Composer({
     }
   }
 
-  function clear() {
-    setPlan(null);
-    setContent(null);
-    setImages([]);
-    setPreview(null);
-    setReady(null);
-    setAi(null);
-    setAsk("");
-    setRequest("");
-    setMessage("");
-    setEditorOpened(false);
-  }
-
   async function restart() {
-    const id = nightmail.forget();
+    const id = nightmail.adopt(null);
     clear();
     if (id) {
+      forgetAudience(id);
       await discardEmailDraft(id).catch(() => undefined);
       onCampaignsChanged();
     }
   }
 
-  const updateAudience = (patch: Partial<CampaignAudience>) =>
+  const updateAudience = (patch: Partial<CampaignAudience>) => {
+    setReady(null);
     setPlan((current) => current && { ...current, audience: { ...current.audience, ...patch } });
+  };
 
   if (!plan || !content) {
     return (
-      <Card className="island-section">
-        <CardHeader className="section-heading">
-          <h2>Nuova email</h2>
-        </CardHeader>
-        <CardContent>
-          <div className="email-segment" role="radiogroup" aria-label="Come vuoi partire">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={mode === "write"}
-              onClick={() => setMode("write")}
-            >
-              Scrivila con l'IA
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={mode === "paste"}
-              onClick={() => setMode("paste")}
-            >
-              Ho già il testo
-            </button>
-          </div>
-          <form
-            className="email-ask"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void prepare();
-            }}
-          >
-            {mode === "paste" && (
-              <textarea
-                aria-label="Messaggio"
-                className="native-textarea email-ask-input"
-                rows={8}
-                value={message}
-                onChange={(event) => setMessage(event.target.value)}
-                placeholder="Incolla qui l'email che hai già scritto, anche in HTML. L'IA la impagina senza cambiarne le parole e corregge quello che Nightmail segnala."
-              />
-            )}
-            <textarea
-              aria-label="Richiesta campagna"
-              className="native-textarea email-ask-input"
-              rows={mode === "paste" ? 2 : 3}
-              value={request}
-              onChange={(event) => setRequest(event.target.value)}
-              placeholder={
-                mode === "paste"
-                  ? "A chi la mandi? Es.: a tutte le Pro Loco del Nord"
-                  : "Cosa vuoi mandare e a chi? Es.: manda a tutte le Pro Loco italiane, tranne Sud e Isole, la presentazione del nuovo spettacolo"
-              }
-            />
-            <div className="email-ask-foot">
-              <span className="settings-note">
-                {mode === "paste"
-                  ? "L'IA sceglie i contatti e impagina la tua email. Prima dell'invio la vedi e la puoi cambiare."
-                  : "L'IA sceglie i contatti e scrive l'email. Prima dell'invio la vedi e la puoi cambiare."}
-              </span>
-              <Button
-                type="submit"
-                disabled={!request.trim() || (mode === "paste" && !message.trim()) || busy !== null}
-              >
-                <Icon name="sparkle" size={16} className="size-4" />
-                {busy === "plan" ? "Preparo l'email…" : "Prepara l'email"}
-              </Button>
-            </div>
-          </form>
-        </CardContent>
-      </Card>
+      <StartForm
+        busy={busy === "plan" || busy === "resume"}
+        onPrepare={(who, what) => void prepare(who, what)}
+      />
     );
   }
 
-  const check = nightmail.review?.check ?? null;
+  const review = nightmail.review;
+  const check = review?.check ?? null;
   const blockers =
     check?.findings.filter((finding) => !finding.fixable && finding.severity === "error") ?? [];
   const working = aiBusy !== null || nightmail.saving;
-  const verdict = !check
-    ? "Nightmail sta controllando l'email…"
-    : blockers.length > 0
-      ? blockers.map((finding) => finding.title).join(". ")
-      : fixable.length > 0
-        ? "Ci sono ancora cose da sistemare nel testo."
-        : "Pronta per l'invio.";
-  const locked = ready !== null;
+  const problem =
+    nightmail.error ?? nightmail.contentError ?? (review && !check ? review.checkError : null);
+  const verdict = aiBusy
+    ? { tone: "busy", text: aiBusy }
+    : nightmail.saving
+      ? { tone: "busy", text: "Nightmail controlla l'email…" }
+      : problem
+        ? { tone: "bad", text: problem }
+        : !check
+          ? { tone: "busy", text: "Nightmail controlla l'email…" }
+          : blockers.length > 0
+            ? { tone: "bad", text: blockers.map((finding) => finding.title).join(". ") }
+            : fixable.length > 0
+              ? { tone: "warn", text: "C'è qualcosa da sistemare nel testo." }
+              : { tone: "good", text: "Pronta da inviare." };
+  const canFix = !working && (fixable.length > 0 || Boolean(nightmail.contentError));
+  const locked = busy === "attach" || busy === "launch";
+  const filtered = hasAnyFilter(plan.audience);
   const total = ready?.eligible ?? preview?.total ?? 0;
+  const sendBlock = !setup.ready
+    ? (setup.problem ?? "Completa il mittente.")
+    : !filtered
+      ? "Scrivi a chi mandarla."
+      : null;
 
   return (
     <Card className="island-section">
       <CardHeader className="section-heading section-heading-row">
-        <h2>{content.name || "Nuova email"}</h2>
+        <h2 className="email-title">{content.name || "Nuova email"}</h2>
         <Button variant="ghost" size="sm" onClick={() => void restart()} disabled={busy !== null}>
-          {locked ? "Elimina e ricomincia" : "Ricomincia"}
+          <Icon name="delete" size={14} className="size-3.5" />
+          Elimina bozza
         </Button>
       </CardHeader>
       <CardContent className="email-workbench">
@@ -896,9 +940,9 @@ function Composer({
           senderName={setup.sender?.name ?? ""}
           subject={content.subject}
           previewText={content.previewText}
-          review={nightmail.review}
+          review={review}
           busy={working}
-          error={nightmail.error}
+          error={problem}
           onFixClients={
             working
               ? null
@@ -907,104 +951,112 @@ function Composer({
                   void revise(
                     "Make the email display well in every listed mail client.",
                     hints,
-                    "Sistemo l'email per tutti i programmi di posta…",
+                    "Sistemo l'email per tutti i programmi…",
                   );
                 }
           }
         />
         <div className="email-assistant">
-          <section className="email-audience" aria-label="Destinatari">
-            {plan.summary && <p className="email-review-lead">{plan.summary}</p>}
-            {preview ? (
-              <div className="email-count">
-                <strong>{number(preview.total)}</strong>
-                <span>contatti</span>
-                {preview.byArea.length > 0 && (
-                  <ul className="email-areas">
-                    {preview.byArea.map((area) => (
-                      <li key={area.name}>
-                        {area.name} <strong>{number(area.count)}</strong>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
+          <section className="email-block" aria-label="Destinatari">
+            <h3 className="email-block-title">Destinatari</h3>
+            {filtered ? (
+              <>
+                <p className="email-count">
+                  <strong>{preview ? number(preview.total) : "…"}</strong>
+                  <span>contatti</span>
+                  {preview && preview.byArea.length > 0 && (
+                    <span className="email-areas">
+                      {preview.byArea.map((area) => (
+                        <span key={area.name}>
+                          {area.name} <strong>{number(area.count)}</strong>
+                        </span>
+                      ))}
+                    </span>
+                  )}
+                </p>
+                <div className="email-chips">
+                  {AUDIENCE_GROUPS.map(({ key, label }) => (
+                    <SelectionChips
+                      key={key}
+                      label={label}
+                      selection={plan.audience[key]}
+                      disabled={locked}
+                      onChange={(selection) => updateAudience({ [key]: selection })}
+                    />
+                  ))}
+                </div>
+                {preview &&
+                  hasArea(plan.audience) &&
+                  (preview.unknownArea > 0 || plan.audience.includeUnknownArea) && (
+                    <label className="email-check">
+                      <input
+                        type="checkbox"
+                        disabled={locked}
+                        checked={plan.audience.includeUnknownArea}
+                        onChange={(event) =>
+                          updateAudience({ includeUnknownArea: event.currentTarget.checked })
+                        }
+                      />
+                      Anche chi non ha una zona ({number(preview.unknownArea)})
+                    </label>
+                  )}
+              </>
             ) : (
-              <p className="settings-note">Conto i contatti…</p>
+              <p className="settings-note">Nessun destinatario scelto.</p>
             )}
-            <div className="email-chips">
-              {AUDIENCE_GROUPS.map(({ key, label }) => (
-                <SelectionChips
-                  key={key}
-                  label={label}
-                  selection={plan.audience[key]}
-                  disabled={locked}
-                  onChange={(selection) => updateAudience({ [key]: selection })}
-                />
-              ))}
-              {!hasAnyFilter(plan.audience) && (
-                <Badge variant="warning">Nessun filtro: andrebbe a tutto il database</Badge>
-              )}
-            </div>
-            {preview &&
-              hasArea(plan.audience) &&
-              (preview.unknownArea > 0 || plan.audience.includeUnknownArea) && (
-                <label className="email-check">
-                  <input
-                    type="checkbox"
-                    disabled={locked}
-                    checked={plan.audience.includeUnknownArea}
-                    onChange={(event) =>
-                      updateAudience({ includeUnknownArea: event.currentTarget.checked })
-                    }
-                  />
-                  Anche i contatti di cui non si conosce la zona
-                  {preview.unknownArea > 0 ? ` (${number(preview.unknownArea)})` : ""}
-                </label>
-              )}
+            <form
+              className="email-inline-ask"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void changeAudience(audienceAsk);
+              }}
+            >
+              <Input
+                aria-label="Cambia destinatari"
+                value={audienceAsk}
+                disabled={busy !== null}
+                onChange={(event) => setAudienceAsk(event.target.value)}
+                placeholder={filtered ? "Cambia: es. solo Lombardia" : "Es. parrocchie del Nord"}
+              />
+              <Button
+                type="submit"
+                variant="outline"
+                size="sm"
+                disabled={!audienceAsk.trim() || busy !== null}
+              >
+                {busy === "audience" ? "Cerco…" : filtered ? "Cambia" : "Scegli"}
+              </Button>
+            </form>
           </section>
 
-          <section className="email-verdict" aria-label="Stato dell'email" data-busy={working}>
-            <p>
-              <strong>{aiBusy ?? (nightmail.saving ? "Aggiorno l'anteprima…" : verdict)}</strong>
+          <section
+            className="email-block email-verdict"
+            aria-label="Stato dell'email"
+            data-tone={verdict.tone}
+            aria-live="polite"
+          >
+            <p className="email-verdict-line">
+              <span className="email-verdict-dot" aria-hidden />
+              {verdict.text}
             </p>
-            {fixable.length > 0 && !working && autoFix.current <= 0 && (
+            {canFix && (
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() =>
+                onClick={() => {
+                  autoFix.current = 0;
                   void revise(
                     "",
-                    fixable.map((finding) => finding.hint),
-                    "Sistemo quello che segnala Nightmail…",
-                  )
-                }
+                    nightmail.contentError
+                      ? [nightmail.contentError]
+                      : fixable.map((finding) => finding.hint),
+                    "Sistemo il testo…",
+                  );
+                }}
               >
                 <Icon name="sparkle" size={14} className="size-3.5" />
                 Sistema con l'IA
               </Button>
-            )}
-            {ai && ai.changes.length > 0 && (
-              <div className="email-ai-changes">
-                <span>L'IA ha cambiato:</span>
-                <ul>
-                  {ai.changes.map((change) => (
-                    <li key={change}>{change}</li>
-                  ))}
-                </ul>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={working}
-                  onClick={() => {
-                    autoFix.current = 0;
-                    setContent(ai.before);
-                    setAi(null);
-                  }}
-                >
-                  Annulla le modifiche dell'IA
-                </Button>
-              </div>
             )}
             {check?.findings.some((finding) => finding.ruleId === "postal-address") && (
               <PostalAddressFix
@@ -1013,16 +1065,44 @@ function Composer({
                 onSaved={nightmail.recheck}
               />
             )}
+            {ai && (
+              <div className="email-ai-changes">
+                <span>L'IA ha modificato l'email.</span>
+                <button
+                  type="button"
+                  className="email-link"
+                  disabled={working}
+                  onClick={() => {
+                    autoFix.current = 0;
+                    setContent(ai.before);
+                    setAi(null);
+                  }}
+                >
+                  Annulla
+                </button>
+                {ai.changes.length > 0 && (
+                  <details>
+                    <summary>Cosa è cambiato</summary>
+                    <ul>
+                      {ai.changes.map((change) => (
+                        <li key={change}>{change}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+              </div>
+            )}
             {check && <CheckDetails check={check} />}
           </section>
 
           <form
-            className="email-ask-ai"
+            className="email-block email-ask-ai"
             onSubmit={(event) => {
               event.preventDefault();
               void askAi(ask);
             }}
           >
+            <h3 className="email-block-title">Modifica</h3>
             <textarea
               aria-label="Modifica da chiedere all'IA"
               className="native-textarea"
@@ -1035,97 +1115,83 @@ function Composer({
                   void askAi(ask);
                 }
               }}
-              placeholder="Chiedi una modifica: es. aggiungi la data dello spettacolo, 12 marzo"
+              placeholder="Es. aggiungi la data: 12 marzo"
             />
-            <div className="email-suggestions">
-              {SUGGESTIONS.map((suggestion) => (
-                <button
-                  key={suggestion}
-                  type="button"
-                  disabled={working}
-                  onClick={() => void askAi(suggestion)}
-                >
-                  {suggestion}
-                </button>
-              ))}
-            </div>
-            <div className="actions-row">
-              <Button type="submit" variant="outline" disabled={!ask.trim() || working}>
-                <Icon name="sparkle" size={16} className="size-4" />
-                Modifica
-              </Button>
+            <div className="email-ask-row">
+              <div className="email-suggestions">
+                {SUGGESTIONS.map((suggestion) => (
+                  <button
+                    key={suggestion}
+                    type="button"
+                    disabled={working}
+                    onClick={() => void askAi(suggestion)}
+                  >
+                    {suggestion}
+                  </button>
+                ))}
+              </div>
               <Button
                 type="button"
                 variant="ghost"
+                size="sm"
                 disabled={working}
                 onClick={() => void addImage()}
               >
-                Aggiungi un'immagine
+                <Icon name="plus" size={14} className="size-3.5" />
+                Immagine
               </Button>
-              {nightmail.draftUrl && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  onClick={() => {
-                    setEditorOpened(true);
-                    void platform.openExternal(nightmail.draftUrl ?? "");
-                  }}
-                >
-                  Apri l'editor di Nightmail
-                </Button>
-              )}
+              <Button type="submit" size="sm" variant="outline" disabled={!ask.trim() || working}>
+                <Icon name="sparkle" size={14} className="size-3.5" />
+                Modifica
+              </Button>
             </div>
-            {editorOpened && (
-              <p className="settings-note">
-                Quando torni qui le modifiche fatte nell'editor di Nightmail compaiono da sole.
-              </p>
-            )}
+            <details className="email-manual">
+              <summary>Modifica a mano</summary>
+              <Field label="Oggetto">
+                <Input
+                  aria-label="Oggetto"
+                  value={content.subject}
+                  onChange={(event) => editByHand({ subject: event.target.value })}
+                />
+              </Field>
+              <Field label="Anteprima nella casella">
+                <Input
+                  aria-label="Frase di anteprima"
+                  value={content.previewText}
+                  maxLength={150}
+                  onChange={(event) => editByHand({ previewText: event.target.value })}
+                />
+              </Field>
+              <Field label="HTML">
+                <textarea
+                  aria-label="HTML dell'email"
+                  className="native-textarea email-html-input"
+                  rows={10}
+                  spellCheck={false}
+                  value={content.html}
+                  onChange={(event) => editByHand({ html: event.target.value })}
+                />
+              </Field>
+            </details>
           </form>
-
-          <details className="email-manual">
-            <summary>Modifica a mano</summary>
-            <Field label="Oggetto">
-              <Input
-                aria-label="Oggetto"
-                value={content.subject}
-                onChange={(event) => editByHand({ subject: event.target.value })}
-              />
-            </Field>
-            <Field label="Frase di anteprima" hint="Compare accanto all'oggetto nella casella.">
-              <Input
-                aria-label="Frase di anteprima"
-                value={content.previewText}
-                maxLength={150}
-                onChange={(event) => editByHand({ previewText: event.target.value })}
-              />
-            </Field>
-            <Field
-              label="HTML"
-              hint="Titoli, paragrafi, sezioni colorate, colonne, pulsanti e immagini nel formato di Nightmail."
-            >
-              <textarea
-                aria-label="HTML dell'email"
-                className="native-textarea email-html-input"
-                rows={12}
-                spellCheck={false}
-                value={content.html}
-                onChange={(event) => editByHand({ html: event.target.value })}
-              />
-            </Field>
-          </details>
 
           <div className="email-send">
             <Button
               variant="outline"
               onClick={() => void sendTest()}
               disabled={busy !== null || working || !nightmail.draftId || !setup.sender}
+              title={setup.sender ? `Arriva a ${setup.sender.email}` : undefined}
             >
               {busy === "test" ? "Invio la prova…" : "Mandami una prova"}
             </Button>
             <Button
               onClick={() => void send()}
               disabled={
-                busy !== null || working || !nightmail.draftId || !preview?.total || !setup.ready
+                busy !== null ||
+                working ||
+                !nightmail.draftId ||
+                !preview?.total ||
+                sendBlock !== null
               }
             >
               <Icon name="play" size={16} className="size-4" />
@@ -1135,12 +1201,7 @@ function Composer({
                   ? "Avvio…"
                   : `Invia a ${number(total)} contatti`}
             </Button>
-            {!setup.ready && (
-              <span className="settings-note">Prima completa le impostazioni di invio.</span>
-            )}
-            {setup.sender && (
-              <span className="settings-note">La prova arriva a {setup.sender.email}.</span>
-            )}
+            {sendBlock && <span className="settings-note">{sendBlock}</span>}
           </div>
         </div>
       </CardContent>
@@ -1161,15 +1222,15 @@ function CampaignMetrics({ campaign }: { campaign: CampaignSummary }) {
   ];
   const warning =
     (stats.complaintRate ?? 0) > 0.0008
-      ? `Troppe segnalazioni di spam (${percent(stats.complaintRate)}): Nightmail può mettere in pausa l'invio.`
+      ? `Troppe segnalazioni di spam (${percent(stats.complaintRate)}).`
       : (stats.bounceRate ?? 0) > 0.02
-        ? `Molti indirizzi inesistenti (${percent(stats.bounceRate)}): Nightmail può mettere in pausa l'invio.`
+        ? `Molti indirizzi inesistenti (${percent(stats.bounceRate)}).`
         : null;
   const total = campaign.recipients ?? 0;
   const done = stats.delivered + stats.bounced;
   return (
     <div className="email-metrics-wrap">
-      {total > 0 && (
+      {total > 0 && campaign.state !== "done" && (
         <div className="email-progress" aria-label={`${number(done)} di ${number(total)} arrivate`}>
           <span style={{ width: `${Math.min(100, (done / total) * 100)}%` }} />
         </div>
@@ -1190,20 +1251,25 @@ function CampaignMetrics({ campaign }: { campaign: CampaignSummary }) {
 function CampaignList({
   campaigns,
   loading,
+  openDraft,
   onChanged,
+  onResume,
 }: {
   campaigns: CampaignSummary[];
   loading: boolean;
+  openDraft: string | null;
   onChanged: () => void;
+  onResume: (id: string) => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
+  const shown = campaigns.filter((campaign) => campaign.id !== openDraft);
 
   async function control(campaign: CampaignSummary, action: "pause" | "resume" | "cancel") {
     if (
       action === "cancel" &&
       !(await confirmDialog({
         title: "Annullare la campagna?",
-        description: "Chi non l'ha ancora ricevuta non la riceverà. Non si può tornare indietro.",
+        description: "Chi non l'ha ancora ricevuta non la riceverà.",
         actionLabel: "Annulla campagna",
         variant: "destructive",
       }))
@@ -1221,27 +1287,48 @@ function CampaignList({
     }
   }
 
+  async function discard(campaign: CampaignSummary) {
+    if (
+      !(await confirmDialog({
+        title: "Eliminare la bozza?",
+        description: campaign.name,
+        actionLabel: "Elimina",
+        variant: "destructive",
+      }))
+    ) {
+      return;
+    }
+    setBusy(campaign.id);
+    try {
+      await discardEmailDraft(campaign.id);
+      forgetAudience(campaign.id);
+      onChanged();
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (shown.length === 0 && !loading) return null;
+
   return (
     <Card className="island-section">
       <CardHeader className="section-heading section-heading-row">
         <h2>Campagne</h2>
-        <Button variant="outline" size="sm" onClick={onChanged} disabled={loading}>
+        <Button variant="ghost" size="sm" onClick={onChanged} disabled={loading}>
           {loading ? "Aggiorno…" : "Aggiorna"}
         </Button>
       </CardHeader>
       <CardContent className="email-campaigns">
-        {campaigns.length === 0 && !loading && (
-          <p className="table-empty-state">
-            Nessuna campagna ancora. Scrivi qui sopra a chi vuoi mandare la prima.
-          </p>
-        )}
-        {campaigns.map((campaign) => {
+        {shown.map((campaign) => {
           const note = campaign.pauseReason ?? campaign.guard ?? campaign.error ?? campaign.waiting;
+          const draft = campaign.state === "draft";
           return (
             <article key={campaign.id} className="email-campaign" aria-label={campaign.name}>
               <div className="email-campaign-main">
-                <div className="flex flex-wrap items-center gap-2">
-                  <strong>{campaign.name}</strong>
+                <div className="email-campaign-head">
+                  <strong>{campaign.name || campaign.subject || "Senza nome"}</strong>
                   <Badge
                     variant={
                       campaign.state === "failed"
@@ -1256,19 +1343,37 @@ function CampaignList({
                     {STATE_LABELS[campaign.state] ?? campaign.state}
                   </Badge>
                 </div>
-                <span className="settings-note">
-                  {campaign.subject ?? ""}
-                  {campaign.recipients !== null
-                    ? ` — ${number(campaign.recipients)} destinatari`
-                    : ""}
-                  {campaign.finishAt && campaign.state === "sending"
-                    ? `, fine prevista ${new Date(campaign.finishAt).toLocaleString("it-IT")}`
-                    : ""}
-                </span>
+                {campaign.recipients !== null && (
+                  <span className="settings-note">
+                    {number(campaign.recipients)} destinatari
+                    {campaign.finishAt && campaign.state === "sending"
+                      ? `, fine prevista ${new Date(campaign.finishAt).toLocaleString("it-IT", { dateStyle: "short", timeStyle: "short" })}`
+                      : ""}
+                  </span>
+                )}
                 {note && <span className="settings-note email-campaign-note">{note}</span>}
                 <CampaignMetrics campaign={campaign} />
               </div>
               <div className="actions-row">
+                {draft && (
+                  <>
+                    <Button
+                      size="sm"
+                      disabled={busy !== null}
+                      onClick={() => onResume(campaign.id)}
+                    >
+                      Continua
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={busy !== null}
+                      onClick={() => void discard(campaign)}
+                    >
+                      Elimina
+                    </Button>
+                  </>
+                )}
                 {["sending", "preparing", "scheduled"].includes(campaign.state) && (
                   <Button
                     variant="outline"
@@ -1301,15 +1406,6 @@ function CampaignList({
                     Annulla
                   </Button>
                 )}
-                {campaign.url && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => void platform.openExternal(campaign.url ?? "")}
-                  >
-                    Apri su Nightmail
-                  </Button>
-                )}
               </div>
             </article>
           );
@@ -1331,6 +1427,8 @@ export function EmailPage({
   const [campaigns, setCampaigns] = useState<CampaignSummary[]>([]);
   const [loadingCampaigns, setLoadingCampaigns] = useState(false);
   const [senderStatus, setSenderStatus] = useState<SenderStatus | null>(null);
+  const [openDraft, setOpenDraft] = useState<string | null>(null);
+  const [resume, setResume] = useState<{ id: string; nonce: number } | null>(null);
 
   useEffect(() => {
     if (!active) return;
@@ -1346,6 +1444,7 @@ export function EmailPage({
   }, []);
 
   const connected = Boolean(setup?.keyConfigured && !setup.problem?.startsWith("La chiave"));
+  const hasSender = Boolean(connected && setup?.sender);
   useEffect(() => {
     if (!active || !connected) return;
     refreshCampaigns();
@@ -1359,58 +1458,68 @@ export function EmailPage({
       (result) => {
         if (result.added > 0) {
           onContactsChanged();
-          toast.info(
-            `${number(result.added)} indirizzi disiscritti da Nightmail aggiunti alla blacklist`,
-          );
+          toast.info(`${number(result.added)} disiscritti aggiunti alla blacklist`);
         }
       },
       () => undefined,
     );
   }, [active, connected, onContactsChanged]);
 
-  if (!active) return null;
+  const resumeHandled = useCallback(() => setResume(null), []);
+  const resumeDraft = useCallback((id: string) => {
+    setResume({ id, nonce: Date.now() });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }, []);
+
   return (
-    <section className="content-island" aria-label="Invio Email">
+    <section className="content-island" aria-label="Invio Email" hidden={!active}>
       <div className="island-section island-section-header">
         <header className="topbar">
           <div>
             <h1>Invio Email</h1>
-            <p className="topbar-description">
-              Scrivi cosa mandare e a chi: l'IA prepara l'email, Nightmail la spedisce.
-            </p>
           </div>
-          {setup?.ready && (
+          {hasSender && setup?.sender && (
             <div className="header-metrics">
-              <Button variant="outline" onClick={() => setShowSetup((value) => !value)}>
+              <Button variant="ghost" onClick={() => setShowSetup((value) => !value)}>
                 <Icon name="settings" size={16} className="size-4 text-faint" />
-                {showSetup ? "Chiudi impostazioni" : "Impostazioni di invio"}
+                {setup.sender.name}
               </Button>
             </div>
           )}
         </header>
       </div>
       {!setup && <p className="table-status">Controllo il collegamento…</p>}
-      {connected && senderStatus && (
-        <div className="island-section">
+      {hasSender && senderStatus && (
+        <div className="island-section email-strip-row">
           <SenderStrip status={senderStatus} />
         </div>
       )}
-      {setup && (!setup.ready || showSetup) && (
-        <SetupCard key={JSON.stringify(setup)} setup={setup} onChange={setSetup} />
+      {setup && (!hasSender || showSetup) && (
+        <SetupCard
+          key={JSON.stringify(setup)}
+          setup={setup}
+          onChange={setSetup}
+          onClose={hasSender ? () => setShowSetup(false) : undefined}
+        />
       )}
-      {setup && connected && (
+      {setup && hasSender && (
         <Composer
           setup={setup}
           active={active}
+          resume={resume}
           onCampaignsChanged={refreshCampaigns}
           onSetupChange={setSetup}
+          onDraftChange={setOpenDraft}
+          onResumed={resumeHandled}
         />
       )}
-      {connected && (
+      {hasSender && (
         <CampaignList
           campaigns={campaigns}
           loading={loadingCampaigns}
+          openDraft={openDraft}
           onChanged={refreshCampaigns}
+          onResume={resumeDraft}
         />
       )}
     </section>
