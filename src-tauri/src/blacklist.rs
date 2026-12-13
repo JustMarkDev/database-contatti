@@ -1034,7 +1034,6 @@ pub(crate) fn load_blacklist_stats(db: &Connection) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::setup_schema;
 
     fn plan(db: &Connection, sql: &str) -> Vec<String> {
         let mut statement = db
@@ -1079,8 +1078,7 @@ mod tests {
     }
 
     fn seeded_database() -> Connection {
-        let db = Connection::open_in_memory().expect("database");
-        setup_schema(&db).expect("schema");
+        let db = crate::test_support::migrated_db();
         db.execute(
             "INSERT INTO imports(
                 id,file_name,relative_path,file_hash,status,parsed_rows,contacts_found,imported_at
@@ -1277,8 +1275,7 @@ mod tests {
 
     #[test]
     fn blacklist_manifest_retains_non_email_rows_without_rejecting_the_file() {
-        let mut db = Connection::open_in_memory().expect("database");
-        setup_schema(&db).expect("schema");
+        let mut db = crate::test_support::migrated_db();
         let file = ImportFile {
             path: None,
             name: "blacklist.txt".to_owned(),

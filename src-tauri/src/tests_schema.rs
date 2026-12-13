@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{migrated_db, migrated_db_at};
 use crate::{ai_runs::*, blacklist::*, contacts::*, imports::*, schema::*};
 use rusqlite::{Connection, params};
 use std::path::PathBuf;
@@ -405,8 +406,7 @@ fn lossless_ingestion_migration_rolls_back_atomically() {
 
 #[test]
 fn changed_file_version_keeps_a_distinct_contact_source_occurrence() {
-    let db = Connection::open_in_memory().expect("in-memory db");
-    setup_schema(&db).expect("schema");
+    let db = migrated_db();
     db.execute("INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,validation_notes,source_file,category,contact_kind,paese,classification_method,classification_confidence,classification_evidence,needs_review) VALUES('contact','case@example.test','case','example.test','test','valid','[]','Scuole/file.csv','Istruzione','istituzionale','Italia','source',1,'[]',0)", []).unwrap();
     for (import_id, hash, row_id) in [
         ("import-a", "hash-a", "row-a"),
@@ -934,8 +934,7 @@ fn legacy_migration_rejects_unknown_contact_dependency_with_backup() {
 
 #[test]
 fn blacklist_import_is_atomic_idempotent_and_case_insensitive() {
-    let mut db = Connection::open_in_memory().expect("in-memory db");
-    setup_schema(&db).expect("schema");
+    let mut db = migrated_db();
     let blocked = test_contact();
     insert_contact_record(&db, &blocked).expect("blocked insert");
     let mut allowed = test_contact();
@@ -994,8 +993,7 @@ fn blacklist_import_is_atomic_idempotent_and_case_insensitive() {
 
 #[test]
 fn clearing_blacklist_forgets_imported_manifests_allowing_reimport() {
-    let mut db = Connection::open_in_memory().expect("in-memory db");
-    setup_schema(&db).expect("schema");
+    let mut db = migrated_db();
     let file = ImportFile {
         path: None,
         name: "blacklist.txt".to_owned(),
@@ -1025,8 +1023,7 @@ fn clearing_blacklist_forgets_imported_manifests_allowing_reimport() {
 
 #[test]
 fn empty_blacklist_file_is_reported_without_mutation() {
-    let mut db = Connection::open_in_memory().expect("in-memory db");
-    setup_schema(&db).expect("schema");
+    let mut db = migrated_db();
     let report = import_blacklist_files_transaction(
         &mut db,
         vec![ImportFile {
@@ -1046,8 +1043,7 @@ fn empty_blacklist_file_is_reported_without_mutation() {
 
 #[test]
 fn single_blacklist_entry_is_added_and_suppresses_matching_contacts() {
-    let db = Connection::open_in_memory().expect("in-memory db");
-    setup_schema(&db).expect("schema");
+    let db = migrated_db();
     db.execute(
         "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,validation_notes,source_file,category,contact_kind,paese,classification_method,classification_confidence,classification_evidence,needs_review)
          VALUES('c1','blocked@example.test','blocked','example.test','test','valid','[]','manual.csv','Varie','generico','Italia','source',1,'[]',0)",
@@ -1221,8 +1217,7 @@ fn corrupt_legacy_blacklist_returns_actionable_recovery_error() {
 
 #[test]
 fn failed_transaction_rolls_back_and_connection_remains_recoverable() {
-    let mut db = Connection::open_in_memory().expect("in-memory db");
-    setup_schema(&db).expect("schema");
+    let mut db = migrated_db();
     {
         let tx = db.transaction().expect("transaction");
         insert_contact_record(&tx, &test_contact()).expect("first insert");
@@ -1303,8 +1298,7 @@ fn retired_opencode_migration_fails_unfinished_runs_and_preserves_history() {
 
 #[test]
 fn ai_run_request_and_candidate_queue_round_trip_every_setting() {
-    let db = Connection::open_in_memory().expect("in-memory db");
-    setup_schema(&db).expect("schema");
+    let db = migrated_db();
     insert_contact_record(&db, &test_contact()).expect("contact");
     let request = AiClassificationRequest {
         thinking: false,
@@ -1350,8 +1344,7 @@ fn ai_run_request_and_candidate_queue_round_trip_every_setting() {
 
 #[test]
 fn ai_run_state_guards_pause_cancel_and_terminal_resume() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     db.execute(
         "INSERT INTO ai_classification_runs
              (id,model,profile,prompt_version,status,total,started_at)
@@ -1397,8 +1390,7 @@ fn ai_run_state_guards_pause_cancel_and_terminal_resume() {
 fn ai_run_transition_compare_and_set_allows_one_contending_winner() {
     let path = migration_test_path("ai-transition-race");
     {
-        let db = Connection::open(&path).unwrap();
-        setup_schema(&db).unwrap();
+        let db = migrated_db_at(&path);
         db.execute(
             "INSERT INTO ai_classification_runs
                  (id,model,profile,prompt_version,status,total,started_at)
@@ -1421,10 +1413,14 @@ fn ai_run_transition_compare_and_set_allows_one_contending_winner() {
             let path = path.clone();
             let barrier = barrier.clone();
             std::thread::spawn(move || {
-                let db = Connection::open(path).unwrap();
-                db.busy_timeout(Duration::from_secs(2)).unwrap();
+                let db = Connection::open(&path).unwrap();
+                db.busy_timeout(Duration::from_secs(30)).unwrap();
                 barrier.wait();
-                (next, transition_ai_run(&db, "run-1", &["running"], next))
+                db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                let result = transition_ai_run(&db, "run-1", &["running"], next);
+                db.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+                    .unwrap();
+                (next, result)
             })
         });
         barrier.wait();
@@ -1434,6 +1430,14 @@ fn ai_run_transition_compare_and_set_allows_one_contending_winner() {
             .filter(|(_, result)| result.is_ok())
             .collect::<Vec<_>>();
         assert_eq!(winners.len(), 1, "{results:?}");
+        for (next, result) in &results {
+            if let Err(error) = result {
+                assert!(
+                    error.contains("Transizione IA non valida"),
+                    "{next}: {error}"
+                );
+            }
+        }
         let final_status: String = Connection::open(&path)
             .unwrap()
             .query_row(
@@ -1449,8 +1453,7 @@ fn ai_run_transition_compare_and_set_allows_one_contending_winner() {
 
 #[test]
 fn ai_run_live_lease_is_not_normalized_and_expired_owner_is_resumable() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     db.execute(
         "INSERT INTO ai_classification_runs(
             id,model,profile,prompt_version,status,total,started_at,owner_session,lease_expires_at
@@ -1480,8 +1483,7 @@ fn ai_run_live_lease_is_not_normalized_and_expired_owner_is_resumable() {
 
 #[test]
 fn ai_run_foreign_session_is_normalized_even_with_live_lease() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     db.execute(
         "INSERT INTO ai_classification_runs(
             id,model,profile,prompt_version,status,total,started_at,owner_session,lease_expires_at
@@ -1517,8 +1519,7 @@ fn ai_run_foreign_session_is_normalized_even_with_live_lease() {
 
 #[test]
 fn shutdown_pauses_only_runs_owned_by_the_current_session() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     db.execute(
         "INSERT INTO ai_classification_runs
          (id,model,profile,prompt_version,status,total,started_at,owner_session,lease_expires_at)
@@ -1561,8 +1562,7 @@ fn shutdown_pauses_only_runs_owned_by_the_current_session() {
 fn ai_run_atomic_claim_allows_only_one_connection() {
     let path = migration_test_path("ai-claim");
     {
-        let mut seed = Connection::open(&path).unwrap();
-        migrate_database(&mut seed, Some(&path), false).unwrap();
+        let seed = migrated_db_at(&path);
         seed.execute(
             "INSERT INTO ai_classification_runs(
                     id,model,profile,prompt_version,status,total,started_at,request_json
@@ -1590,8 +1590,7 @@ fn ai_run_atomic_claim_allows_only_one_connection() {
 
 #[test]
 fn ai_run_lease_renewal_is_owner_guarded() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     db.execute(
             "INSERT INTO ai_classification_runs(
                 id,model,profile,prompt_version,status,total,started_at,owner_session,lease_expires_at
@@ -1605,8 +1604,7 @@ fn ai_run_lease_renewal_is_owner_guarded() {
 
 #[test]
 fn ai_run_history_labels_added_modified_review_and_unchanged() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     insert_contact_record(&db, &test_contact()).unwrap();
     db.execute(
         "INSERT INTO ai_classification_runs
@@ -1726,8 +1724,7 @@ fn geographic_claims(claims: &[(&str, &str)]) -> GeographicResult {
 }
 
 fn setup_geographic_apply_test() -> (Connection, ContactRecord) {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let contact = test_contact();
     insert_contact_record(&db, &contact).unwrap();
     db.execute(
@@ -1946,8 +1943,7 @@ fn geographic_apply_reports_no_op_when_proposal_has_no_eligible_value() {
 
 #[test]
 fn ai_geography_derives_province_and_region_and_rejects_invalid_province() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let contact = test_contact();
     let suggestion = AiContactSuggestion {
         tipo_email: None,
@@ -1977,8 +1973,7 @@ fn ai_geography_derives_province_and_region_and_rejects_invalid_province() {
 
 #[test]
 fn ai_geography_rejects_a_place_when_multiple_source_urls_do_not_agree() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let mut contact = test_contact();
     contact.source_url = Some(
         "https://example.it/azienda-turistica-livigno/ | https://example.it/promozione-mantovano/"
@@ -2007,8 +2002,7 @@ fn ai_geography_rejects_a_place_when_multiple_source_urls_do_not_agree() {
 
 #[test]
 fn ai_run_checkpoint_commits_each_candidate_at_most_once() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     insert_contact_record(&db, &test_contact()).unwrap();
     db.execute(
         "INSERT INTO ai_classification_runs
@@ -2035,8 +2029,7 @@ fn ai_run_checkpoint_commits_each_candidate_at_most_once() {
 
 #[test]
 fn ai_run_progress_metrics_balance_updated_review_skipped_and_errors() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     db.execute(
         "INSERT INTO ai_classification_runs
              (id,model,profile,prompt_version,status,total,processed,updated,reviews_created,skipped,errors,started_at,owner_session)
@@ -2083,8 +2076,7 @@ fn ai_run_progress_metrics_balance_updated_review_skipped_and_errors() {
 
 #[test]
 fn deleting_ai_run_removes_raw_artifacts_but_preserves_applied_provenance() {
-    let mut db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let mut db = migrated_db();
     insert_contact_record(&db, &test_contact()).unwrap();
     db.execute("INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at) VALUES('run-retain','model@sha256:abc','desktop','taxonomy-v7','completed',1,'now')", []).unwrap();
     db.execute("INSERT INTO ai_run_artifacts(id,run_id,contact_id,input_hash,system_prompt,user_prompt,raw_response,retry_response,validated_result,operational_log,validation_errors,runtime_metadata,catalog_version,model_identity,model_digest,settings_json,mode,created_at) VALUES('artifact','run-retain','contact-1','hash','secret-system','secret-user','raw-initial','raw-final','{\"outcome\":\"proposal\"}','log','[\"first.invalid\"]','{\"ollama\":\"1\"}','taxonomy-v1','model','sha256:abc','{\"thinking\":false}','taxonomy','now')", []).unwrap();
@@ -2383,8 +2375,7 @@ fn classification_review_rejection_updates_status_and_verification_events() {
 
 #[test]
 fn taxonomy_apply_resolves_foreign_keys_and_records_audit_trail() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let contact = test_contact();
     insert_contact_record(&db, &contact).unwrap();
     db.execute(
@@ -2580,8 +2571,7 @@ fn taxonomy_apply_resolves_foreign_keys_and_records_audit_trail() {
 
 #[test]
 fn taxonomy_apply_autonomously_replaces_classification_and_records_metadata() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let contact = test_contact();
     insert_contact_record(&db, &contact).unwrap();
     db.execute(
@@ -3032,8 +3022,7 @@ fn coverage_index_is_created_and_idempotent() {
 
 #[test]
 fn directory_crawl_state_round_trips() {
-    let db = Connection::open_in_memory().expect("in-memory db");
-    setup_schema(&db).expect("schema");
+    let db = migrated_db();
     let cursor = crate::discovery::DirectoryCursor {
         prefix: "/list/".to_owned(),
         completed: false,
@@ -3150,8 +3139,7 @@ fn directory_cursor_completed_at_migration_adds_the_column_to_v74() {
 
 #[test]
 fn directory_cursor_reset_deletes_the_source_rows() {
-    let db = Connection::open_in_memory().expect("in-memory db");
-    setup_schema(&db).expect("schema");
+    let db = migrated_db();
     let cursor = crate::discovery::DirectoryCursor {
         prefix: "/list/".to_owned(),
         completed: false,
@@ -3177,8 +3165,7 @@ fn directory_cursor_reset_deletes_the_source_rows() {
 
 #[test]
 fn directory_cursor_caps_visited_urls() {
-    let db = Connection::open_in_memory().expect("in-memory db");
-    setup_schema(&db).expect("schema");
+    let db = migrated_db();
     let cursor = crate::discovery::DirectoryCursor {
         prefix: "/list/".to_owned(),
         completed: false,
@@ -3449,8 +3436,7 @@ fn deterministic_raw_context_backfill_migration_populates_empty_contact_fields()
 
 #[test]
 fn discarding_pending_reviews_keeps_resolved_and_clears_needs_review() {
-    let mut db = Connection::open_in_memory().expect("database");
-    migrate_database(&mut db, None, false).expect("migration");
+    let mut db = migrated_db();
     let now = chrono::Utc::now().to_rfc3339();
     db.execute(
         "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,validation_notes,source_file,category,needs_review)
@@ -3695,8 +3681,7 @@ fn deterministic_pass_rejects_non_mechanographic_istruzione_domains() {
 
 #[test]
 fn deterministic_pass_fills_placeholders_records_changes_and_never_overwrites_established() {
-    let mut db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let mut db = migrated_db();
     db.execute(
         "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at)
          VALUES ('run-det','m','default','taxonomy-v9','running',2,'now')",
@@ -3764,8 +3749,7 @@ fn deterministic_pass_fills_placeholders_records_changes_and_never_overwrites_es
 
 #[test]
 fn deterministic_authority_does_not_replace_ai_classification() {
-    let mut db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let mut db = migrated_db();
     insert_contact_record(&db, &test_contact()).unwrap();
     db.execute(
         "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at)
@@ -3874,8 +3858,7 @@ fn import_authority_does_not_replace_inferred_classification() {
 
 #[test]
 fn rollback_restores_previous_values_flags_changes_and_allows_rerun() {
-    let mut db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let mut db = migrated_db();
     insert_contact_record(&db, &test_contact()).unwrap();
     db.execute(
         "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at)
@@ -3997,8 +3980,7 @@ fn rollback_restores_previous_values_flags_changes_and_allows_rerun() {
 
 #[test]
 fn rollback_stack_unwinds_one_run_at_a_time_in_reverse_order() {
-    let mut db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let mut db = migrated_db();
     insert_contact_record(&db, &test_contact()).unwrap();
     for (run_id, started) in [("run-one", "2026-01-01"), ("run-two", "2026-01-02")] {
         db.execute(
@@ -4077,8 +4059,7 @@ fn rollback_stack_unwinds_one_run_at_a_time_in_reverse_order() {
 
 #[test]
 fn full_candidates_include_every_exportable_institutional_contact() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     insert_contact_record(&db, &test_contact()).unwrap();
     let mut personal = test_contact();
     personal.id = "contact-personal".to_owned();

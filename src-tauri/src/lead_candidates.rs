@@ -694,7 +694,6 @@ pub(crate) fn store_found_sites(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::setup_schema;
 
     fn hit(url: &str, title: &str, description: &str) -> SearchHit {
         SearchHit {
@@ -706,8 +705,7 @@ mod tests {
 
     #[test]
     fn lead_candidates_known_sites_cover_seeds_contacts_and_parent_domains() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let (local, domain, tld) = crate::parsing::email_parts("info@comune.esempio.test");
         db.execute(
             "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,
@@ -744,8 +742,7 @@ mod tests {
 
     #[test]
     fn lead_candidates_discovery_runs_record_their_credits() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let report = DiscoveryReport {
             accepted: 4,
             credits: 12,
@@ -764,8 +761,7 @@ mod tests {
 
     #[test]
     fn lead_candidates_channel_yield_counts_credits_and_new_addresses() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let now = "2026-10-25T10:00:00Z";
         insert_seeds_with_status(
             &db,
@@ -938,8 +934,7 @@ mod tests {
 
     #[test]
     fn lead_candidates_found_sites_update_name_only_seeds() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let now = "2026-10-25T10:00:00Z";
         let named = |name: &str| SeedRow {
             name: Some(name.to_owned()),

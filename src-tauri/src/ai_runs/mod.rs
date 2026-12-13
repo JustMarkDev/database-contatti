@@ -132,8 +132,7 @@ mod taxonomy_result_tests {
     }
 
     fn geography_db() -> Connection {
-        let db = Connection::open_in_memory().unwrap();
-        crate::schema::setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         crate::gazetteer::seed(&db).unwrap();
         db
     }
@@ -294,8 +293,7 @@ mod taxonomy_result_tests {
 
     #[test]
     fn taxonomy_apply_persists_review_for_taxonomy_gap() {
-        let mut db = Connection::open_in_memory().unwrap();
-        crate::schema::setup_schema(&db).unwrap();
+        let mut db = crate::test_support::migrated_db();
         let contact = sample_contact("contact-gap-1", "test@example.com", "Istruzione");
         crate::contacts::insert_contact_record(&db, &contact).unwrap();
         db.execute(
@@ -497,8 +495,7 @@ mod taxonomy_result_tests {
 
     #[test]
     fn taxonomy_proposal_applies_automatically_without_review() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::schema::setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let contact = sample_contact("contact-auto-1", "auto@example.test", "Varie");
         crate::contacts::insert_contact_record(&db, &contact).unwrap();
         db.execute(
@@ -609,8 +606,7 @@ mod taxonomy_result_tests {
 
     #[test]
     fn classification_source_context_cleans_paths_deduplicates_and_filters_internals() {
-        let mut db = Connection::open_in_memory().unwrap();
-        crate::schema::migrate_database(&mut db, None, false).unwrap();
+        let db = crate::test_support::migrated_db();
 
         db.execute(
             "INSERT INTO imports(id,file_name,relative_path,file_hash,status,parsed_rows,contacts_found,imported_at)

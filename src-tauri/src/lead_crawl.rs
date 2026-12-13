@@ -2349,8 +2349,7 @@ mod tests {
 
     #[test]
     fn runs_left_running_are_closed_on_startup() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let now = "2026-10-01T00:00:00Z";
         let record = RunRecord {
             kind: "crawl",
@@ -2382,8 +2381,7 @@ mod tests {
 
     #[test]
     fn source_totals_counts_distinct_hosts_and_sandbox_leads() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let now = "2026-10-01T00:00:00Z";
         let seed = |url: &str| SeedRow {
             url: Some(url.to_owned()),
@@ -2426,8 +2424,7 @@ mod tests {
 
     #[test]
     fn source_statuses_tracks_imported_archive_and_crawl() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let now = "2026-10-01T00:00:00Z";
         let record = RunRecord {
             kind: "directory",
@@ -2472,8 +2469,7 @@ mod tests {
 
     #[test]
     fn coverage_report_folds_mismatched_pairs_and_flags_generic_rows() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         for (id, category, subcategory) in [
             ("c1", "Istruzione", Some("Biblioteca")),
             ("c2", "Istruzione", None),
@@ -2509,8 +2505,7 @@ mod tests {
 
     #[test]
     fn coverage_report_counts_contacts_sites_and_catalog() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let now = "2026-10-01T00:00:00Z";
         db.execute(
             "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,
@@ -2553,13 +2548,12 @@ mod tests {
 
     use super::*;
     use crate::discovery::FetchedPage;
-    use crate::schema::setup_schema;
+
     use std::collections::HashMap;
 
     #[test]
     fn directory_csv_maps_rows_to_avis_leads_with_geography() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let geography = Geography::load(&db).unwrap();
         let csv = "\"name\",\"Indirizzo\",\"Localita\",\"Provincia (sigla)\",\"CAP\",\"Nazione\",\"email\",\"url\"\n\
             \"Avis Comunale di Gaeta\",\"VIA S. AGOSTINO 29\",\"GAETA\",\"LT\",\"04024\",\"ITALIA\",\"gaeta.comunale@avis.it\",\"\"\n\
@@ -2608,8 +2602,7 @@ mod tests {
     fn live_avis_csv_parses_the_national_list() {
         let path = std::env::var("AVIS_CSV").expect("AVIS_CSV path");
         let text = std::fs::read_to_string(path).expect("AVIS CSV");
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let geography = Geography::load(&db).unwrap();
         let leads = directory_leads_from_csv(
             &text,
@@ -2631,8 +2624,7 @@ mod tests {
 
     #[test]
     fn lead_crawl_coverage_counts_distinct_sites_per_subcategory_without_catch_alls() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let now = "2026-09-29T10:00:00Z";
         let seed = |url: &str, regione: &str| SeedRow {
             url: Some(url.to_owned()),
@@ -2727,8 +2719,7 @@ mod tests {
         assert_eq!(normalize_seed_url("utente@example.test"), None);
         assert_eq!(normalize_seed_url("non un sito"), None);
 
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let seed = |url: Option<&str>, name: Option<&str>| SeedRow {
             url: url.map(str::to_owned),
             name: name.map(str::to_owned),
@@ -2826,8 +2817,7 @@ mod tests {
 
     #[test]
     fn lead_crawl_pending_seeds_follow_the_request_filter() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let seed = |url: &str, subcategory: &str, regione: &str| SeedRow {
             url: Some(url.to_owned()),
             name: None,
@@ -2868,8 +2858,7 @@ mod tests {
 
     #[test]
     fn lead_crawl_contact_domains_skip_providers_and_shared_domains() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let contact = |email: &str, comune: &str| {
             let (local, domain, tld) = crate::parsing::email_parts(email);
             db.execute(
@@ -2908,8 +2897,7 @@ mod tests {
     #[tokio::test]
     async fn lead_crawl_drops_a_site_the_model_could_not_describe_after_a_limit() {
         use crate::ai_provider::testing::ScriptedProvider;
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let geography = Geography::load(&db).unwrap();
         let crawl = HostCrawl {
             pages: vec![FetchedPage {
@@ -2970,8 +2958,7 @@ mod tests {
     #[tokio::test]
     async fn lead_crawl_model_answers_prevail_over_the_seed_and_drop_vendor_addresses() {
         use crate::ai_provider::testing::ScriptedProvider;
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let geography = Geography::load(&db).unwrap();
         let crawl = HostCrawl {
             pages: vec![FetchedPage {
@@ -3051,8 +3038,7 @@ mod tests {
 
     #[tokio::test]
     async fn lead_crawl_an_address_goes_to_the_seed_it_names_on_a_shared_site() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let geography = Geography::load(&db).unwrap();
         let crawl = HostCrawl {
             pages: vec![FetchedPage {
@@ -3138,8 +3124,7 @@ mod tests {
     #[tokio::test]
     async fn lead_crawl_known_addresses_are_not_sent_to_the_model() {
         use crate::ai_provider::testing::ScriptedProvider;
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let geography = Geography::load(&db).unwrap();
         let crawl = HostCrawl {
             pages: vec![FetchedPage {
@@ -3182,8 +3167,7 @@ mod tests {
 
     #[tokio::test]
     async fn lead_crawl_site_addresses_inherit_the_seed_context() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let geography = Geography::load(&db).unwrap();
         let crawl = HostCrawl {
             pages: vec![FetchedPage {
