@@ -509,12 +509,9 @@ fn read_iccu(bytes: &[u8], geography: &Geography, sink: &mut LeadSink<'_>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::setup_schema;
-    use rusqlite::Connection;
 
     fn geography() -> Geography {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         Geography::load(&db).unwrap()
     }
 

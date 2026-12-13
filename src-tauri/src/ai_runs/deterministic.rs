@@ -965,8 +965,7 @@ mod tests {
 
     #[test]
     fn unique_gazetteer_fill_is_logged_and_rolls_back() {
-        let mut db = rusqlite::Connection::open_in_memory().unwrap();
-        crate::schema::setup_schema(&db).unwrap();
+        let mut db = crate::test_support::migrated_db();
         db.execute_batch(
             "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,
                 validation_notes,source_file,category,contact_kind,paese)

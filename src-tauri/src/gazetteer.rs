@@ -961,11 +961,9 @@ pub(crate) fn resolve(db: &Connection, country: &str, claim: &str) -> Result<Pla
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::setup_schema;
+
     fn db() -> Connection {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
-        db
+        crate::test_support::migrated_db()
     }
     #[test]
     fn canonicalizes_alias_and_derives_complete_italian_chain() {

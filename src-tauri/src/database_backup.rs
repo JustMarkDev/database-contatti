@@ -353,8 +353,7 @@ mod tests {
     use super::*;
 
     fn create_sample_db(path: &Path, email: &str) {
-        let mut conn = Connection::open(path).expect("open db");
-        migrate_database(&mut conn, Some(path), false).expect("migrate");
+        let conn = crate::test_support::migrated_db_at(path);
         conn.execute(
             "INSERT INTO contacts (
                 id, email, email_local_part, email_domain,

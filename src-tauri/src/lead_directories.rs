@@ -860,8 +860,6 @@ pub(crate) fn list_lead_directories() -> Vec<LeadDirectory> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::setup_schema;
-    use rusqlite::Connection;
 
     #[test]
     fn lead_directories_ids_are_unique_and_point_at_public_pages() {
@@ -948,8 +946,7 @@ mod tests {
 
     #[test]
     fn lead_directories_geography_resolves_to_contacts_vocabulary() {
-        let db = Connection::open_in_memory().unwrap();
-        setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let geography = Geography::load(&db).unwrap();
         let expected = (
             Some("Bergamo".to_owned()),

@@ -3230,8 +3230,7 @@ mod tests {
 
     #[test]
     fn recently_mailed_contacts_are_left_out_for_a_month() {
-        let db = Connection::open_in_memory().unwrap();
-        crate::schema::setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         ensure_send_log(&db).unwrap();
         record_attached(&db, "c1", &["x@example.it".to_owned()]).unwrap();
         let launched = |db: &Connection| -> i64 {
@@ -3693,8 +3692,7 @@ mod tests {
     }
 
     fn seeded_db() -> Connection {
-        let db = Connection::open_in_memory().unwrap();
-        crate::schema::setup_schema(&db).unwrap();
+        let db = crate::test_support::migrated_db();
         let rows = [
             (
                 "nord@x.it",

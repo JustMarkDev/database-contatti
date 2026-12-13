@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::migrated_db;
 use crate::{
     ai_runs::*, blacklist::*, contacts::*, discovery::*, imports::*, parsing::*, schema::*,
 };
@@ -85,8 +86,7 @@ fn migration_test_path(name: &str) -> PathBuf {
 
 #[test]
 fn imported_source_file_match_is_case_sensitive_and_includes_extension() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     db.execute(
         "INSERT INTO imports(
             id,file_name,relative_path,file_hash,status,parsed_rows,contacts_found,imported_at
@@ -107,8 +107,7 @@ fn source_manifest_uses_sha256_and_exact_relative_path() {
         sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     db.execute(
         "INSERT INTO imports(
             id,file_name,relative_path,file_hash,status,parsed_rows,contacts_found,imported_at,
@@ -1311,8 +1310,7 @@ fn filter_sql_combines_include_and_exclude() {
 
 #[test]
 fn category_filter_uses_current_contact_category_not_historical_claims() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let mut contact = test_contact();
     contact.status = EmailStatus::Valid;
     insert_contact_record(&db, &contact).unwrap();
@@ -1370,8 +1368,7 @@ fn adaptive_context_does_not_exceed_supported_limit() {
 
 #[test]
 fn pagination_contacts_covers_edges_bounds_stability_and_skips_facets() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     for (id, email) in [
         ("b", "b@example.it"),
         ("z", "Same@example.it"),
@@ -1417,8 +1414,7 @@ fn pagination_contacts_covers_edges_bounds_stability_and_skips_facets() {
 
 #[test]
 fn load_contacts_joins_taxonomy_version_without_correlated_subquery() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let version_id: i64 = db
         .query_row(
             "SELECT id FROM taxonomy_versions WHERE status='active'",
@@ -1619,8 +1615,7 @@ fn import_cache_rebuilds_fts_after_suspend() {
 
 #[test]
 fn pagination_blacklist_covers_first_middle_last_and_bound() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     for email in ["a@blocked.it", "b@blocked.it", "c@blocked.it"] {
         db.execute(
             "INSERT INTO blacklist(normalized_email,source_file,imported_at) VALUES (?1,'x','now')",
@@ -1644,8 +1639,7 @@ fn pagination_blacklist_covers_first_middle_last_and_bound() {
 
 #[test]
 fn candidate_listing_includes_quarantine_and_malformed_source_rows() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     db.execute(
         "INSERT INTO imports(id,file_name,relative_path,file_hash,status,parsed_rows,contacts_found,imported_at)
          VALUES ('candidate-import','source.csv','Folder/source.csv','legacy','partial',2,1,'now')",
@@ -1709,8 +1703,7 @@ fn candidate_listing_includes_quarantine_and_malformed_source_rows() {
 
 #[test]
 fn contact_insert_and_update_sets_is_pec_accurately() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
 
     let pec_contact = ImportContact {
         raw_email: "protocollo@pec.example.it".to_owned(),
@@ -1786,8 +1779,7 @@ fn contact_insert_and_update_sets_is_pec_accurately() {
 
 #[test]
 fn geographic_facets_filter_out_cadastral_codes_and_numbers_and_normalize_names() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
 
     db.execute_batch(
         "INSERT INTO contacts(
@@ -1885,8 +1877,7 @@ fn geographic_facets_filter_out_cadastral_codes_and_numbers_and_normalize_names(
 
 #[test]
 fn pagination_streamed_exports_preserve_csv_and_refuse_overwrite() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     for index in 0..500 {
         let email = format!("person-{index:04}@example.it");
         let mut contact = test_contact();
@@ -1989,8 +1980,7 @@ fn pagination_streamed_exports_preserve_csv_and_refuse_overwrite() {
 
 #[test]
 fn ordinary_exports_exclude_untrusted_classifications_unless_explicitly_included() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     for (index, state) in [
         "classified",
         "insufficient_evidence",
@@ -2139,8 +2129,7 @@ fn fast_database_clear_preserves_blacklist_and_restores_foreign_keys() {
 
 #[test]
 fn macroarea_facets_and_automatic_derivation_from_regione() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
 
     let mut c1 = test_contact();
     c1.id = "c-nord-ovest".to_owned();
@@ -2227,8 +2216,7 @@ fn sqlite_now() -> String {
 
 #[test]
 fn contact_list_sorts_by_column_with_empty_values_last() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     for (id, email, comune, score) in [
         ("a", "a@example.test", Some("Torino"), 40),
         ("b", "b@example.test", Some("Asti"), 90),
@@ -2353,8 +2341,7 @@ fn contact_list_sorts_by_column_with_empty_values_last() {
 
 #[test]
 fn contact_score_is_stored_on_insert_and_follows_the_record() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let now = sqlite_now();
     seed_lead_contact(&db, "weak", "info@example.test");
     seed_lead_contact(&db, "strong", "giulia.bianchi@example.test");
@@ -2479,8 +2466,7 @@ fn contact_score_ignores_sources_and_classification_method_but_rewards_rich_spec
 
 #[test]
 fn contact_score_rescoring_skips_unchanged_records() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     seed_lead_contact(&db, "a", "utente.a@example.test");
     seed_lead_contact(&db, "b", "utente.b@example.test");
     let real = stored_score(&db, "a").unwrap();
@@ -2506,8 +2492,7 @@ fn contact_score_rescoring_skips_unchanged_records() {
 
 #[test]
 fn contact_score_refresh_runs_at_most_once_a_day() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let now = chrono::Utc::now().timestamp();
     assert_eq!(
         crate::schema::refresh_scores_if_due(&db, now + 60).unwrap(),
@@ -2529,8 +2514,7 @@ fn contact_score_refresh_runs_at_most_once_a_day() {
 
 #[test]
 fn contact_score_covers_bulk_inserts_and_filters_lists() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     crate::contacts::suspend_contact_triggers(&db).unwrap();
     seed_lead_contact(&db, "bulk", "bulk@example.test");
     assert_eq!(stored_score(&db, "bulk"), None);
@@ -2799,8 +2783,7 @@ fn canonical_province_migration_upgrades_from_v58_renaming_english_and_prefixed_
 
 #[test]
 fn lead_sandbox_lists_one_row_per_address_across_runs_with_contact_filters() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let now = "2026-09-22T10:00:00Z";
     let seeds = vec!["https://example.test/".to_owned()];
     let first = persist_search_run(&db, "prima", &seeds, &discovery_pages(), now, 20, &[]).unwrap();
@@ -2890,8 +2873,7 @@ fn lead_sandbox_lists_one_row_per_address_across_runs_with_contact_filters() {
 
 #[test]
 fn lead_promotion_fills_empty_contact_fields_without_overwriting_known_ones() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     seed_lead_contact(&db, "esistente", "sezione.bergamo@example.test");
     db.execute_batch(
         "UPDATE contacts SET organization_name=NULL, role='  ', comune=NULL, provincia=NULL,
@@ -2975,8 +2957,7 @@ fn lead_promotion_fills_empty_contact_fields_without_overwriting_known_ones() {
 
 #[test]
 fn promoting_an_avis_lead_replaces_only_the_generic_volunteering_label() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     seed_lead_contact(&db, "avis-contact", "sede@avis.it");
     db.execute(
         "UPDATE contacts SET category='Associazioni', subcategory='Volontariato / solidarietà',
@@ -3011,8 +2992,7 @@ fn promoting_an_avis_lead_replaces_only_the_generic_volunteering_label() {
 
 #[test]
 fn lead_promotion_keeps_known_status_and_collapses_repeated_imports() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     seed_lead_contact(&db, "noto", "sezione@example.test");
     db.execute_batch(
         "UPDATE contacts SET status='valid', routing_status='routing_ok',
@@ -3132,8 +3112,7 @@ fn insert_source_lead(
 
 #[test]
 fn lead_promotion_lets_official_registries_replace_ente_code_and_place_only() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     for email in ["scuola@example.test", "sezione@example.test"] {
         seed_lead_contact(&db, email, email);
     }
@@ -3424,8 +3403,7 @@ fn assert_fts_intact(db: &Connection) {
 
 #[test]
 fn macroarea_follows_regione_on_every_write() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     seed_lead_contact(&db, "m-1", "utente@example.test");
     let set_region = |region: Option<&str>| {
         db.execute("UPDATE contacts SET regione=?1 WHERE id='m-1'", [region])
@@ -3522,8 +3500,7 @@ fn table_columns_for_test(db: &Connection, table: &str) -> Vec<String> {
 
 #[test]
 fn search_discovery_run_list_export_round_trip_with_fixture_html() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let now = "2026-09-22T10:00:00Z";
     let seeds = vec!["https://example.test/".to_owned()];
     let summary = persist_search_run(
@@ -3665,8 +3642,7 @@ fn search_discovery_run_list_export_round_trip_with_fixture_html() {
 
 #[test]
 fn search_discovery_leaves_contacts_and_blacklist_untouched() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let contact = seed_lead_contact(&db, "sandbox-contact", "utente.sandbox@example.test");
     db.execute(
         "INSERT INTO blacklist(normalized_email,source_file,imported_at,note)
@@ -3852,8 +3828,7 @@ fn tauri_commands_touching_state_never_run_on_the_ui_thread() {
 
 #[test]
 fn cancelled_ai_run_release_wait_stops_on_expired_lease() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     db.execute(
         "INSERT INTO ai_classification_runs(
             id,model,profile,prompt_version,status,total,started_at,owner_session,lease_expires_at
@@ -3868,8 +3843,7 @@ fn cancelled_ai_run_release_wait_stops_on_expired_lease() {
 
 #[test]
 fn pending_review_list_is_bounded_but_count_is_exact() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     db.execute(
         "INSERT INTO contacts(
             id,email,email_local_part,email_domain,email_tld,status,validation_notes,source_file,category
@@ -3920,8 +3894,7 @@ fn insert_plain_contact(db: &Connection, id: &str, email: &str, comparison_key: 
 
 #[test]
 fn exportable_flag_follows_contacts_blacklist_and_suppressions() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     insert_plain_contact(
         &db,
         "c-1",
@@ -4056,8 +4029,7 @@ fn exportable_projection_migration_backfills_a_v53_database() {
 
 #[test]
 fn contact_list_walks_the_exportable_index_without_sorting() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let (where_sql, values) = filter_where(&ListFilters::default());
     let plan: Vec<String> = db
         .prepare(&format!(
@@ -4079,8 +4051,7 @@ fn contact_list_walks_the_exportable_index_without_sorting() {
 
 #[test]
 fn bulk_import_trigger_suspension_restores_exportable_flags_and_fts() {
-    let mut db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let mut db = migrated_db();
     let tx = db.transaction().unwrap();
     crate::contacts::suspend_contact_triggers(&tx).unwrap();
     insert_plain_contact(
@@ -4151,8 +4122,7 @@ fn path_imports_read_file_bytes_only_when_loaded() {
 
 #[test]
 fn full_csv_export_neutralizes_formula_cells_but_keeps_emails() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     insert_plain_contact(
         &db,
         "c-1",
@@ -4177,8 +4147,7 @@ fn full_csv_export_neutralizes_formula_cells_but_keeps_emails() {
 
 #[test]
 fn post_import_derivation_updates_counts_pec_and_score_for_touched_contacts() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     db.execute(
         "INSERT INTO imports(id,file_name,relative_path,file_hash,status,parsed_rows,contacts_found,imported_at)
          VALUES ('import-1','f.txt','f.txt','hash','completed',2,2,'now')",
@@ -4302,8 +4271,7 @@ fn routable() -> DomainValidation {
 
 #[test]
 fn reimport_keeps_ai_and_deterministic_classifications() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     for (id, method) in [("ai", "ai"), ("det", "deterministic"), ("src", "legacy")] {
         seed_linked_contact(&db, id, &format!("{id}@example.test"));
         db.execute(
@@ -4343,8 +4311,7 @@ fn reimport_keeps_ai_and_deterministic_classifications() {
 
 #[test]
 fn database_clear_after_ai_runs_leaves_no_orphans() {
-    let mut db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let mut db = migrated_db();
     seed_linked_contact(&db, "c1", "utente@example.test");
     db.execute_batch(
         "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at)
@@ -4588,8 +4555,7 @@ fn mcp_server_searches_read_only_and_lists_filter_options() {
 
 #[test]
 fn mcp_server_queues_tasks_and_edits_blacklist_and_contacts() {
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let contact = test_contact();
     insert_contact_record(&db, &contact).unwrap();
     let call = |name: &str, arguments: serde_json::Value| {
@@ -4681,8 +4647,7 @@ fn mcp_server_queues_tasks_and_edits_blacklist_and_contacts() {
 #[test]
 fn agent_tasks_run_once_in_order_and_survive_a_crash() {
     use crate::agent_tasks::*;
-    let db = Connection::open_in_memory().unwrap();
-    setup_schema(&db).unwrap();
+    let db = migrated_db();
     let first = queue_task(
         &db,
         KIND_CONTACT_SEARCH,
