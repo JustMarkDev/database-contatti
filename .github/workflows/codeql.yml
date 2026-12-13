@@ -12,26 +12,6 @@ permissions:
   contents: read
 
 jobs:
-  changes:
-    name: Detect changed areas
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      rust: ${{ steps.filter.outputs.rust }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          filter: blob:none
-      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d
-        id: filter
-        with:
-          filters: |
-            rust:
-              - 'src-tauri/**'
-              - 'Cargo.lock'
-
   analyze-web:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
@@ -56,28 +36,3 @@ jobs:
       - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3
         with:
           category: "/language:${{ matrix.language }}"
-
-  analyze-rust:
-    name: Analyze (rust)
-    needs: changes
-    if: >-
-      always() &&
-      (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      security-events: write
-      packages: read
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3
-        with:
-          languages: rust
-          build-mode: none
-      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3
-        with:
-          category: "/language:rust"

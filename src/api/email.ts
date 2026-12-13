@@ -1,0 +1,62 @@
+import { invoke } from "@tauri-apps/api/core";
+import { aiChoice } from "../features/opencodePrefs";
+import type {
+  AudiencePreview,
+  CampaignAudience,
+  CampaignPlan,
+  CampaignSummary,
+  ClientPreview,
+  DraftReview,
+  DraftState,
+  EmailContent,
+  EmailImage,
+  EmailSetup,
+  LoadedDraft,
+  Revision,
+  SenderStatus,
+} from "../types";
+
+export const getEmailSetup = () => invoke<EmailSetup>("get_email_setup");
+export const setNightmailApiKey = (apiKey: string) =>
+  invoke<EmailSetup>("set_nightmail_api_key", { apiKey });
+export const saveEmailProfile = (profile: {
+  senderEmail: string;
+  senderName: string;
+  postalAddress: string;
+}) => invoke<EmailSetup>("save_email_profile", { profile });
+export const getSenderStatus = () => invoke<SenderStatus>("get_sender_status");
+export const previewCampaignAudience = (audience: CampaignAudience) =>
+  invoke<AudiencePreview>("preview_campaign_audience", { audience });
+export const planEmailCampaign = (request: string, message: string | null = null) =>
+  invoke<CampaignPlan>("plan_email_campaign", { request, message, ...aiChoice() });
+export const reviseEmailCampaign = (input: {
+  subject: string;
+  previewText: string;
+  html: string;
+  images: { src: string; name: string }[];
+  instruction: string;
+  problems: string[];
+}) => invoke<Revision>("revise_email_campaign", { input, ...aiChoice() });
+export const saveEmailDraft = (draft: EmailContent & { id: string | null }) =>
+  invoke<DraftState>("save_email_draft", { draft });
+export const loadEmailDraft = (campaignId: string) =>
+  invoke<LoadedDraft>("load_email_draft", { campaignId });
+export const reviewEmailDraft = (campaignId: string) =>
+  invoke<DraftReview>("review_email_draft", { campaignId });
+export const previewEmailClients = (campaignId: string, dark: boolean) =>
+  invoke<ClientPreview[]>("preview_email_clients", { campaignId, dark });
+export const uploadEmailImage = (path: string) =>
+  invoke<EmailImage>("upload_email_image", { path });
+export const attachEmailAudience = (campaignId: string, audience: CampaignAudience) =>
+  invoke<CampaignSummary>("attach_email_audience", { campaignId, audience });
+export const discardEmailDraft = (campaignId: string) =>
+  invoke("discard_email_draft", { campaignId });
+export const sendEmailCampaignTest = (campaignId: string, to: string) =>
+  invoke("send_email_campaign_test", { campaignId, to });
+export const launchEmailCampaign = (campaignId: string) =>
+  invoke<CampaignSummary>("launch_email_campaign", { campaignId });
+export const controlEmailCampaign = (campaignId: string, action: "pause" | "resume" | "cancel") =>
+  invoke<CampaignSummary>("control_email_campaign", { campaignId, action });
+export const listEmailCampaigns = () => invoke<CampaignSummary[]>("list_email_campaigns");
+export const syncEmailSuppressions = () =>
+  invoke<{ checked: number; added: number; pushed: number }>("sync_email_suppressions");
