@@ -519,6 +519,18 @@ Il pulsante sta da solo, mai dentro <p>; <strong>, <em> e i link nel testo non h
 class, id, script, style, commenti, <html>/<body>, immagini http:// o data:, qualsiasi altro CSS. Colori con \
 contrasto leggibile. Non scrivere il link per disiscriversi né l'indirizzo postale: li aggiunge Nightmail.";
 
+pub(crate) const DESIGN_GUIDE: &str = "Obiettivo: l'email promozionale più bella ed efficace possibile, \
+curata come quella di un grande marchio, leggibile su computer, su telefono e in tema scuro. Struttura: se c'è \
+un'immagine forte aprila a tutta larghezza (width=\"100%\"); poi un titolo <h1> breve e incisivo (font-size \
+28–32px); un paragrafo d'apertura di due o tre righe che dice subito il vantaggio per chi legge; i contenuti \
+divisi in blocchi brevi con sottotitoli <h2>, elenchi per i punti chiave e colonne <div data-columns=\"2\"> per \
+affiancare immagine e testo; il messaggio o l'offerta principale in una <section> con sfondo tenue, padding \
+24–32px e border-radius 12–16px; un solo pulsante evidente per l'azione principale con verbo concreto, \
+ripetuto in fondo solo se l'email è lunga; chiusura cordiale e firma. Palette di due colori coerente con le \
+immagini e con il tema, sempre ad alto contrasto; testo 16–17px con line-height 1.6. Frasi corte e concrete, \
+tono cortese e caldo, niente gergo da spam. Ogni immagine con alt descrittivo e accompagnata da testo: \
+l'email deve funzionare anche a immagini spente.";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Sender {
@@ -1062,17 +1074,20 @@ pub(crate) async fn plan_campaign(
     let writing = match message {
         Some(message) => format!(
             "Il messaggio da mandare è già scritto, qui sotto tra le righe ---. Non riscriverlo: \
-             tieni parole, tono, link e firma così come sono. Trasformalo in block HTML ordinato \
-             (un titolo solo se aiuta, paragrafi, un pulsante per il link principale) e correggi \
-             solo refusi evidenti. Se è già HTML, portalo nel vocabolario ammesso. Se manca \
-             l'oggetto, scrivine uno breve e concreto.\n---\n{message}\n---"
+             tieni parole, tono, link e firma così come sono e correggi solo refusi evidenti. \
+             Tieni tutte le immagini <img src=\"cid:…\">, con lo stesso src e nello stesso ordine \
+             rispetto al testo. Impaginalo in block HTML seguendo la guida di design qui sotto: \
+             puoi aggiungere titoli, sezioni colorate, colonne e un pulsante per il link principale. \
+             Se è già HTML, portalo nel vocabolario ammesso. Se manca l'oggetto, scrivine uno breve \
+             e concreto.\n{design}\n---\n{message}\n---",
+            design = DESIGN_GUIDE
         ),
         None => format!(
             "Poi scrivi una prima bozza in italiano, cortese e breve, firmata «{signature}», \
-             curata nell'aspetto ma sobria: per esempio un titolo, qualche paragrafo e, se la \
-             richiesta dà un link, un pulsante. Niente immagini e niente link inventati. Se la \
-             richiesta non dice cosa comunicare, scrivi una presentazione generica che l'utente \
-             completerà."
+             seguendo la guida di design qui sotto. Niente immagini e niente link inventati: se la \
+             richiesta dà un link, usalo per il pulsante. Se la richiesta non dice cosa comunicare, \
+             scrivi una presentazione generica che l'utente completerà.\n{design}",
+            design = DESIGN_GUIDE
         ),
     };
     let listing: String = taxonomy
@@ -1137,6 +1152,8 @@ pub(crate) struct RevisionInput {
     instruction: String,
     #[serde(default)]
     problems: Vec<String>,
+    #[serde(default)]
+    polish: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1175,9 +1192,11 @@ pub(crate) fn parse_revision(answer: &Value, input: &RevisionInput) -> Revision 
 pub(crate) fn revision_prompt(input: &RevisionInput) -> String {
     let mut tasks = String::new();
     if !input.problems.is_empty() {
-        tasks.push_str(
-            "Il controllo antispam di Nightmail ha segnalato questi problemi nel testo:\n",
-        );
+        tasks.push_str(if input.polish {
+            "Il controllo di Nightmail e le anteprime nei programmi di posta segnalano:\n"
+        } else {
+            "Il controllo antispam di Nightmail ha segnalato questi problemi nel testo:\n"
+        });
         for problem in &input.problems {
             tasks.push_str(&format!("- {problem}\n"));
         }
@@ -1198,12 +1217,27 @@ pub(crate) fn revision_prompt(input: &RevisionInput) -> String {
     } else {
         format!("Immagini caricate che puoi usare con il loro src:\n{images}")
     };
-    format!(
-        "Email attuale.\nOggetto: {subject}\nFrase di anteprima: {preview}\nHTML:\n{html}\n\n{images}\n\n{tasks}\n\
-         Correggi l'email di conseguenza cambiando solo quello che serve. Mantieni il senso, il tono \
+    let goal = if input.polish {
+        format!(
+            "Migliora l'email in modo deciso, non a ritocchi: deve diventare molto più bella ed \
+             efficace e prendere il voto più alto possibile da Nightmail. Risolvi tutti i punti \
+             segnalati. Puoi rifare struttura e impaginazione, migliorare oggetto e frase di \
+             anteprima e riscrivere le frasi per renderle più chiare, calde e convincenti. Tieni \
+             tutte le immagini con il loro src, tutti i link, la firma e le informazioni vere. \
+             Mantieni la lingua italiana. Non inventare fatti, date, prezzi o link. Niente \
+             maiuscole gridate, niente punti esclamativi multipli, niente parole da spam. Le \
+             immagini da sole non bastano: serve sempre abbastanza testo.\n{DESIGN_GUIDE}"
+        )
+    } else {
+        "Correggi l'email di conseguenza cambiando solo quello che serve. Mantieni il senso, il tono \
          cortese, la firma e la lingua italiana. Non inventare fatti, date, prezzi o link. Niente \
          maiuscole gridate, niente punti esclamativi multipli. Le immagini da sole non bastano: serve \
-         sempre abbastanza testo.\n{guide}\nRispondi {{\"subject\": \"oggetto\", \
+         sempre abbastanza testo."
+            .to_owned()
+    };
+    format!(
+        "Email attuale.\nOggetto: {subject}\nFrase di anteprima: {preview}\nHTML:\n{html}\n\n{images}\n\n{tasks}\n\
+         {goal}\n{guide}\nRispondi {{\"subject\": \"oggetto\", \
          \"previewText\": \"frase di anteprima\", \"html\": \"block HTML completo\", \"changes\": [\"cosa \
          hai cambiato, in una frase semplice per una persona non tecnica\"]}}.",
         subject = input.subject,
@@ -1219,7 +1253,7 @@ pub(crate) async fn revise_email_campaign(
     ai_model: Option<String>,
     ai_effort: Option<String>,
 ) -> Result<Revision, String> {
-    if input.problems.is_empty() && input.instruction.trim().is_empty() {
+    if !input.polish && input.problems.is_empty() && input.instruction.trim().is_empty() {
         return Err("Scrivi cosa vuoi cambiare.".to_owned());
     }
     let provider = OpenCodeProvider::new(
@@ -1647,7 +1681,6 @@ pub(crate) async fn upload_email_image(
     app: tauri::AppHandle,
     path: String,
 ) -> Result<UploadedImage, String> {
-    use base64::Engine;
     let path = std::path::PathBuf::from(path);
     let content_type =
         image_type(&path).ok_or("Usa un'immagine PNG, JPG, GIF o WebP.".to_owned())?;
@@ -1663,12 +1696,198 @@ pub(crate) async fn upload_email_image(
         .and_then(|name| name.to_str())
         .unwrap_or("immagine")
         .to_owned();
+    let (nightmail, _) = client(&app).await?;
+    upload_image_bytes(&nightmail, name, content_type, &bytes).await
+}
+
+pub(crate) fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.len() > 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn image_extension(content_type: &str) -> &'static str {
+    match content_type {
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "jpg",
+    }
+}
+
+pub(crate) fn decode_data_image(src: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let (head, data) = src.strip_prefix("data:")?.split_once(',')?;
+    if !head.ends_with(";base64") {
+        return None;
+    }
+    let cleaned: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .ok()
+}
+
+pub(crate) fn unescape_attr(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+async fn download_image(url: &str) -> Result<Vec<u8>, String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("Indirizzo dell'immagine non valido.".to_owned());
+    }
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent("Mozilla/5.0 (Macintosh) DatabaseContatti/1.0")
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = http
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| "Immagine non scaricabile.".to_owned())?;
+    if response
+        .content_length()
+        .is_some_and(|size| size > IMAGE_LIMIT_BYTES)
+    {
+        return Err("L'immagine è troppo grande: al massimo 8 MB.".to_owned());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| "Immagine non scaricabile.".to_owned())?;
+    if bytes.len() as u64 > IMAGE_LIMIT_BYTES {
+        return Err("L'immagine è troppo grande: al massimo 8 MB.".to_owned());
+    }
+    Ok(bytes.to_vec())
+}
+
+async fn image_source_bytes(src: &str) -> Result<(Vec<u8>, &'static str), String> {
+    let bytes = match decode_data_image(src) {
+        Some(bytes) => bytes,
+        None => download_image(src).await?,
+    };
+    if bytes.len() as u64 > IMAGE_LIMIT_BYTES {
+        return Err("L'immagine è troppo grande: al massimo 8 MB.".to_owned());
+    }
+    let content_type = sniff_image(&bytes).ok_or("Usa un'immagine PNG, JPG, GIF o WebP.")?;
+    Ok((bytes, content_type))
+}
+
+#[tauri::command]
+pub(crate) async fn fetch_email_image(url: String) -> Result<String, String> {
+    use base64::Engine;
+    let (bytes, content_type) = image_source_bytes(&unescape_attr(url.trim())).await?;
+    Ok(format!(
+        "data:{content_type};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    ))
+}
+
+static IMG_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?is)<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>"#)
+        .expect("valid img regex")
+});
+
+pub(crate) fn image_sources(html: &str) -> Vec<String> {
+    let mut sources: Vec<String> = Vec::new();
+    for captures in IMG_TAG.captures_iter(html) {
+        let src = captures
+            .get(1)
+            .or_else(|| captures.get(2))
+            .map_or("", |value| value.as_str())
+            .to_owned();
+        if !src.is_empty() && !src.starts_with("cid:") && !sources.contains(&src) {
+            sources.push(src);
+        }
+    }
+    sources
+}
+
+pub(crate) fn swap_image_sources(html: &str, swapped: &BTreeMap<String, String>) -> String {
+    IMG_TAG
+        .replace_all(html, |captures: &regex::Captures| {
+            let tag = &captures[0];
+            let src = captures
+                .get(1)
+                .or_else(|| captures.get(2))
+                .map_or("", |value| value.as_str());
+            if src.starts_with("cid:") {
+                return tag.to_owned();
+            }
+            match swapped.get(src) {
+                Some(cid) => tag.replacen(src, cid, 1),
+                None => String::new(),
+            }
+        })
+        .into_owned()
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImportedImages {
+    html: String,
+    images: Vec<UploadedImage>,
+    dropped: usize,
+}
+
+#[tauri::command]
+pub(crate) async fn import_email_images(
+    app: tauri::AppHandle,
+    html: String,
+) -> Result<ImportedImages, String> {
+    let sources = image_sources(&html);
+    if sources.is_empty() {
+        return Ok(ImportedImages {
+            html,
+            images: Vec::new(),
+            dropped: 0,
+        });
+    }
+    let (nightmail, _) = client(&app).await?;
+    let mut swapped = BTreeMap::new();
+    let mut images = Vec::new();
+    for (index, src) in sources.iter().enumerate() {
+        let Ok((bytes, content_type)) = image_source_bytes(&unescape_attr(src)).await else {
+            continue;
+        };
+        let name = format!("immagine-{}.{}", index + 1, image_extension(content_type));
+        let image = upload_image_bytes(&nightmail, name, content_type, &bytes).await?;
+        swapped.insert(src.clone(), image.src.clone());
+        images.push(image);
+    }
+    Ok(ImportedImages {
+        html: swap_image_sources(&html, &swapped),
+        dropped: sources.len() - images.len(),
+        images,
+    })
+}
+
+async fn upload_image_bytes(
+    nightmail: &Nightmail,
+    name: String,
+    content_type: &str,
+    bytes: &[u8],
+) -> Result<UploadedImage, String> {
+    use base64::Engine;
     let content_id = format!("img-{}", uuid::Uuid::now_v7().simple());
     let data_url = format!(
         "data:{content_type};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(&bytes)
+        base64::engine::general_purpose::STANDARD.encode(bytes)
     );
-    let (nightmail, _) = client(&app).await?;
     let uploaded = nightmail
         .post(
             "/v1/attachments",
@@ -1677,7 +1896,7 @@ pub(crate) async fn upload_email_image(
                 "contentType": content_type,
                 "disposition": "inline",
                 "contentId": content_id,
-                "content": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                "content": base64::engine::general_purpose::STANDARD.encode(bytes),
             }),
         )
         .await?;
@@ -2808,6 +3027,7 @@ mod live_tests {
             images: Vec::new(),
             instruction: "Rendila più bella, con colori eleganti e un pulsante".to_owned(),
             problems: Vec::new(),
+            polish: false,
         };
         let provider = OpenCodeProvider::new(&model, None, MODEL_TIMEOUT).expect("IA");
         let answer = complete_with_retry_detailed(
@@ -3196,6 +3416,81 @@ mod tests {
         assert!(!is_content_error("Nightmail non raggiungibile"));
     }
 
+    #[tokio::test]
+    #[ignore = "scarica un'immagine pubblica da internet"]
+    async fn pasted_remote_image_becomes_inline_data() {
+        let data = fetch_email_image(
+            "https://www.google.com/images/branding/googlelogo/2x/googlelogo_color_272x92dp.png"
+                .to_owned(),
+        )
+        .await
+        .expect("immagine");
+        assert!(data.starts_with("data:image/png;base64,"));
+        assert!(
+            fetch_email_image("https://example.com/".to_owned())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn polish_asks_for_a_real_redesign() {
+        let input = RevisionInput {
+            subject: "Oggetto".to_owned(),
+            preview_text: String::new(),
+            html: "<p>Testo</p>".to_owned(),
+            images: Vec::new(),
+            instruction: String::new(),
+            problems: vec!["Outlook does not support border-radius".to_owned()],
+            polish: true,
+        };
+        let prompt = revision_prompt(&input);
+        assert!(prompt.contains("in modo deciso"));
+        assert!(prompt.contains(DESIGN_GUIDE));
+        assert!(prompt.contains("anteprime nei programmi di posta"));
+        assert!(prompt.contains("border-radius"));
+    }
+
+    #[test]
+    fn pasted_images_are_found_and_swapped() {
+        let html = r#"<p>a</p><img alt="x" src="https://lh7.googleusercontent.com/a?b=1&amp;c=2"><img src='data:image/png;base64,iVBO'><img src="cid:img-9"><img src="https://bad.example/x.png">"#;
+        let sources = image_sources(html);
+        assert_eq!(
+            sources,
+            vec![
+                "https://lh7.googleusercontent.com/a?b=1&amp;c=2".to_owned(),
+                "data:image/png;base64,iVBO".to_owned(),
+                "https://bad.example/x.png".to_owned(),
+            ]
+        );
+        assert_eq!(
+            unescape_attr(&sources[0]),
+            "https://lh7.googleusercontent.com/a?b=1&c=2"
+        );
+        let swapped = BTreeMap::from([
+            (sources[0].clone(), "cid:img-1".to_owned()),
+            (sources[1].clone(), "cid:img-2".to_owned()),
+        ]);
+        assert_eq!(
+            swap_image_sources(html, &swapped),
+            r#"<p>a</p><img alt="x" src="cid:img-1"><img src='cid:img-2'><img src="cid:img-9">"#
+        );
+    }
+
+    #[test]
+    fn image_bytes_are_recognised() {
+        assert_eq!(sniff_image(&[0x89, b'P', b'N', b'G', 0]), Some("image/png"));
+        assert_eq!(sniff_image(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(sniff_image(b"GIF89a"), Some("image/gif"));
+        assert_eq!(sniff_image(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(sniff_image(b"<svg"), None);
+        assert_eq!(
+            decode_data_image("data:image/png;base64,iVBO Rw=="),
+            Some(vec![0x89, 0x50, 0x4E, 0x47])
+        );
+        assert_eq!(decode_data_image("data:image/svg+xml,<svg/>"), None);
+    }
+
     #[test]
     fn revision_keeps_old_fields_when_missing() {
         let input = RevisionInput {
@@ -3208,6 +3503,7 @@ mod tests {
             }],
             instruction: "più breve".to_owned(),
             problems: vec!["Spammy wording".to_owned()],
+            polish: false,
         };
         let prompt = revision_prompt(&input);
         assert!(prompt.contains("cid:img-1"));

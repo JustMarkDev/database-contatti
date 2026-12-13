@@ -974,6 +974,8 @@ pub fn run() {
             email_campaigns::revise_email_campaign,
             email_campaigns::load_email_draft,
             email_campaigns::upload_email_image,
+            email_campaigns::fetch_email_image,
+            email_campaigns::import_email_images,
             email_campaigns::attach_email_audience,
             email_campaigns::discard_email_draft,
             email_campaigns::get_sender_status,

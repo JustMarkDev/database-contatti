@@ -39,10 +39,21 @@ const plan = {
   summary: "Parrocchie",
 };
 
+const finding = {
+  ruleId: "spam-words",
+  severity: "warning",
+  title: "Parole da spam",
+  fix: "Togli «gratis»",
+  area: "Testo",
+  fixable: true,
+  hint: "Remove spammy wording",
+};
+
 function backend({
   withSender = true,
   checkError = null,
-}: { withSender?: boolean; checkError?: string | null } = {}) {
+  findings = [],
+}: { withSender?: boolean; checkError?: string | null; findings?: (typeof finding)[] } = {}) {
   invoke.mockImplementation(async (command: string) => {
     switch (command) {
       case "get_email_setup":
@@ -76,10 +87,29 @@ function backend({
           html: "<p>Ciao</p>",
           text: "Ciao",
           checkError,
-          check: checkError ? null : { score: 92, grade: "A", categories: [], findings: [] },
+          check: checkError
+            ? null
+            : {
+                score: 92,
+                grade: "A",
+                categories: [{ id: "content", label: "Contenuto", score: 70, weight: 30 }],
+                findings,
+              },
         };
       case "preview_email_clients":
-        return [];
+        return [
+          {
+            client: "outlook-web",
+            label: "Outlook",
+            mobile: false,
+            html: "<p>Ciao</p>",
+            severity: "warning",
+            notes: ["Angoli squadrati"],
+            hints: ["Outlook does not support border-radius"],
+          },
+        ];
+      case "revise_email_campaign":
+        return { subject: "Nuovo", previewText: "Anteprima", html: "<p>Meglio</p>", changes: [] };
       default:
         return null;
     }
@@ -121,6 +151,39 @@ describe("EmailPage", () => {
     await prepare();
     expect(await screen.findByText("Manca il mittente: scegli chi firma le email.")).toBeVisible();
     expect(screen.getByRole("img", { name: "Voto non disponibile" })).toBeVisible();
+  });
+
+  it("improves everything with a single Migliora button", async () => {
+    backend({ findings: [{ ...finding, severity: "info", fixable: false }] });
+    render(<EmailPage active onContactsChanged={() => undefined} />);
+    await prepare();
+    await screen.findByText("Pronta da inviare.");
+    expect(screen.queryByRole("button", { name: /Sistema con/ })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Vista")).not.toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "Schermo" })).toBeVisible();
+    expect(screen.getByRole("radiogroup", { name: "Tema" })).toBeVisible();
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("preview_email_clients", {
+        campaignId: "c1",
+        dark: false,
+      }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Migliora" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "revise_email_campaign",
+        expect.objectContaining({
+          input: expect.objectContaining({
+            polish: true,
+            problems: expect.arrayContaining([
+              "Parole da spam: Remove spammy wording",
+              "Voce «Contenuto» del voto: 70/100, da alzare",
+              "Outlook does not support border-radius",
+            ]),
+          }),
+        }),
+      ),
+    );
   });
 
   it("keeps the email open when switching page and back", async () => {

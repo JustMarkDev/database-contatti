@@ -1,9 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type ReactNode,
+} from "react";
 import {
   attachEmailAudience,
   controlEmailCampaign,
   discardEmailDraft,
+  fetchEmailImage,
   getEmailSetup,
+  importEmailImages,
   getSenderStatus,
   launchEmailCampaign,
   listEmailCampaigns,
@@ -24,12 +34,12 @@ import {
   forgetAudience,
   hasAnyFilter,
   loadSession,
-  looksPasted,
   planRequest,
   recallAudience,
   rememberAudience,
   saveSession,
 } from "../features/emailSession";
+import { cleanPastedHtml, needsRichMessage } from "../features/pasteHtml";
 import { CheckDetails, EmailPreview, gradeTone } from "../components/EmailPreview";
 import { Icon } from "../components/Icon";
 import { Badge } from "../components/ui/badge";
@@ -469,16 +479,167 @@ function PostalAddressFix({
   );
 }
 
+function readDataUrl(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () =>
+      typeof reader.result === "string" ? resolve(reader.result) : reject(reader.error);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+function insertHtml(editor: HTMLElement, html: string) {
+  editor.focus();
+  const inserted =
+    typeof document.execCommand === "function" && document.execCommand("insertHTML", false, html);
+  if (!inserted) editor.insertAdjacentHTML("beforeend", html);
+}
+
+function MessageEditor({
+  onChange,
+  onLoading,
+}: {
+  onChange: (message: { text: string; html: string }) => void;
+  onLoading: (count: number) => void;
+}) {
+  const editor = useRef<HTMLDivElement>(null);
+  const loading = useRef(0);
+  const [empty, setEmpty] = useState(true);
+
+  const sync = useCallback(() => {
+    const node = editor.current;
+    if (!node) return;
+    const text = node.textContent ?? "";
+    const hasImage = node.querySelector("img") !== null;
+    setEmpty(!text.trim() && !hasImage);
+    onChange({ text, html: node.innerHTML });
+  }, [onChange]);
+
+  const track = useCallback(
+    (delta: number) => {
+      loading.current += delta;
+      onLoading(loading.current);
+    },
+    [onLoading],
+  );
+
+  const resolveRemote = useCallback(() => {
+    const node = editor.current;
+    if (!node) return;
+    const remote = Array.from(node.querySelectorAll<HTMLImageElement>("img")).filter((image) =>
+      /^https?:\/\//i.test(image.getAttribute("src") ?? ""),
+    );
+    let failed = 0;
+    let left = remote.length;
+    for (const image of remote) {
+      const url = image.getAttribute("src") ?? "";
+      image.removeAttribute("src");
+      image.dataset.loading = "true";
+      track(1);
+      fetchEmailImage(url)
+        .then((data) => {
+          image.src = data;
+          delete image.dataset.loading;
+        })
+        .catch(() => {
+          image.remove();
+          failed += 1;
+        })
+        .finally(() => {
+          track(-1);
+          left -= 1;
+          sync();
+          if (left === 0 && failed > 0) {
+            toast.error(
+              failed === 1
+                ? "Un'immagine non si è potuta copiare: aggiungila dopo con «Immagine»."
+                : `${failed} immagini non si sono potute copiare: aggiungile dopo con «Immagine».`,
+            );
+          }
+        });
+    }
+  }, [sync, track]);
+
+  function paste(event: ReactClipboardEvent<HTMLDivElement>) {
+    const node = editor.current;
+    if (!node) return;
+    const html = event.clipboardData.getData("text/html");
+    const files = Array.from(event.clipboardData.files).filter((file) =>
+      file.type.startsWith("image/"),
+    );
+    if (html.trim()) {
+      event.preventDefault();
+      insertHtml(node, cleanPastedHtml(html));
+      resolveRemote();
+      sync();
+      return;
+    }
+    if (files.length) {
+      event.preventDefault();
+      track(files.length);
+      for (const file of files) {
+        readDataUrl(file)
+          .then((data) => insertHtml(node, `<img src="${data}" alt="">`))
+          .catch(() => toast.error("Immagine non leggibile."))
+          .finally(() => {
+            track(-1);
+            sync();
+          });
+      }
+      return;
+    }
+    const text = event.clipboardData.getData("text/plain");
+    if (text) {
+      event.preventDefault();
+      if (
+        typeof document.execCommand !== "function" ||
+        !document.execCommand("insertText", false, text)
+      ) {
+        node.append(text);
+      }
+      sync();
+    }
+  }
+
+  return (
+    <div
+      ref={editor}
+      role="textbox"
+      aria-multiline="true"
+      aria-label="Cosa vuoi dire"
+      tabIndex={0}
+      contentEditable
+      suppressContentEditableWarning
+      className="native-textarea email-start-message"
+      data-empty={empty}
+      data-placeholder="Due righe sull'idea, oppure incolla l'email già pronta, anche da Google Docs con le immagini."
+      onInput={sync}
+      onPaste={paste}
+    />
+  );
+}
+
 function StartForm({
   busy,
   onPrepare,
 }: {
   busy: boolean;
-  onPrepare: (who: string, what: string) => void;
+  onPrepare: (who: string, message: string) => void;
 }) {
   const [who, setWho] = useState("");
-  const [what, setWhat] = useState("");
-  const pasted = looksPasted(what);
+  const [message, setMessage] = useState({ text: "", html: "" });
+  const [loading, setLoading] = useState(0);
+  const rich = needsRichMessage(message.text, message.html);
+  const images = (message.html.match(/<img\b/gi) ?? []).length;
+  const ready = Boolean(message.text.trim()) || images > 0;
+  const note = loading
+    ? "Copio le immagini…"
+    : images
+      ? `${images === 1 ? "1 immagine" : `${images} immagini`} incluse. L'IA impagina senza cambiare le parole.`
+      : rich
+        ? "Testo incollato: l'IA lo impagina senza cambiare le parole."
+        : "";
   return (
     <Card className="island-section">
       <CardHeader className="section-heading">
@@ -489,7 +650,7 @@ function StartForm({
           className="email-start"
           onSubmit={(event) => {
             event.preventDefault();
-            onPrepare(who, what);
+            onPrepare(who, rich ? cleanPastedHtml(message.html) : message.text.trim());
           }}
         >
           <Field label="A chi?">
@@ -501,20 +662,13 @@ function StartForm({
             />
           </Field>
           <Field label="Cosa vuoi dire?">
-            <textarea
-              aria-label="Cosa vuoi dire"
-              className="native-textarea email-start-message"
-              rows={5}
-              value={what}
-              onChange={(event) => setWhat(event.target.value)}
-              placeholder="Due righe sull'idea, oppure incolla l'email già pronta."
-            />
+            <MessageEditor onChange={setMessage} onLoading={setLoading} />
           </Field>
           <div className="email-start-foot">
             <span className="settings-note" aria-live="polite">
-              {pasted ? "Testo incollato: l'IA lo impagina senza cambiare le parole." : ""}
+              {note}
             </span>
-            <Button type="submit" disabled={!who.trim() || !what.trim() || busy}>
+            <Button type="submit" disabled={!who.trim() || !ready || busy || loading > 0}>
               <Icon name="sparkle" size={16} className="size-4" />
               {busy ? "Preparo l'email…" : "Prepara l'email"}
             </Button>
@@ -548,7 +702,12 @@ function Composer({
   const [images, setImages] = useState<EmailImage[]>(initial?.images ?? []);
   const [preview, setPreview] = useState<AudiencePreview | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [ai, setAi] = useState<{ changes: string[]; before: EmailContent } | null>(null);
+  const [ai, setAi] = useState<{
+    changes: string[];
+    before: EmailContent;
+    scoreBefore: number | null;
+  } | null>(null);
+  const [clientHints, setClientHints] = useState<string[]>([]);
   const [aiBusy, setAiBusy] = useState<string | null>(null);
   const [ask, setAsk] = useState("");
   const [audienceAsk, setAudienceAsk] = useState("");
@@ -597,8 +756,9 @@ function Composer({
     return () => window.clearTimeout(timer);
   }, [audience, active]);
 
+  const currentScore = nightmail.review?.check?.score ?? null;
   const revise = useCallback(
-    async (instruction: string, problems: string[], label: string) => {
+    async (instruction: string, problems: string[], label: string, polish = false) => {
       if (!content) return false;
       setAiBusy(label);
       try {
@@ -609,6 +769,7 @@ function Composer({
           images: images.map(({ src, name }) => ({ src, name })),
           instruction,
           problems,
+          polish,
         });
         const next = {
           ...content,
@@ -617,7 +778,11 @@ function Composer({
           html: revision.html,
         };
         if (!sameContent(next, content)) {
-          setAi({ changes: revision.changes, before: content });
+          setAi((current) => ({
+            changes: revision.changes,
+            before: content,
+            scoreBefore: current?.scoreBefore ?? currentScore,
+          }));
           setContent(next);
         }
         return true;
@@ -628,7 +793,7 @@ function Composer({
         setAiBusy(null);
       }
     },
-    [content, images],
+    [content, images, currentScore],
   );
 
   const fixable = useMemo(
@@ -708,12 +873,27 @@ function Composer({
   async function prepare(who: string, what: string) {
     setBusy("plan");
     try {
-      const { request, message } = planRequest(who, what);
+      let body = what;
+      let pasted: EmailImage[] = [];
+      if (/<img\b/i.test(what)) {
+        const imported = await importEmailImages(what);
+        body = imported.html;
+        pasted = imported.images;
+        if (imported.dropped > 0) {
+          toast.error(
+            imported.dropped === 1
+              ? "Un'immagine non si è potuta caricare."
+              : `${imported.dropped} immagini non si sono potute caricare.`,
+          );
+        }
+      }
+      const { request, message } = planRequest(who, body);
       const next = await planEmailCampaign(request, message);
       nightmail.adopt(null);
       setPreview(null);
       setReady(null);
       setAi(null);
+      setImages(pasted);
       setPlan(next);
       autoFix.current = 2;
       setContent({
@@ -753,6 +933,24 @@ function Composer({
     setContent((current) => current && { ...current, ...patch });
   }
 
+  async function improve() {
+    const check = nightmail.review?.check;
+    const notes = [
+      ...(nightmail.contentError ? [nightmail.contentError] : []),
+      ...(check?.findings
+        .filter((finding) => finding.ruleId !== "postal-address")
+        .map((finding) => `${finding.title}: ${finding.hint || finding.fix}`) ?? []),
+      ...(check?.categories
+        .filter((category) => category.score < 90)
+        .map((category) => `Voce «${category.label}» del voto: ${category.score}/100, da alzare`) ??
+        []),
+      ...clientHints,
+    ];
+    autoFix.current = 1;
+    setAi(null);
+    await revise("", [...new Set(notes)], "Miglioro l'email…", true);
+  }
+
   async function askAi(instruction: string) {
     if (!instruction.trim()) return;
     autoFix.current = 2;
@@ -780,7 +978,7 @@ function Composer({
         instruction: `Inserisci l'immagine «${image.name}» (src="${image.src}") nel punto più adatto, a tutta larghezza, con un testo alternativo descrittivo.`,
         problems: [],
       });
-      setAi({ changes: revision.changes, before: content });
+      setAi({ changes: revision.changes, before: content, scoreBefore: currentScore });
       setContent({
         ...content,
         subject: revision.subject,
@@ -897,9 +1095,12 @@ function Composer({
           : blockers.length > 0
             ? { tone: "bad", text: blockers.map((finding) => finding.title).join(". ") }
             : fixable.length > 0
-              ? { tone: "warn", text: "C'è qualcosa da sistemare nel testo." }
+              ? { tone: "warn", text: "Si può migliorare." }
               : { tone: "good", text: "Pronta da inviare." };
-  const canFix = !working && (fixable.length > 0 || Boolean(nightmail.contentError));
+  const scoreChange =
+    ai && ai.scoreBefore !== null && check && !working && check.score !== ai.scoreBefore
+      ? { from: ai.scoreBefore, to: check.score }
+      : null;
   const locked = busy === "attach" || busy === "launch";
   const filtered = hasAnyFilter(plan.audience);
   const total = ready?.eligible ?? preview?.total ?? 0;
@@ -927,18 +1128,7 @@ function Composer({
           review={review}
           busy={working}
           error={problem}
-          onFixClients={
-            working
-              ? null
-              : (hints) => {
-                  autoFix.current = 2;
-                  void revise(
-                    "Make the email display well in every listed mail client.",
-                    hints,
-                    "Sistemo l'email per tutti i programmi…",
-                  );
-                }
-          }
+          onClientHints={setClientHints}
         />
         <div className="email-assistant">
           <section className="email-block" aria-label="Destinatari">
@@ -1023,25 +1213,14 @@ function Composer({
               <span className="email-verdict-dot" aria-hidden />
               {verdict.text}
             </p>
-            {canFix && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  autoFix.current = 0;
-                  void revise(
-                    "",
-                    nightmail.contentError
-                      ? [nightmail.contentError]
-                      : fixable.map((finding) => finding.hint),
-                    "Sistemo il testo…",
-                  );
-                }}
-              >
-                <Icon name="sparkle" size={14} className="size-3.5" />
-                Sistema con l'IA
-              </Button>
-            )}
+            <Button
+              className="email-improve"
+              onClick={() => void improve()}
+              disabled={working || !nightmail.draftId}
+            >
+              <Icon name="sparkle" size={16} className="size-4" />
+              {aiBusy === "Miglioro l'email…" ? "Miglioro…" : "Migliora"}
+            </Button>
             {check?.findings.some((finding) => finding.ruleId === "postal-address") && (
               <PostalAddressFix
                 setup={setup}
@@ -1051,7 +1230,11 @@ function Composer({
             )}
             {ai && (
               <div className="email-ai-changes">
-                <span>L'IA ha modificato l'email.</span>
+                <span>
+                  {scoreChange
+                    ? `Voto da ${scoreChange.from} a ${scoreChange.to}.`
+                    : "L'IA ha modificato l'email."}
+                </span>
                 <button
                   type="button"
                   className="email-link"

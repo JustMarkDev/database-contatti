@@ -36,6 +36,7 @@ export const reviseEmailCampaign = (input: {
   images: { src: string; name: string }[];
   instruction: string;
   problems: string[];
+  polish?: boolean;
 }) => invoke<Revision>("revise_email_campaign", { input, ...aiChoice() });
 export const saveEmailDraft = (draft: EmailContent & { id: string | null }) =>
   invoke<DraftState>("save_email_draft", { draft });
@@ -47,6 +48,9 @@ export const previewEmailClients = (campaignId: string, dark: boolean) =>
   invoke<ClientPreview[]>("preview_email_clients", { campaignId, dark });
 export const uploadEmailImage = (path: string) =>
   invoke<EmailImage>("upload_email_image", { path });
+export const fetchEmailImage = (url: string) => invoke<string>("fetch_email_image", { url });
+export const importEmailImages = (html: string) =>
+  invoke<{ html: string; images: EmailImage[]; dropped: number }>("import_email_images", { html });
 export const attachEmailAudience = (campaignId: string, audience: CampaignAudience) =>
   invoke<CampaignSummary>("attach_email_audience", { campaignId, audience });
 export const discardEmailDraft = (campaignId: string) =>
