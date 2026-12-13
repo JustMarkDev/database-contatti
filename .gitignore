@@ -49,3 +49,6 @@ new-emails.diff
 /corpus/
 
 .env
+
+# tear failure recordings
+.tear-failures/

@@ -20,6 +20,7 @@
     "test:js": "vp test run",
     "test:rust": "cargo nextest run --manifest-path src-tauri/Cargo.toml --locked",
     "test:e2e": "bash e2e/ardia/run.sh",
+    "test:tear": "tear test src/features/explorePrefs.tear.ts --runs 200",
     "test:corpus": "cargo test --release --manifest-path src-tauri/Cargo.toml corpus_extraction_matches_committed_baseline -- --ignored --nocapture",
     "test:cascade": "cargo test --release --manifest-path src-tauri/Cargo.toml cascade_snap_luna_live_benchmark -- --ignored --nocapture --test-threads=1",
     "test:snap-tuning": "cargo test --release --manifest-path src-tauri/Cargo.toml snap_tuning_live_benchmark -- --ignored --nocapture --test-threads=1",
@@ -43,6 +44,7 @@
     "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
+    "@anomaly/tear": "^0.3.1",
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/cli": "^2.13.0",
     "@testing-library/jest-dom": "^7.0.1",
