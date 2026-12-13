@@ -24,6 +24,7 @@ import { TooltipProvider } from "./components/ui/tooltip";
 import { Icon, type IconName } from "./components/Icon";
 import { ContactsPage } from "./pages/ContactsPage";
 import { refreshDashboard } from "./api/contacts";
+import { syncEmailSuppressions } from "./api/email";
 import { emptyFilters } from "./features/filters";
 import { resolveWindowChrome, usesMacOverlayTitlebar } from "./lib/windowChrome";
 import { cn } from "./lib/utils";
@@ -37,6 +38,9 @@ const BlacklistPage = lazy(async () => ({
 }));
 const SearchPage = lazy(async () => ({
   default: (await import("./pages/SearchPage")).SearchPage,
+}));
+const EmailPage = lazy(async () => ({
+  default: (await import("./pages/EmailPage")).EmailPage,
 }));
 const SetupPage = lazy(async () => ({
   default: (await import("./pages/SetupPage")).SetupPage,
@@ -54,8 +58,9 @@ type NavItem = { page: Page; label: string; icon: IconName };
 
 const NAV_ITEMS: NavItem[] = [
   { page: "contacts", label: "Contatti", icon: "contacts" },
-  { page: "ai", label: "Classificazione IA", icon: "ai" },
   { page: "search", label: "Cerca contatti", icon: "search" },
+  { page: "email", label: "Invio Email", icon: "mail" },
+  { page: "ai", label: "Classificazione IA", icon: "ai" },
   { page: "sources", label: "Fonti", icon: "folder" },
   { page: "blacklist", label: "Blacklist", icon: "blacklist" },
 ];
@@ -221,6 +226,14 @@ export default function App() {
   const updateBlacklistCount = useCallback((value: number) => setBlacklistCount(value), []);
   const updateReviewCount = useCallback((value: number) => setReviewCount(value), []);
   const reloadContacts = useCallback(() => setDatabaseRefreshKey((value) => value + 1), []);
+  useEffect(() => {
+    syncEmailSuppressions().then(
+      (result) => {
+        if (result?.added) reloadContacts();
+      },
+      () => undefined,
+    );
+  }, [reloadContacts]);
   const updateExport = useCallback((value: ExportReport) => {
     toast.success(`Esportazione completata: ${value.rows_written.toLocaleString("it-IT")} righe`, {
       description: `File salvato in ${value.path}.`,
@@ -314,6 +327,13 @@ export default function App() {
                   onReviewCount={updateReviewCount}
                   sharedDatabaseTotal={databaseTotal}
                 />
+              </Suspense>
+            )}
+            {loadedPages.has("email") && (
+              <Suspense
+                fallback={activePage === "email" ? <PageLoading name="delle email" /> : null}
+              >
+                <EmailPage active={activePage === "email"} onContactsChanged={reloadContacts} />
               </Suspense>
             )}
             {loadedPages.has("blacklist") && (
