@@ -47,3 +47,5 @@ new-emails.diff
 
 # contact corpus moved out of data/
 /corpus/
+
+.env

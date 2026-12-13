@@ -689,4 +689,165 @@ export type ReviewList = {
   reviews: Review[];
   total: number;
 };
-export type Page = "contacts" | "ai" | "blacklist" | "search" | "sources" | "setup" | "settings";
+export type Page =
+  | "contacts"
+  | "ai"
+  | "email"
+  | "blacklist"
+  | "search"
+  | "sources"
+  | "setup"
+  | "settings";
+
+export type EmailSelection = { include: string[]; exclude: string[] };
+
+export type CampaignAudience = {
+  category: EmailSelection;
+  subcategory: EmailSelection;
+  macroarea: EmailSelection;
+  regione: EmailSelection;
+  includeUnknownArea: boolean;
+};
+
+export type EmailSender = { email: string; name: string };
+
+export type EmailSetup = {
+  keyConfigured: boolean;
+  keyFromEnv: boolean;
+  workspaceName: string | null;
+  postalAddress: string | null;
+  domains: { name: string; ready: boolean; sending: string }[];
+  sender: EmailSender | null;
+  ready: boolean;
+  problem: string | null;
+};
+
+export type AudiencePreview = {
+  total: number;
+  unknownArea: number;
+  byArea: { name: string; count: number }[];
+  sample: string[];
+  recentlyMailed: number;
+};
+
+export type CampaignPlan = {
+  audience: CampaignAudience;
+  name: string;
+  subject: string;
+  previewText: string;
+  html: string;
+  summary: string;
+};
+
+export type CampaignSummary = {
+  id: string;
+  name: string;
+  state: string;
+  url: string | null;
+  subject: string | null;
+  recipients: number | null;
+  counts: Record<string, number>;
+  createdAt: string | null;
+  finishAt: string | null;
+  waiting: string | null;
+  pauseReason: string | null;
+  error: string | null;
+  eligible: number | null;
+  skipped: number | null;
+  verdict: string | null;
+  advice: string | null;
+  planDays: number | null;
+  stats: CampaignStats | null;
+  heldBack: number | null;
+  guard: string | null;
+};
+
+export type CampaignStats = {
+  accepted: number;
+  delivered: number;
+  bounced: number;
+  complained: number;
+  opened: number;
+  clicked: number;
+  tracking: boolean;
+  deliveryRate: number | null;
+  bounceRate: number | null;
+  complaintRate: number | null;
+  openRate: number | null;
+  clickRate: number | null;
+};
+
+export type DraftState = {
+  id: string | null;
+  url: string | null;
+  revision: number | null;
+  contentError: string | null;
+};
+
+export type EmailContent = {
+  name: string;
+  subject: string;
+  previewText: string;
+  html: string;
+  attachments: string[];
+};
+
+export type LoadedDraft = EmailContent & { revision: number | null };
+
+export type EmailImage = { attachmentId: string; src: string; name: string };
+
+export type Revision = { subject: string; previewText: string; html: string; changes: string[] };
+
+export type CheckFinding = {
+  ruleId: string;
+  severity: "info" | "warning" | "error";
+  title: string;
+  fix: string;
+  area: string;
+  fixable: boolean;
+  hint: string;
+};
+
+export type ContentCheck = {
+  score: number;
+  grade: string;
+  categories: { id: string; label: string; score: number; weight: number }[];
+  findings: CheckFinding[];
+};
+
+export type DraftReview = {
+  html: string;
+  text: string;
+  check: ContentCheck | null;
+  checkError: string | null;
+};
+
+export type ClientPreview = {
+  client: string;
+  label: string;
+  mobile: boolean;
+  html: string;
+  severity: "error" | "warning" | null;
+  notes: string[];
+  hints: string[];
+};
+
+export type SenderStatus = {
+  warmingUp: boolean;
+  sent: number;
+  needed: number;
+  score: number | null;
+  grade: string | null;
+  estimate: number | null;
+  dailyLimit: number | null;
+  unlimited: boolean;
+  perHour: number | null;
+  standing: string | null;
+  factors: {
+    key: string;
+    label: string;
+    score: number | null;
+    weight: number;
+    measured: boolean;
+  }[];
+};

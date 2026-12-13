@@ -8,6 +8,7 @@ import {
   Delete02Icon,
   Download01Icon,
   FolderOpenIcon,
+  Mail01Icon,
   File01Icon,
   PlusSignIcon,
   ViewIcon,
@@ -22,6 +23,7 @@ import {
 
 export type IconName =
   | "contacts"
+  | "mail"
   | "ai"
   | "blacklist"
   | "collapse"
@@ -42,6 +44,7 @@ export type IconName =
 
 const icons: Record<IconName, IconSvgElement> = {
   contacts: UserMultipleIcon,
+  mail: Mail01Icon,
   ai: AiBrain01Icon,
   blacklist: BanIcon,
   collapse: ArrowLeft01Icon,

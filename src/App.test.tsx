@@ -229,7 +229,7 @@ function defaultInvoke(command: string) {
 }
 
 describe("App orchestration", () => {
-  it("places AI classification directly below contacts in the sidebar", async () => {
+  it("places AI classification right after the email tools in the sidebar", async () => {
     render(<App />);
     await screen.findByText("info@example.it");
 
@@ -238,7 +238,12 @@ describe("App orchestration", () => {
       .getAllByRole("button")
       .map((button) => button.getAttribute("title"));
 
-    expect(sidebarItems.slice(0, 2)).toEqual(["Contatti", "Classificazione IA"]);
+    expect(sidebarItems.slice(0, 4)).toEqual([
+      "Contatti",
+      "Cerca contatti",
+      "Invio Email",
+      "Classificazione IA",
+    ]);
     expect(sidebarItems).not.toContain("Candidati");
     expect(sidebarItems).not.toContain("Impostazioni");
 
@@ -254,7 +259,12 @@ describe("App orchestration", () => {
     const titles = within(navigation)
       .getAllByRole("button")
       .map((button) => button.getAttribute("title"));
-    expect(titles.slice(0, 2)).toEqual(["Contatti", "Classificazione IA"]);
+    expect(titles.slice(0, 4)).toEqual([
+      "Contatti",
+      "Cerca contatti",
+      "Invio Email",
+      "Classificazione IA",
+    ]);
     expect(titles.indexOf("Cerca contatti")).toBeLessThan(titles.indexOf("Blacklist"));
 
     await userEvent.click(screen.getByTitle("Cerca contatti"));

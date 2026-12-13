@@ -786,6 +786,7 @@ pub mod database;
 pub mod database_backup;
 pub mod deterministic_rules;
 mod discovery;
+mod email_campaigns;
 pub mod gazetteer;
 pub mod imports;
 mod lead_ai;
@@ -859,6 +860,7 @@ pub fn run() {
             #[cfg(windows)]
             updater::start(app.handle().clone());
             agent_tasks::start(app.handle().clone());
+            tauri::async_runtime::spawn(email_campaigns::watch_campaigns(app.handle().clone()));
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 if let Err(error) = open_db(&handle) {
@@ -961,6 +963,25 @@ pub fn run() {
             blacklist::remove_blacklist_entry,
             blacklist::clear_blacklist,
             blacklist::get_blacklist_stats,
+            email_campaigns::get_email_setup,
+            email_campaigns::set_nightmail_api_key,
+            email_campaigns::save_email_profile,
+            email_campaigns::preview_campaign_audience,
+            email_campaigns::plan_email_campaign,
+            email_campaigns::save_email_draft,
+            email_campaigns::review_email_draft,
+            email_campaigns::preview_email_clients,
+            email_campaigns::revise_email_campaign,
+            email_campaigns::load_email_draft,
+            email_campaigns::upload_email_image,
+            email_campaigns::attach_email_audience,
+            email_campaigns::discard_email_draft,
+            email_campaigns::get_sender_status,
+            email_campaigns::send_email_campaign_test,
+            email_campaigns::launch_email_campaign,
+            email_campaigns::control_email_campaign,
+            email_campaigns::list_email_campaigns,
+            email_campaigns::sync_email_suppressions,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
