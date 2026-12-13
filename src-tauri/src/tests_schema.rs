@@ -4429,3 +4429,55 @@ fn stale_history_is_pruned_and_ended_runs_drop_unreachable_candidates() {
         .unwrap();
     assert_eq!(redundant, 0);
 }
+
+#[test]
+fn country_names_are_canonical() {
+    use crate::parsing::canonical_country;
+    for (raw, expected) in [
+        ("SVIZZERA", Some("Svizzera")),
+        (" svizzera ", Some("Svizzera")),
+        ("Switzerland", Some("Svizzera")),
+        ("Suisse", Some("Svizzera")),
+        ("CH", Some("Svizzera")),
+        ("ITALIA", Some("Italia")),
+        ("Italy", Some("Italia")),
+        ("SAN MARINO", Some("San Marino")),
+        ("", None),
+        ("  ", None),
+    ] {
+        assert_eq!(canonical_country(raw).as_deref(), expected, "{raw:?}");
+    }
+}
+
+#[test]
+fn country_migration_merges_case_variants() {
+    let db = Connection::open_in_memory().expect("in-memory db");
+    run_ordered_migrations(&db, None).expect("schema");
+    for (id, paese) in [
+        ("a", "SVIZZERA"),
+        ("b", "Svizzera"),
+        ("c", "switzerland"),
+        ("d", "ITALIA"),
+    ] {
+        db.execute(
+            "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,validation_notes,source_file,category,contact_kind,paese,classification_method,classification_confidence,classification_evidence,needs_review)
+             VALUES(?1,?1||'@example.test',?1,'example.test','test','valid','[]','manual.csv','Varie','istituzionale',?2,'source',1,'[]',0)",
+            params![id, paese],
+        )
+        .expect("contact");
+    }
+    db.execute("DELETE FROM schema_migrations WHERE version=83", [])
+        .expect("forget migration");
+    run_ordered_migrations(&db, None).expect("rerun migration");
+    let values: Vec<(String, i64)> = db
+        .prepare("SELECT paese, count(*) FROM contacts GROUP BY paese ORDER BY paese")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        values,
+        vec![("Italia".to_owned(), 1), ("Svizzera".to_owned(), 3)]
+    );
+}

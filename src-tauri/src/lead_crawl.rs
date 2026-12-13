@@ -2237,13 +2237,9 @@ fn directory_leads_from_csv(
         let city = get(Some(city_col)).unwrap_or("");
         let province = get(province_col).unwrap_or("");
         let (comune, provincia, regione) = geography.resolve(city, province, "");
-        let country = get(country_col).unwrap_or("Italia");
-        let paese =
-            if country.eq_ignore_ascii_case("italia") || country.eq_ignore_ascii_case("italy") {
-                "Italia"
-            } else {
-                country
-            };
+        let paese = get(country_col)
+            .and_then(crate::parsing::canonical_country)
+            .unwrap_or_else(|| "Italia".to_owned());
         let context = LeadContext {
             category: Some(category.to_owned()),
             subcategory: Some(subcategory.to_owned()),
@@ -2254,7 +2250,7 @@ fn directory_leads_from_csv(
             website: get(website_col).map(str::to_owned),
             address: get(address_col).map(str::to_owned),
             postal_code: get(cap_col).map(str::to_owned),
-            paese: Some(paese.to_owned()),
+            paese: Some(paese),
             ..LeadContext::default()
         };
         leads.push(LeadAccumulator::from_source(

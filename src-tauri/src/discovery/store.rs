@@ -842,17 +842,21 @@ pub(crate) fn promote_leads_inner(
                 _ => crate::EmailStatus::DomainUnverified,
             },
         };
-        let paese = lead.paese.clone().unwrap_or_else(|| {
-            match lead.regione.as_deref() {
-                Some(value)
-                    if value.eq_ignore_ascii_case("Svizzera") || value.contains("Ticino") =>
-                {
-                    "Svizzera"
+        let paese = lead
+            .paese
+            .as_deref()
+            .and_then(crate::parsing::canonical_country)
+            .unwrap_or_else(|| {
+                match lead.regione.as_deref() {
+                    Some(value)
+                        if value.eq_ignore_ascii_case("Svizzera") || value.contains("Ticino") =>
+                    {
+                        "Svizzera"
+                    }
+                    _ => "Italia",
                 }
-                _ => "Italia",
-            }
-            .to_owned()
-        });
+                .to_owned()
+            });
         let taxonomy_pair = crate::taxonomy::canonical_taxonomy_pair(
             lead.category.as_deref().unwrap_or("Varie"),
             lead.subcategory.as_deref(),

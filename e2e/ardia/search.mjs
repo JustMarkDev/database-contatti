@@ -1,4 +1,4 @@
-const SHELL = "section[aria-label='Cerca lead']";
+const SHELL = "section[aria-label='Cerca contatti']";
 
 function assertEqual(actual, expected, label) {
   if (actual !== expected) {
@@ -18,23 +18,23 @@ async function openPage(label) {
   await page.click(target);
 }
 
-await openPage("Cerca lead");
+await openPage("Cerca contatti");
 await page.wait({ text: "Lead trovati" });
 
-assertEqual((await page.text(`${SHELL} h1`)).trim(), "Cerca lead", "titolo pagina");
+assertEqual((await page.text(`${SHELL} h1`)).trim(), "Cerca contatti", "titolo pagina");
 
 const placeholder = await page.evaluate(
   () =>
     document
       .querySelector(
-        "section[aria-label='Cerca lead'] input[aria-label=\"Messaggio per l'assistente\"]",
+        "section[aria-label='Cerca contatti'] input[aria-label=\"Messaggio per l'assistente\"]",
       )
       ?.getAttribute("placeholder") ?? null,
 );
 assertEqual(placeholder, "Per esempio: pro loco in Lombardia", "messaggio per l'assistente");
 
 const controls = await page.evaluate(() => {
-  const shell = document.querySelector("section[aria-label='Cerca lead']");
+  const shell = document.querySelector("section[aria-label='Cerca contatti']");
   const buttons = [...shell.querySelectorAll("button")].map((button) => button.textContent.trim());
   const manual = shell.querySelector("details.search-manual");
   if (manual) manual.open = true;

@@ -10,17 +10,34 @@ export function gradeTone(grade: string | null | undefined) {
   return "bad";
 }
 
-function Stamp({ check, busy }: { check: ContentCheck | null; busy: boolean }) {
+function Stamp({
+  check,
+  busy,
+  failed,
+}: {
+  check: ContentCheck | null;
+  busy: boolean;
+  failed: boolean;
+}) {
+  const broken = failed && !busy;
   return (
     <div
       className="email-stamp"
-      data-tone={gradeTone(check?.grade)}
-      data-busy={busy}
+      data-tone={broken ? "bad" : gradeTone(check?.grade)}
+      data-busy={busy || (!check && !broken)}
       role="img"
-      aria-label={check ? `Voto Nightmail ${check.grade}, ${check.score} su 100` : "Voto in arrivo"}
+      aria-label={
+        broken
+          ? "Voto non disponibile"
+          : check
+            ? `Voto Nightmail ${check.grade}, ${check.score} su 100`
+            : "Voto in arrivo"
+      }
     >
-      <span className="email-stamp-grade">{check?.grade ?? "…"}</span>
-      <span className="email-stamp-score">{check ? `${check.score}/100` : "Nightmail"}</span>
+      <span className="email-stamp-grade">{broken ? "!" : (check?.grade ?? "…")}</span>
+      <span className="email-stamp-score">
+        {broken ? "senza voto" : check ? `${check.score}/100` : "voto"}
+      </span>
     </div>
   );
 }
@@ -52,75 +69,7 @@ function useClientPreviews(
   return state.key === key ? state : { key, previews: null, failed: false };
 }
 
-function FixButton({
-  hints,
-  onFix,
-}: {
-  hints: string[];
-  onFix: ((hints: string[]) => void) | null;
-}) {
-  if (!onFix || hints.length === 0) return null;
-  return (
-    <button type="button" className="email-compat-fix" onClick={() => onFix(hints)}>
-      Sistema con l'IA
-    </button>
-  );
-}
-
-function CompatLine({
-  previews,
-  failed,
-  selected,
-  onFix,
-}: {
-  previews: ClientPreview[] | null;
-  failed: boolean;
-  selected: ClientPreview | null;
-  onFix: ((hints: string[]) => void) | null;
-}) {
-  if (selected) {
-    return selected.notes.length ? (
-      <div className="email-compat" data-severity={selected.severity ?? "ok"}>
-        <strong>Con {selected.label}:</strong>
-        <ul>
-          {selected.notes.map((note) => (
-            <li key={note}>{note}</li>
-          ))}
-        </ul>
-        <FixButton hints={selected.hints} onFix={onFix} />
-      </div>
-    ) : (
-      <p className="email-compat" data-severity="ok">
-        Con {selected.label} si vede come nell'anteprima.
-      </p>
-    );
-  }
-  if (failed) return null;
-  if (!previews) {
-    return <p className="email-compat">Controllo come appare nei programmi di posta…</p>;
-  }
-  const changed = previews.filter((preview) => preview.notes.length > 0);
-  if (!changed.length) {
-    return (
-      <p className="email-compat" data-severity="ok">
-        Si vede bene in tutti gli {previews.length} programmi di posta provati.
-      </p>
-    );
-  }
-  return (
-    <div
-      className="email-compat"
-      data-severity={changed.some((preview) => preview.severity === "error") ? "error" : "warning"}
-    >
-      <p>
-        Si vede bene in {previews.length - changed.length} programmi su {previews.length}. Qualche
-        dettaglio cambia con {changed.map((preview) => preview.label).join(", ")}: sceglilo in Vista
-        per vedere cosa.
-      </p>
-      <FixButton hints={changed.flatMap((preview) => preview.hints)} onFix={onFix} />
-    </div>
-  );
-}
+const DARK_CLIENT = { computer: "apple-mail-macos", phone: "gmail-android" };
 
 export function EmailPreview({
   draftId,
@@ -130,9 +79,8 @@ export function EmailPreview({
   review,
   busy,
   error,
-  onFixClients,
+  onClientHints,
 }: {
-  onFixClients: ((hints: string[]) => void) | null;
   draftId: string | null;
   senderName: string;
   subject: string;
@@ -140,26 +88,29 @@ export function EmailPreview({
   review: DraftReview | null;
   busy: boolean;
   error: string | null;
+  onClientHints: (hints: string[]) => void;
 }) {
   const [phone, setPhone] = useState(false);
-  const [view, setView] = useState("");
   const [dark, setDark] = useState(false);
   const light = useClientPreviews(draftId, review, false, true);
-  const night = useClientPreviews(draftId, review, true, Boolean(view) && dark);
-  const clients = view && dark ? night : light;
-  const selected = view
-    ? (clients.previews?.find((preview) => preview.client === view) ?? null)
+  const night = useClientPreviews(draftId, review, true, dark);
+  const lightPreviews = light.previews;
+  useEffect(() => {
+    onClientHints(lightPreviews ? lightPreviews.flatMap((preview) => preview.hints) : []);
+  }, [lightPreviews, onClientHints]);
+  const darkView = dark
+    ? (night.previews?.find(
+        (preview) => preview.client === (phone ? DARK_CLIENT.phone : DARK_CLIENT.computer),
+      ) ?? null)
     : null;
-  const html = view ? (selected?.html ?? "") : (review?.html ?? "");
-  const mobile = view ? Boolean(selected?.mobile) : phone;
+  const html = dark ? (darkView?.html ?? "") : (review?.html ?? "");
   const initial = (senderName.trim()[0] ?? "?").toUpperCase();
-  const options = light.previews ?? [];
-  let empty = error ?? (busy ? "Preparo l'anteprima…" : "L'anteprima compare qui.");
-  if (view && !selected)
-    empty = clients.failed ? "Anteprima non disponibile." : "Preparo l'anteprima…";
-  if (view && selected && !selected.html) {
-    empty = `${selected.label} non si può mostrare qui: sotto trovi cosa cambia.`;
-  }
+  const empty =
+    dark && night.failed
+      ? "Anteprima scura non disponibile."
+      : busy || dark
+        ? "Preparo l'anteprima…"
+        : (error ?? "Preparo l'anteprima…");
   return (
     <div className="email-preview">
       <div className="email-inbox-row" aria-label="Come appare nella casella">
@@ -175,7 +126,7 @@ export function EmailPreview({
           <span className="email-inbox-snippet">{previewText}</span>
         </div>
       </div>
-      <div className="email-desk" data-mobile={mobile}>
+      <div className="email-desk" data-mobile={phone} data-dark={dark}>
         <div className="email-sheet">
           {html ? (
             <iframe
@@ -188,51 +139,26 @@ export function EmailPreview({
             <p className="email-sheet-empty">{empty}</p>
           )}
         </div>
-        <Stamp check={review?.check ?? null} busy={busy} />
+        <Stamp check={review?.check ?? null} busy={busy} failed={Boolean(error)} />
       </div>
       <div className="email-view-bar">
-        <label className="email-view-pick">
-          <span>Vista</span>
-          <select value={view} onChange={(event) => setView(event.target.value)}>
-            <option value="">Anteprima</option>
-            {options.map((preview) => (
-              <option key={preview.client} value={preview.client}>
-                {preview.notes.length ? `${preview.label} (cambia qualcosa)` : preview.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        {view ? (
-          <div className="email-segment" role="radiogroup" aria-label="Tema">
-            <button type="button" role="radio" aria-checked={!dark} onClick={() => setDark(false)}>
-              Chiaro
-            </button>
-            <button type="button" role="radio" aria-checked={dark} onClick={() => setDark(true)}>
-              Scuro
-            </button>
-          </div>
-        ) : (
-          <div className="email-segment" role="radiogroup" aria-label="Schermo">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={!phone}
-              onClick={() => setPhone(false)}
-            >
-              Computer
-            </button>
-            <button type="button" role="radio" aria-checked={phone} onClick={() => setPhone(true)}>
-              Telefono
-            </button>
-          </div>
-        )}
+        <div className="email-segment" role="radiogroup" aria-label="Schermo">
+          <button type="button" role="radio" aria-checked={!phone} onClick={() => setPhone(false)}>
+            Computer
+          </button>
+          <button type="button" role="radio" aria-checked={phone} onClick={() => setPhone(true)}>
+            Telefono
+          </button>
+        </div>
+        <div className="email-segment" role="radiogroup" aria-label="Tema">
+          <button type="button" role="radio" aria-checked={!dark} onClick={() => setDark(false)}>
+            Chiaro
+          </button>
+          <button type="button" role="radio" aria-checked={dark} onClick={() => setDark(true)}>
+            Scuro
+          </button>
+        </div>
       </div>
-      <CompatLine
-        previews={light.previews}
-        failed={light.failed}
-        selected={selected}
-        onFix={onFixClients}
-      />
     </div>
   );
 }
