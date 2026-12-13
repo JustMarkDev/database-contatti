@@ -320,6 +320,7 @@ struct ContactList {
 struct SearchRunSummary {
     run_id: String,
     lead_count: i64,
+    new_count: i64,
     page_count: i64,
     pdf_found: i64,
     errors: Vec<String>,

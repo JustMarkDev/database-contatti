@@ -80,11 +80,12 @@ pub(crate) async fn open_context(
     let probe = ContextDev::new(Some(auth), 1, None)?;
     let usage = probe.usage().await.map_err(|error| error.to_string());
     let auth = probe.into_key();
-    let (budget, concurrency) = match usage {
+    let (budget, concurrency, account_limited) = match usage {
         Ok(usage) => {
-            let budget = match (usage.budget(&settings, request_cap), keyless) {
-                (Ok(budget), _) => budget,
-                (Err(_), Some(_)) => 0,
+            let available = (usage.credits_remaining - settings.reserve as i64).max(0) as u64;
+            let (budget, account_limited) = match (usage.budget(&settings, request_cap), keyless) {
+                (Ok(budget), _) => (budget, budget >= available),
+                (Err(_), Some(_)) => (0, true),
                 (Err(problem), None) => return Err(problem),
             };
             let concurrency = match usage.concurrency() {
@@ -98,12 +99,14 @@ pub(crate) async fn open_context(
                 }
                 None => settings.concurrency,
             };
-            (budget, concurrency)
+            (budget, concurrency, account_limited)
         }
-        Err(_) if keyless.is_some() => (0, settings.concurrency),
+        Err(_) if keyless.is_some() => (0, settings.concurrency, false),
         Err(problem) => return Err(problem),
     };
-    let context = ContextDev::new(auth, concurrency, Some(budget))?.with_tags(&all_tags);
+    let context = ContextDev::new(auth, concurrency, Some(budget))?
+        .with_account_limit(account_limited)
+        .with_tags(&all_tags);
     Ok(match keyless {
         Some(quota) => context.with_keyless(quota),
         None => context,
@@ -426,6 +429,7 @@ pub(crate) fn source_statuses_for(db: &Connection) -> Result<Vec<SourceStatus>, 
         .prepare(
             "SELECT category, subcategory, regione, COUNT(*)
              FROM contacts
+             WHERE category IS NOT NULL
              GROUP BY category, subcategory, regione",
         )
         .map_err(|error| error.to_string())?;
@@ -573,7 +577,7 @@ pub(crate) fn coverage_report_for(db: &Connection) -> Result<Vec<CoverageRow>, S
         .prepare(
             "SELECT category, subcategory, COUNT(*),
                     SUM(CASE WHEN regione IS NULL OR trim(regione)='' THEN 1 ELSE 0 END)
-             FROM contacts GROUP BY category, subcategory",
+             FROM contacts WHERE category IS NOT NULL GROUP BY category, subcategory",
         )
         .map_err(|error| error.to_string())?;
     for row in statement
@@ -614,7 +618,7 @@ pub(crate) fn coverage_report_for(db: &Connection) -> Result<Vec<CoverageRow>, S
             "SELECT category, subcategory, COUNT(DISTINCT host),
                     COUNT(DISTINCT CASE WHEN status='pending' THEN host END),
                     COUNT(DISTINCT list_name)
-             FROM search_seeds GROUP BY category, subcategory",
+             FROM search_seeds WHERE category IS NOT NULL GROUP BY category, subcategory",
         )
         .map_err(|error| error.to_string())?;
     for row in statement
@@ -1625,9 +1629,11 @@ pub(crate) async fn crawl_urls(
             "Ricerca fermata: {reason}. I lead trovati finora sono salvati; i siti non letti restano da leggere."
         ));
     }
+    let new_count = run_new_count(&app, &run_id).await;
     Ok(SearchRunSummary {
         run_id,
         lead_count: lead_total,
+        new_count,
         page_count,
         pdf_found,
         errors: ai_stop.into_iter().collect(),
@@ -2059,6 +2065,7 @@ async fn import_directory_csv(
     }
     let label = format!("Elenco: {}", source.name);
     let source_id = source.id.to_owned();
+    let app_for_count = app.clone();
     let (run_id, inserted) = crate::database::blocking(move || {
         let db = open_db(&app)?;
         let run_id = create_run(
@@ -2077,9 +2084,11 @@ async fn import_directory_csv(
         Ok((run_id, inserted))
     })
     .await?;
+    let new_count = run_new_count(&app_for_count, &run_id).await;
     Ok(SearchRunSummary {
         run_id,
         lead_count: inserted as i64,
+        new_count,
         page_count: 1,
         pdf_found: 0,
         errors: Vec::new(),
@@ -2106,6 +2115,7 @@ async fn import_directory_dataset(
     let now = chrono::Utc::now().to_rfc3339();
     let label = format!("Elenco: {}", source.name);
     let source_id = source.id.to_owned();
+    let app_for_count = app.clone();
     let (run_id, inserted) = crate::database::blocking(move || {
         let db = open_db(&app)?;
         let geography = Geography::load(&db)?;
@@ -2132,13 +2142,22 @@ async fn import_directory_dataset(
         Ok((run_id, inserted))
     })
     .await?;
+    let new_count = run_new_count(&app_for_count, &run_id).await;
     Ok(SearchRunSummary {
         run_id,
         lead_count: inserted as i64,
+        new_count,
         page_count: 1,
         pdf_found: 0,
         errors: Vec::new(),
     })
+}
+
+async fn run_new_count(app: &tauri::AppHandle, run_id: &str) -> i64 {
+    let (app, run_id) = (app.clone(), run_id.to_owned());
+    crate::database::blocking(move || crate::discovery::new_lead_count(&*open_db(&app)?, &run_id))
+        .await
+        .unwrap_or(0)
 }
 
 async fn fetch_directory_bytes(url: &str, limit: usize) -> Result<Vec<u8>, String> {
@@ -2825,6 +2844,68 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    #[test]
+    fn lead_crawl_new_leads_exclude_the_library_and_the_blacklist() {
+        let db = crate::test_support::migrated_db();
+        let now = "2026-01-01T00:00:00+00:00";
+        let html = r#"<a href="mailto:nuovo@example.test">a</a>
+            <a href="mailto:libreria@example.test">b</a>
+            <a href="mailto:vietato@example.test">c</a>"#;
+        let pages = [crate::discovery::FetchedPage {
+            url: "https://example.test/contatti".to_owned(),
+            html: html.to_owned(),
+            via: "test",
+        }];
+        let leads: Vec<_> = collect_leads(&pages, now).0.into_values().collect();
+        let run = create_run(
+            &db,
+            &RunRecord {
+                kind: "web",
+                query_text: "prova",
+                source_id: None,
+                seed_count: 1,
+                now,
+            },
+            "running",
+        )
+        .unwrap();
+        assert_eq!(append_leads(&db, &run, leads).unwrap(), 3);
+        db.execute(
+            "INSERT INTO contacts(id,email,email_comparison_key,email_local_part,email_domain,email_tld,status,validation_notes,source_file,category,contact_kind,paese,classification_method,classification_confidence,classification_evidence,needs_review)
+             VALUES('c1','libreria@example.test','libreria@example.test','libreria','example.test','test','valid','[]','manual.csv','Varie','istituzionale','Italia','source',1,'[]',0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO blacklist(normalized_email,source_file,imported_at) VALUES('vietato@example.test','test',?1)",
+            params![now],
+        )
+        .unwrap();
+        assert_eq!(crate::discovery::new_lead_count(&db, &run).unwrap(), 1);
+    }
+
+    #[test]
+    fn lead_crawl_coverage_ignores_sites_added_without_a_category() {
+        let db = crate::test_support::migrated_db();
+        let now = "2026-01-01T00:00:00+00:00";
+        let uncategorised = SeedRow {
+            url: Some("https://senza-categoria.example.test".to_owned()),
+            ..SeedRow::default()
+        };
+        insert_seeds(&db, "Siti aggiunti", &[uncategorised], now).unwrap();
+        let sites_without_category: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM search_seeds WHERE category IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sites_without_category, 1);
+        let report = coverage_report_for(&db).unwrap();
+        assert!(report.iter().all(|row| row.sites == 0));
+        assert_eq!(seed_lists(&db).unwrap().len(), 1);
     }
 
     #[test]

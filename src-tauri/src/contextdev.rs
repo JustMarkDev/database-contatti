@@ -540,6 +540,7 @@ pub(crate) struct ContextDev {
     credits_used: AtomicU64,
     credits_remaining: AtomicI64,
     budget: Option<u64>,
+    account_limited: bool,
     halted: Mutex<Option<ContextError>>,
     bad_requests_in_a_row: AtomicU64,
     keyless: Option<Keyless>,
@@ -631,6 +632,7 @@ impl ContextDev {
             credits_used: AtomicU64::new(0),
             credits_remaining: AtomicI64::new(-1),
             budget,
+            account_limited: false,
             halted: Mutex::new(None),
             bad_requests_in_a_row: AtomicU64::new(0),
             keyless: None,
@@ -647,6 +649,11 @@ impl ContextDev {
         budget: Option<u64>,
     ) -> Result<Self, String> {
         Self::new(Some(key), concurrency, budget)
+    }
+
+    pub(crate) fn with_account_limit(mut self, limited: bool) -> Self {
+        self.account_limited = limited;
+        self
     }
 
     pub(crate) fn with_keyless(mut self, quota: KeylessQuota) -> Self {
@@ -707,7 +714,11 @@ impl ContextDev {
         }
         self.budget
             .is_some_and(|budget| self.credits_used() + cost > budget)
-            .then_some(ContextError::BudgetReached)
+            .then_some(if self.account_limited {
+                ContextError::UsageExceeded
+            } else {
+                ContextError::BudgetReached
+            })
     }
 
     pub(crate) fn stop_reason(&self) -> Option<ContextError> {
@@ -1717,6 +1728,17 @@ mod tests {
         client.note_status(401, Some(&ContextError::Unauthorized(String::new())));
         assert_eq!(client.stop_reason(), Some(ContextError::UsageExceeded));
         assert_eq!(client.refusal(0), Some(ContextError::UsageExceeded));
+    }
+
+    #[test]
+    fn contextdev_an_empty_account_is_a_credit_stop_not_a_request_cap() {
+        let capped = ContextDev::with_key("k".to_owned(), 2, Some(0)).unwrap();
+        assert_eq!(capped.refusal(1), Some(ContextError::BudgetReached));
+        let empty = ContextDev::with_key("k".to_owned(), 2, Some(0))
+            .unwrap()
+            .with_account_limit(true);
+        assert_eq!(empty.refusal(1), Some(ContextError::UsageExceeded));
+        assert_eq!(empty.stop_reason(), Some(ContextError::UsageExceeded));
     }
 
     #[test]

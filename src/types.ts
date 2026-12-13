@@ -104,6 +104,7 @@ export type ContactList = {
 export type SearchRunSummary = {
   run_id: string;
   lead_count: number;
+  new_count: number;
   page_count: number;
   pdf_found: number;
   errors: string[];

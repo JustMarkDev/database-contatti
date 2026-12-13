@@ -100,13 +100,29 @@ pub(crate) fn insert_run(
     if let Some(transaction) = owned {
         transaction.commit().map_err(|error| error.to_string())?;
     }
+    let new_count = new_lead_count(db, &run_id)?;
     Ok(SearchRunSummary {
         run_id,
         lead_count: lead_count as i64,
+        new_count,
         page_count,
         pdf_found,
         errors: errors.to_vec(),
     })
+}
+
+pub(crate) fn new_lead_count(db: &Connection, run_id: &str) -> Result<i64, String> {
+    db.query_row(
+        "SELECT COUNT(DISTINCT lower(l.email_comparison_key)) FROM search_leads l
+         WHERE l.run_id=?1
+           AND NOT EXISTS(SELECT 1 FROM contacts c
+                          WHERE c.email_comparison_key=l.email_comparison_key COLLATE NOCASE)
+           AND NOT EXISTS(SELECT 1 FROM blacklist b
+                          WHERE b.normalized_email=lower(l.email_comparison_key))",
+        params![run_id],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn create_run(db: &Connection, run: &RunRecord, status: &str) -> Result<String, String> {

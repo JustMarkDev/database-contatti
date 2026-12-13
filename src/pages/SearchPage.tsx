@@ -59,6 +59,7 @@ import type {
 const PAGE_SIZE = 100;
 const MAX_SITES_PER_RUN = 500;
 const AI_LIMIT_STOP = "Ricerca fermata per limite OpenCode";
+const RUN_STOPPED = "Ricerca fermata";
 
 function throwIfAiStopped(summary: { errors?: string[] }) {
   const stop = summary.errors?.find((error) => error.startsWith(AI_LIMIT_STOP));
@@ -204,7 +205,7 @@ function leadSections(lead: SearchLeadView): DetailSection[] {
 
 type Target = { category: string; subcategory: string };
 
-type RunTotals = { lead_count: number; page_count: number };
+type RunTotals = { lead_count: number; new_count: number; page_count: number };
 
 type ChatEntry =
   | { id: number; kind: "bot"; text: string }
@@ -223,6 +224,7 @@ type ChatEntry =
       id: number;
       kind: "result";
       found: number;
+      known: number;
       pages: number;
       cancelled: boolean;
     }
@@ -233,6 +235,7 @@ type ChatEntryInput = DistributiveOmit<ChatEntry, "id">;
 
 const addTotals = (total: RunTotals, part: RunTotals | null): RunTotals => ({
   lead_count: total.lead_count + (part?.lead_count ?? 0),
+  new_count: total.new_count + (part?.new_count ?? 0),
   page_count: total.page_count + (part?.page_count ?? 0),
 });
 
@@ -385,6 +388,9 @@ function ChatBubble({
           </strong>
           <p className="search-chat-meta">
             {entry.pages.toLocaleString("it-IT")} pagine lette{entry.cancelled ? " · fermata" : ""}
+            {entry.known > 0
+              ? ` · ${entry.known.toLocaleString("it-IT")} erano già in libreria o in blacklist`
+              : ""}
           </p>
           <Button type="button" size="sm" onClick={onAdd} disabled={promoting}>
             {promoting
@@ -399,6 +405,12 @@ function ChatBubble({
           </strong>
           {entry.cancelled && (
             <p className="search-chat-meta">I contatti trovati finora sono salvati.</p>
+          )}
+          {entry.known > 0 && (
+            <p className="search-chat-meta">
+              {entry.known.toLocaleString("it-IT")} indirizzi trovati erano già in libreria o in
+              blacklist.
+            </p>
           )}
           <div className="search-chat-actions">
             <Button type="button" size="sm" variant="outline" onClick={onManual}>
@@ -647,7 +659,7 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
   }
 
   async function readAllSites(plan: LeadPlan): Promise<RunTotals> {
-    if (!plan.category || !plan.subcategory) return { lead_count: 0, page_count: 0 };
+    if (!plan.category || !plan.subcategory) return { lead_count: 0, new_count: 0, page_count: 0 };
     const { pagesPerSite, pdfsPerSite } = loadExplorePrefs();
     const perSite = 1 + pagesPerSite;
     const cap = settings?.max_credits_per_run ?? 0;
@@ -655,7 +667,7 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
       cap > 0
         ? Math.min(MAX_SITES_PER_RUN, Math.max(1, Math.floor(cap / perSite)))
         : MAX_SITES_PER_RUN;
-    let totals: RunTotals = { lead_count: 0, page_count: 0 };
+    let totals: RunTotals = { lead_count: 0, new_count: 0, page_count: 0 };
     let left = Number.POSITIVE_INFINITY;
     for (let index = 0; index < 50 && !stopped.current; index += 1) {
       let part: RunTotals & { errors?: string[] };
@@ -689,6 +701,7 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
 
   async function explorePlanSources(plan: LeadPlan) {
     let leads = 0;
+    let fresh = 0;
     let pages = 0;
     for (const sourceId of plan.source_ids) {
       if (stopped.current) break;
@@ -696,13 +709,14 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
         const summary = await exploreDirectory({ sourceId });
         throwIfAiStopped(summary);
         leads += summary.lead_count;
+        fresh += summary.new_count;
         pages += summary.page_count;
       } catch (error) {
-        if (String(error).startsWith(AI_LIMIT_STOP)) throw error;
+        if (String(error).startsWith(RUN_STOPPED)) throw error;
         push({ kind: "error", text: String(error) });
       }
     }
-    return { lead_count: leads, page_count: pages };
+    return { lead_count: leads, new_count: fresh, page_count: pages };
   }
 
   async function discoverWeb(plan: LeadPlan) {
@@ -738,48 +752,69 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
     void Promise.resolve(clearPausedSearch()).catch(() => undefined);
     stopped.current = false;
     runRef.current += 1;
-    let totals: RunTotals = { lead_count: 0, page_count: 0 };
-    let extra: RunTotals = { lead_count: 0, page_count: 0 };
+    const none: RunTotals = { lead_count: 0, new_count: 0, page_count: 0 };
+    let totals = none;
+    let extra = none;
+    const state: { pause: PausedSearch | null } = { pause: null };
+    const guarded = async <T,>(work: () => Promise<T>, fallback: T): Promise<T> => {
+      try {
+        return await work();
+      } catch (error) {
+        const message = String(error);
+        if (state.pause) {
+          if (message.startsWith(RUN_STOPPED)) return fallback;
+          throw error;
+        }
+        const saved = await Promise.resolve(pauseSearch(query, plan, message)).catch(() => null);
+        if (!isPausedSearch(saved)) throw error;
+        state.pause = saved;
+        return fallback;
+      }
+    };
     try {
-      totals = await readAllSites(plan);
+      totals = await guarded(() => readAllSites(plan), none);
       if (!stopped.current && totals.lead_count === 0 && plan.source_ids.length > 0) {
-        extra = await explorePlanSources(plan);
-        if (!stopped.current) {
-          totals = addTotals(totals, await readAllSites(plan));
+        extra = await guarded(() => explorePlanSources(plan), none);
+        if (!stopped.current && !state.pause) {
+          totals = addTotals(totals, await guarded(() => readAllSites(plan), none));
         }
       }
-      if (!stopped.current && totals.lead_count + extra.lead_count === 0) {
+      if (!stopped.current && !state.pause && totals.lead_count + extra.lead_count === 0) {
         await discoverWeb(plan);
         if (!stopped.current) {
-          totals = addTotals(totals, await readAllSites(plan));
+          totals = addTotals(totals, await guarded(() => readAllSites(plan), none));
         }
       }
-      const found = totals.lead_count + extra.lead_count;
+      const found = totals.new_count + extra.new_count;
+      const known = totals.lead_count + extra.lead_count - found;
       const pages = totals.page_count + extra.page_count;
-      push({
-        kind: "result",
-        found,
-        pages,
-        cancelled: stopped.current,
-      });
-      setPhase("done");
+      if (found > 0 || !state.pause) {
+        push({
+          kind: "result",
+          found,
+          known,
+          pages,
+          cancelled: stopped.current,
+        });
+      }
       refresh();
-      if (found === 0) {
-        toast.warning(`Nessun nuovo indirizzo per «${query}».`);
+      if (state.pause) {
+        setPaused(state.pause);
+        push({ kind: "bot", text: pauseText(state.pause) });
+        toast.info("Ricerca in pausa, riprende da sola.");
+        setPhase("idle");
       } else {
-        toast.success(`${found.toLocaleString("it-IT")} indirizzi nuovi trovati.`);
+        setPhase("done");
+        if (found === 0) {
+          toast.warning(`Nessun nuovo indirizzo per «${query}».`);
+        } else {
+          toast.success(`${found.toLocaleString("it-IT")} indirizzi nuovi trovati.`);
+        }
       }
     } catch (error) {
       const message = String(error);
-      const saved = await Promise.resolve(pauseSearch(query, plan, message)).catch(() => null);
-      if (isPausedSearch(saved)) {
-        setPaused(saved);
-        push({ kind: "bot", text: pauseText(saved) });
-        toast.info("Ricerca in pausa, riprende da sola.");
-      } else {
-        push({ kind: "error", text: message });
-        toast.error(message);
-      }
+      push({ kind: "error", text: message });
+      toast.error(message);
       setPhase("idle");
     } finally {
       setBusy(null);

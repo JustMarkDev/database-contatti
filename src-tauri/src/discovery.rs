@@ -1614,12 +1614,20 @@ mod tests {
         let summary = SearchRunSummary {
             run_id: "run-1".to_owned(),
             lead_count: 2,
+            new_count: 1,
             page_count: 3,
             pdf_found: 4,
             errors: Vec::new(),
         };
         let summary_json = serde_json::to_value(&summary).unwrap();
-        for key in ["run_id", "lead_count", "page_count", "pdf_found", "errors"] {
+        for key in [
+            "run_id",
+            "lead_count",
+            "new_count",
+            "page_count",
+            "pdf_found",
+            "errors",
+        ] {
             assert!(summary_json.get(key).is_some(), "missing {key}");
         }
         for key in ["runId", "leadCount", "pageCount", "pdfFound"] {

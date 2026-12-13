@@ -63,11 +63,17 @@ pub(crate) fn pause(
         return Ok(None);
     };
     let quota_reset = crate::contextdev::load_keyless_quota(db)?.reset_at;
+    let waits_for = match reason {
+        PauseReason::Credits if crate::contextdev::load_settings(db)?.keyless_first => {
+            PauseReason::FreeReads
+        }
+        other => other,
+    };
     let paused = PausedSearch {
         query: query.trim().to_owned(),
         plan,
         reason,
-        resume_at: resume_time(reason, quota_reset, now),
+        resume_at: resume_time(waits_for, quota_reset, now),
         paused_at: now,
     };
     let value = serde_json::to_string(&paused).map_err(|error| error.to_string())?;
@@ -170,6 +176,21 @@ mod tests {
             resume_time(PauseReason::AiLimit, None, now),
             now + AI_RETRY_SECS
         );
+    }
+
+    #[test]
+    fn search_pause_for_empty_credits_waits_for_the_free_reads_when_they_are_on() {
+        let db = crate::test_support::migrated_db();
+        let now = 1_700_000_000;
+        let midnight = (now / 86_400 + 1) * 86_400;
+        let message =
+            "Ricerca fermata: crediti context.dev esauriti: ricarica o attendi il rinnovo";
+        let saved = pause(&db, "scuole", plan(), message, now).unwrap().unwrap();
+        assert_eq!(saved.reason, PauseReason::Credits);
+        assert_eq!(saved.resume_at, midnight + RESUME_MARGIN_SECS);
+        crate::ai_registry::save_setting(&db, "contextdev_keyless_first", "0").unwrap();
+        let saved = pause(&db, "scuole", plan(), message, now).unwrap().unwrap();
+        assert_eq!(saved.resume_at, now + CREDITS_RETRY_SECS);
     }
 
     #[test]

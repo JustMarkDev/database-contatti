@@ -88,7 +88,14 @@ function leadPage(leads: SearchLeadView[], total = leads.length, offset = 0): Se
   };
 }
 
-const run = { run_id: "run-1", lead_count: 2, page_count: 3, pdf_found: 0, errors: [] };
+const run = {
+  run_id: "run-1",
+  lead_count: 2,
+  new_count: 2,
+  page_count: 3,
+  pdf_found: 0,
+  errors: [],
+};
 
 const catalog: LeadDirectory[] = [
   {
@@ -288,6 +295,7 @@ describe("SearchPage", () => {
         return Promise.resolve({
           run_id: "run-stop",
           lead_count: 0,
+          new_count: 0,
           page_count: 3,
           pdf_found: 0,
           errors: [stop],
@@ -331,6 +339,49 @@ describe("SearchPage", () => {
       expect.objectContaining({ query: "pro loco in Lombardia", message }),
     );
     expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("counts only addresses missing from the library and the blacklist as new", async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === "explore_seeds") {
+        return Promise.resolve({ ...run, lead_count: 5, new_count: 1 });
+      }
+      return defaultInvoke(command);
+    });
+    await renderPage();
+    await sendMessage("pro loco in Lombardia");
+    await userEvent.click(await screen.findByRole("button", { name: /Sì, procedi/ }));
+    expect(await screen.findByText(/1 indirizzi nuovi/)).toBeInTheDocument();
+    expect(screen.getByText(/4 erano già in libreria o in blacklist/)).toBeInTheDocument();
+  });
+
+  it("still imports the free open-data source when credits are out, then pauses", async () => {
+    const resumeAt = Math.floor(Date.now() / 1000) + 3600;
+    invoke.mockImplementation((command: string, args?: Record<string, unknown>) => {
+      if (command === "explore_seeds") {
+        return Promise.reject("Ricerca fermata: crediti context.dev esauriti: ricarica");
+      }
+      if (command === "explore_directory") {
+        return Promise.resolve({ ...run, lead_count: 7, new_count: 7, page_count: 1 });
+      }
+      if (command === "pause_search") {
+        return Promise.resolve({
+          query: args?.query,
+          plan: args?.plan,
+          reason: "credits",
+          resume_at: resumeAt,
+          paused_at: resumeAt - 3600,
+        });
+      }
+      return defaultInvoke(command);
+    });
+    await renderPage();
+    await sendMessage("pro loco in Lombardia");
+    await userEvent.click(await screen.findByRole("button", { name: /Sì, procedi/ }));
+    expect(await screen.findByText(/7 indirizzi nuovi/)).toBeInTheDocument();
+    expect(await screen.findByText(/crediti context.dev sono finiti/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Riprendi ora" })).toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith("discover_by_search", expect.anything());
   });
 
   it("resumes a saved paused search on its own once the time has come", async () => {
