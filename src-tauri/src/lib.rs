@@ -795,8 +795,10 @@ mod lead_crawl;
 mod lead_directories;
 mod mcp;
 pub mod parsing;
+mod pdf_text;
 mod public_datasets;
 pub mod schema;
+mod search_pause;
 pub mod taxonomy;
 
 pub(crate) use ai_enrichment::{
@@ -903,6 +905,9 @@ pub fn run() {
             lead_crawl::find_seed_sites,
             lead_crawl::plan_lead_request,
             lead_crawl::cancel_lead_crawl,
+            search_pause::pause_search,
+            search_pause::get_paused_search,
+            search_pause::clear_paused_search,
             lead_crawl::list_lead_taxonomy,
             lead_candidates::discover_by_search,
             lead_candidates::discover_by_maps,

@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   cancelLeadCrawl,
+  clearPausedSearch,
   discoverByMaps,
   discoverBySearch,
   exploreDirectory,
@@ -13,6 +14,7 @@ import {
   listSearchRuns,
   listSeedLists,
   listSubcategoryCoverage,
+  pauseSearch,
   planLeadRequest,
   promoteSearchLeads,
 } from "../api/search";
@@ -46,6 +48,8 @@ import type {
   LeadFilters,
   LeadDirectory,
   LeadPlan,
+  PausedSearch,
+  PlanContext,
   SearchLeadView,
   SearchRunView,
   SeedListView,
@@ -127,6 +131,7 @@ export function formatMethod(method: string | null | undefined): string {
     {
       open_data: "Dati aperti",
       contextdev: "Sito web (context.dev)",
+      pdf: "Documento PDF",
       sito: "Sito web",
       tinyfish: "Sito (TinyFish)",
       archivio: "Archivio web",
@@ -238,7 +243,40 @@ function emptyPlan(): LeadPlan {
     regione: null,
     source_ids: [],
     web_query: "",
+    note: null,
   };
+}
+
+const PAUSE_CHECK_MS = 15_000;
+const MAX_HISTORY = 6;
+
+function isPausedSearch(value: unknown): value is PausedSearch {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as PausedSearch).resume_at === "number" &&
+    typeof (value as PausedSearch).plan === "object"
+  );
+}
+
+function resumeLabel(resumeAt: number) {
+  return new Date(resumeAt * 1000).toLocaleString("it-IT", {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function pauseText(paused: PausedSearch) {
+  const when = resumeLabel(paused.resume_at);
+  if (paused.reason === "free_reads") {
+    return `Le letture gratuite di oggi sono finite. Riprendo da sola il ${when}: i siti già letti non vengono riletti.`;
+  }
+  if (paused.reason === "ai_limit") {
+    return `OpenCode ha raggiunto il limite. Riprovo da sola il ${when}: i siti già letti non vengono riletti.`;
+  }
+  return `I crediti context.dev sono finiti. Ricontrollo da sola il ${when}: i siti già letti non vengono riletti.`;
 }
 
 function isFieldActive(field: FieldFilter) {
@@ -318,6 +356,7 @@ function ChatBubble({
             <b>{sources.join(", ")}</b>
           </div>
         </div>
+        {entry.plan.note && <p className="search-chat-meta">{entry.plan.note}</p>}
         {confirming && activePlanId === entry.id && (
           <div className="search-chat-actions">
             <Button type="button" size="sm" onClick={() => onConfirm(entry)} disabled={promoting}>
@@ -375,9 +414,10 @@ function ChatBubble({
 type Props = {
   active: boolean;
   onContactsChanged: () => void;
+  initialPaused?: PausedSearch | null;
 };
 
-export function SearchPage({ active, onContactsChanged }: Props) {
+export function SearchPage({ active, onContactsChanged, initialPaused = null }: Props) {
   const [filters, setFilters] = useState<LeadFilters>(emptyLeadFilters);
   const [searchText, setSearchText] = useState("");
   const [options, setOptions] = useState<LeadFilterOptions>(emptyOptions);
@@ -399,6 +439,7 @@ export function SearchPage({ active, onContactsChanged }: Props) {
   const [phase, setPhase] = useState<"idle" | "confirm" | "running" | "done">("idle");
   const [activePlanId, setActivePlanId] = useState<number | null>(null);
   const [manualOpen, setManualOpen] = useState(false);
+  const [paused, setPaused] = useState<PausedSearch | null>(initialPaused);
   const [target, setTarget] = useState<Target | null>(null);
   const [regione, setRegione] = useState("");
 
@@ -414,6 +455,7 @@ export function SearchPage({ active, onContactsChanged }: Props) {
   const entryId = useRef(0);
   const stopped = useRef(false);
   const runRef = useRef(0);
+  const resumeRef = useRef<() => void>(() => undefined);
 
   const refresh = useCallback(() => setRefreshKey((value) => value + 1), []);
 
@@ -425,6 +467,20 @@ export function SearchPage({ active, onContactsChanged }: Props) {
       if (searchTimer.current) window.clearTimeout(searchTimer.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (initialPaused) setPaused((current) => current ?? initialPaused);
+  }, [initialPaused]);
+
+  useEffect(() => {
+    if (!paused) return;
+    const check = () => {
+      if (Date.now() >= paused.resume_at * 1000) resumeRef.current();
+    };
+    check();
+    const timer = window.setInterval(check, PAUSE_CHECK_MS);
+    return () => window.clearInterval(timer);
+  }, [paused]);
 
   useEffect(() => {
     if (!active) return;
@@ -537,16 +593,29 @@ export function SearchPage({ active, onContactsChanged }: Props) {
     }
     setPhase("idle");
     setActivePlanId(null);
+    const lastPlan = [...chatEntries]
+      .reverse()
+      .find(
+        (entry): entry is Extract<ChatEntry, { kind: "plan" }> =>
+          entry.kind === "plan" && entry.plan.category !== null,
+      );
+    const context: PlanContext = {
+      previous: lastPlan?.plan ?? null,
+      history: chatEntries
+        .flatMap((entry) => (entry.kind === "user" ? [entry.text] : []))
+        .slice(-MAX_HISTORY),
+    };
     push({ kind: "user", text: trimmed });
     setChatInput("");
     setBusy("Capisco la richiesta");
     try {
-      const plan = await planLeadRequest(trimmed);
+      const plan = await planLeadRequest(trimmed, context);
       if (!plan.category || !plan.subcategory) {
-        push({
-          kind: "error",
-          text: "Non ho capito il tipo di ente. Sceglilo qui sotto.",
-        });
+        push(
+          plan.note
+            ? { kind: "bot", text: plan.note }
+            : { kind: "error", text: "Non ho capito il tipo di ente. Sceglilo qui sotto." },
+        );
         setManualOpen(true);
         return;
       }
@@ -579,8 +648,8 @@ export function SearchPage({ active, onContactsChanged }: Props) {
 
   async function readAllSites(plan: LeadPlan): Promise<RunTotals> {
     if (!plan.category || !plan.subcategory) return { lead_count: 0, page_count: 0 };
-    const { pagesPerSite, schoolPdfs } = loadExplorePrefs();
-    const perSite = 1 + pagesPerSite + (plan.category === "Istruzione" ? schoolPdfs : 0);
+    const { pagesPerSite, pdfsPerSite } = loadExplorePrefs();
+    const perSite = 1 + pagesPerSite;
     const cap = settings?.max_credits_per_run ?? 0;
     const limit =
       cap > 0
@@ -598,7 +667,7 @@ export function SearchPage({ active, onContactsChanged }: Props) {
           regione: plan.regione || null,
           limit,
           maxPages: pagesPerSite,
-          maxPdfs: schoolPdfs,
+          maxPdfs: pdfsPerSite,
           maxCredits: cap,
         });
       } catch (error) {
@@ -665,6 +734,8 @@ export function SearchPage({ active, onContactsChanged }: Props) {
     setBusy("Cerco i contatti");
     setPhase("running");
     setActivePlanId(null);
+    setPaused(null);
+    void Promise.resolve(clearPausedSearch()).catch(() => undefined);
     stopped.current = false;
     runRef.current += 1;
     let totals: RunTotals = { lead_count: 0, page_count: 0 };
@@ -699,13 +770,35 @@ export function SearchPage({ active, onContactsChanged }: Props) {
         toast.success(`${found.toLocaleString("it-IT")} indirizzi nuovi trovati.`);
       }
     } catch (error) {
-      push({ kind: "error", text: String(error) });
-      toast.error(String(error));
+      const message = String(error);
+      const saved = await Promise.resolve(pauseSearch(query, plan, message)).catch(() => null);
+      if (isPausedSearch(saved)) {
+        setPaused(saved);
+        push({ kind: "bot", text: pauseText(saved) });
+        toast.info("Ricerca in pausa, riprende da sola.");
+      } else {
+        push({ kind: "error", text: message });
+        toast.error(message);
+      }
       setPhase("idle");
     } finally {
       setBusy(null);
       setProgress(null);
     }
+  }
+
+  async function resumePaused() {
+    if (!paused || busy !== null) return;
+    const current = paused;
+    push({ kind: "bot", text: "Riprendo la ricerca da dove si era fermata." });
+    await runPlan(current.plan, current.query);
+  }
+  resumeRef.current = () => void resumePaused();
+
+  async function cancelPaused() {
+    setPaused(null);
+    await Promise.resolve(clearPausedSearch()).catch(() => undefined);
+    push({ kind: "bot", text: "Ricerca in pausa annullata." });
   }
 
   async function confirmPlan(entry: ChatEntry) {
@@ -866,6 +959,27 @@ export function SearchPage({ active, onContactsChanged }: Props) {
                 promoting={promoting}
               />
             ))}
+            {paused && !working && (
+              <Card className="search-chat-progress" role="status">
+                <div className="search-chat-progress-head">
+                  <strong>In pausa: {paused.query}</strong>
+                </div>
+                <span>Riprende da sola il {resumeLabel(paused.resume_at)}.</span>
+                <div className="search-chat-actions">
+                  <Button type="button" size="sm" onClick={() => void resumePaused()}>
+                    Riprendi ora
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => void cancelPaused()}
+                  >
+                    Annulla
+                  </Button>
+                </div>
+              </Card>
+            )}
             {working && (
               <Card className="search-chat-progress" role="status">
                 <div className="search-chat-progress-head">

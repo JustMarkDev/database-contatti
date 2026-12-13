@@ -2629,7 +2629,7 @@ fn discovery_pages() -> Vec<FetchedPage> {
 
 #[test]
 fn search_discovery_migration_creates_tables_fresh_and_upgrades_from_v46() {
-    assert_eq!(LATEST_SCHEMA_VERSION, 83);
+    assert_eq!(LATEST_SCHEMA_VERSION, 84);
 
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
@@ -4687,7 +4687,7 @@ fn agent_tasks_run_once_in_order_and_survive_a_crash() {
             ai_model: Some("opencode/deepseek-v4.1-flash-free".to_owned()),
             ai_effort: Some("low".to_owned()),
             pages_per_site: Some(2),
-            school_pdfs: None,
+            pdfs_per_site: None,
         },
     )
     .unwrap();

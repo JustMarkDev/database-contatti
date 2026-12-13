@@ -1,7 +1,7 @@
 import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
 import {
   PAGES_PER_SITE_OPTIONS,
-  SCHOOL_PDF_OPTIONS,
+  PDFS_PER_SITE_OPTIONS,
   loadExplorePrefs,
   saveExplorePrefs,
   type ExplorePrefs,
@@ -35,7 +35,7 @@ class MemoryStorage {
   }
 }
 
-type Act = { op: "save"; pagesPerSite: number; schoolPdfs: number } | { op: "clear" };
+type Act = { op: "save"; pagesPerSite: number; pdfsPerSite: number } | { op: "clear" };
 
 const prefs = host<MemoryStorage, Act, ExplorePrefs, ExplorePrefs>({
   open: () => {
@@ -46,7 +46,7 @@ const prefs = host<MemoryStorage, Act, ExplorePrefs, ExplorePrefs>({
   act: (storage, action) => {
     globalThis.localStorage = storage as unknown as Storage;
     if (action.op === "save") {
-      saveExplorePrefs({ pagesPerSite: action.pagesPerSite, schoolPdfs: action.schoolPdfs });
+      saveExplorePrefs({ pagesPerSite: action.pagesPerSite, pdfsPerSite: action.pdfsPerSite });
     } else {
       storage.clear();
     }
@@ -65,11 +65,11 @@ export default test<Act, { saved: ExplorePrefs | null }, { prefs: typeof prefs }
   state: () => ({ saved: null }),
   choices(w): Choice<Act>[] {
     const pages = PAGES_PER_SITE_OPTIONS[w.step % PAGES_PER_SITE_OPTIONS.length];
-    const pdfs = SCHOOL_PDF_OPTIONS[w.step % SCHOOL_PDF_OPTIONS.length];
+    const pdfs = PDFS_PER_SITE_OPTIONS[w.step % PDFS_PER_SITE_OPTIONS.length];
     return [
-      choice<Act>({ op: "save", pagesPerSite: pages, schoolPdfs: pdfs }, 2),
-      choice<Act>({ op: "save", pagesPerSite: 7, schoolPdfs: pdfs }),
-      choice<Act>({ op: "save", pagesPerSite: pages, schoolPdfs: 3 }),
+      choice<Act>({ op: "save", pagesPerSite: pages, pdfsPerSite: pdfs }, 2),
+      choice<Act>({ op: "save", pagesPerSite: 7, pdfsPerSite: pdfs }),
+      choice<Act>({ op: "save", pagesPerSite: pages, pdfsPerSite: 3 }),
       choice<Act>({ op: "clear" }),
     ];
   },
@@ -77,9 +77,9 @@ export default test<Act, { saved: ExplorePrefs | null }, { prefs: typeof prefs }
     if (action.op === "save") {
       const valid =
         PAGES_PER_SITE_OPTIONS.includes(action.pagesPerSite) &&
-        SCHOOL_PDF_OPTIONS.includes(action.schoolPdfs);
+        PDFS_PER_SITE_OPTIONS.includes(action.pdfsPerSite);
       w.state.saved = valid
-        ? { pagesPerSite: action.pagesPerSite, schoolPdfs: action.schoolPdfs }
+        ? { pagesPerSite: action.pagesPerSite, pdfsPerSite: action.pdfsPerSite }
         : null;
     } else {
       w.state.saved = null;
@@ -89,7 +89,7 @@ export default test<Act, { saved: ExplorePrefs | null }, { prefs: typeof prefs }
   check(w) {
     const snapshot = w.snapshots.prefs;
     assert(PAGES_PER_SITE_OPTIONS.includes(snapshot.pagesPerSite), "pages-allowed");
-    assert(SCHOOL_PDF_OPTIONS.includes(snapshot.schoolPdfs), "pdfs-allowed");
+    assert(PDFS_PER_SITE_OPTIONS.includes(snapshot.pdfsPerSite), "pdfs-allowed");
     if (w.state.saved) {
       expect(snapshot, "saved-prefs-round-trip").toEqual(w.state.saved);
     }

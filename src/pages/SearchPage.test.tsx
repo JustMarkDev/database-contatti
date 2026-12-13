@@ -303,6 +303,89 @@ describe("SearchPage", () => {
     expect(invoke).not.toHaveBeenCalledWith("discover_by_search", expect.anything());
   });
 
+  it("pauses a search that ran out of free reads and saves it to resume later", async () => {
+    const message = "Ricerca fermata: letture gratuite di oggi esaurite";
+    const resumeAt = Math.floor(Date.now() / 1000) + 3600;
+    let paused: unknown = null;
+    invoke.mockImplementation((command: string, args?: Record<string, unknown>) => {
+      if (command === "explore_seeds") return Promise.reject(message);
+      if (command === "pause_search") {
+        paused = {
+          query: args?.query,
+          plan: args?.plan,
+          reason: "free_reads",
+          resume_at: resumeAt,
+          paused_at: resumeAt - 3600,
+        };
+        return Promise.resolve(paused);
+      }
+      return defaultInvoke(command);
+    });
+    await renderPage();
+    await sendMessage("pro loco in Lombardia");
+    await userEvent.click(await screen.findByRole("button", { name: /Sì, procedi/ }));
+    expect(await screen.findByText(/letture gratuite di oggi sono finite/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Riprendi ora" })).toBeInTheDocument();
+    expect(invoke).toHaveBeenCalledWith(
+      "pause_search",
+      expect.objectContaining({ query: "pro loco in Lombardia", message }),
+    );
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("resumes a saved paused search on its own once the time has come", async () => {
+    const plan = {
+      category: "Associazioni",
+      subcategory: "CAI",
+      regione: "Lombardia",
+      source_ids: [],
+      web_query: "CAI Lombardia",
+      note: null,
+    };
+    render(
+      <SearchPage
+        active={true}
+        onContactsChanged={onContactsChanged}
+        initialPaused={{
+          query: "cai lombardia",
+          plan,
+          reason: "free_reads",
+          resume_at: Math.floor(Date.now() / 1000) - 1,
+          paused_at: Math.floor(Date.now() / 1000) - 3600,
+        }}
+      />,
+    );
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "explore_seeds",
+        expect.objectContaining({
+          request: expect.objectContaining({ category: "Associazioni", subcategory: "CAI" }),
+        }),
+      ),
+    );
+    expect(invoke).toHaveBeenCalledWith("clear_paused_search");
+  });
+
+  it("sends the earlier plan and messages so a follow-up edits the search", async () => {
+    await renderPage();
+    await sendMessage("pro loco in Lombardia");
+    await screen.findByRole("button", { name: /Sì, procedi/ });
+    await sendMessage("anche in Veneto");
+    await waitFor(() =>
+      expect(invoke.mock.calls.filter(([command]) => command === "plan_lead_request")).toHaveLength(
+        2,
+      ),
+    );
+    const [, second] = invoke.mock.calls.filter(([command]) => command === "plan_lead_request");
+    expect(second[1]).toMatchObject({
+      request: "anche in Veneto",
+      context: {
+        history: ["pro loco in Lombardia"],
+        previous: { category: "Associazioni", subcategory: "CAI", regione: "Lombardia" },
+      },
+    });
+  });
+
   it("searches the web when no known site exists", async () => {
     coveragePending = 0;
     invoke.mockImplementation((command: string) => {

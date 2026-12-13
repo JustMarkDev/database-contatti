@@ -28,8 +28,8 @@ pub(crate) use store::*;
 
 pub(crate) const MAX_SEEDS: usize = 10;
 pub(crate) const MAX_PAGES_PER_DOMAIN: i64 = 6;
-pub(crate) const DEFAULT_MAX_PAGES_PER_DOMAIN: i64 = 3;
-pub(crate) const MAX_PDF_LINKS: i64 = 2;
+pub(crate) const DEFAULT_MAX_PAGES_PER_DOMAIN: i64 = MAX_PAGES_PER_DOMAIN;
+pub(crate) const MAX_PDF_LINKS: i64 = 10;
 pub(crate) const DEFAULT_MAX_PDFS: i64 = 0;
 const MAX_HOST_ERRORS: usize = 3;
 pub(crate) const EXTEND_UP_TO_PAGES: usize = 10;
@@ -1000,6 +1000,7 @@ pub(crate) struct CrawlSettings<'a> {
 }
 
 const VIA: &str = "contextdev";
+const VIA_PDF: &str = "pdf";
 
 impl CrawlSettings<'_> {
     fn stopped(&self) -> bool {
@@ -1151,25 +1152,19 @@ async fn read_role_pdfs(settings: &CrawlSettings<'_>, state: &mut HostState) {
         if state.pdf_count >= state.pdf_cap {
             break;
         }
-        if settings.stopped() {
+        if settings.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             state.crawl.retry_later = true;
             break;
         }
         if !state.visited.insert(url.clone()) {
             continue;
         }
-        let result = settings.context.scrape_markdown(&url).await;
-        state.crawl.credits += page_credits(&result);
-        match result {
-            Ok(page) => {
+        match crate::pdf_text::read_pdf_text(&url).await {
+            Ok(text) => {
                 state.pdf_count += 1;
-                ingest_page(state, url, page.content, VIA);
+                ingest_page(state, url, text, VIA_PDF);
             }
-            Err(error) => {
-                if !page_failed(settings, state, &url, &error) {
-                    break;
-                }
-            }
+            Err(error) => state.crawl.errors.push(format!("{url}: {error}")),
         }
     }
 }
@@ -1253,11 +1248,10 @@ pub(crate) async fn crawl_host(
     let was_completed = resume.as_ref().is_some_and(|cursor| cursor.completed);
     let skip_map = skip_map_for_resume(resume.as_ref());
     let (queue, visited) = resume_directory_state(resume, &seed);
-    let is_school = category.is_some_and(|category| category.eq_ignore_ascii_case("Istruzione"));
     let mut state = HostState {
         host: host.clone(),
         cap: settings.max_pages.max(1),
-        pdf_cap: if is_school { settings.max_pdfs } else { 0 },
+        pdf_cap: settings.max_pdfs,
         pdf_count: 0,
         queue,
         visited,

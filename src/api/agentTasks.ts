@@ -6,10 +6,10 @@ export const getMcpCommand = () => Promise.resolve(invoke<string>("mcp_command")
 
 export function syncAutomationPrefs() {
   const { model, effort } = loadOpenCodePrefs();
-  const { pagesPerSite, schoolPdfs } = loadExplorePrefs();
+  const { pagesPerSite, pdfsPerSite } = loadExplorePrefs();
   return Promise.resolve(
     invoke("sync_automation_prefs", {
-      prefs: { aiModel: model, aiEffort: effort, pagesPerSite, schoolPdfs },
+      prefs: { aiModel: model, aiEffort: effort, pagesPerSite, pdfsPerSite },
     }),
   ).catch(() => undefined);
 }

@@ -25,10 +25,11 @@ import { Icon, type IconName } from "./components/Icon";
 import { ContactsPage } from "./pages/ContactsPage";
 import { refreshDashboard } from "./api/contacts";
 import { syncEmailSuppressions } from "./api/email";
+import { getPausedSearch } from "./api/search";
 import { emptyFilters } from "./features/filters";
 import { resolveWindowChrome, usesMacOverlayTitlebar } from "./lib/windowChrome";
 import { cn } from "./lib/utils";
-import type { ExportReport, Page } from "./types";
+import type { ExportReport, Page, PausedSearch } from "./types";
 
 const AiPage = lazy(async () => ({
   default: (await import("./pages/AiPage")).AiPage,
@@ -195,6 +196,7 @@ function InsetChrome() {
 export default function App() {
   const [activePage, setActivePage] = useState<Page>("contacts");
 
+  const [pausedSearch, setPausedSearch] = useState<PausedSearch | null>(null);
   const [loadedPages, setLoadedPages] = useState<Set<DeferredPage>>(() => new Set());
   const [activity, setActivity] = useState<string | null>(null);
   const busy = activity !== null;
@@ -207,6 +209,17 @@ export default function App() {
 
   useEffect(() => {
     void syncAutomationPrefs();
+  }, []);
+
+  useEffect(() => {
+    void Promise.resolve(getPausedSearch()).then(
+      (paused) => {
+        if (!paused || typeof paused.resume_at !== "number") return;
+        setPausedSearch(paused);
+        setLoadedPages((previous) => new Set(previous).add("search"));
+      },
+      () => undefined,
+    );
   }, []);
 
   useEffect(() => {
@@ -359,7 +372,11 @@ export default function App() {
                   activePage === "search" ? <PageLoading name="della ricerca contatti" /> : null
                 }
               >
-                <SearchPage active={activePage === "search"} onContactsChanged={reloadContacts} />
+                <SearchPage
+                  active={activePage === "search"}
+                  onContactsChanged={reloadContacts}
+                  initialPaused={pausedSearch}
+                />
               </Suspense>
             )}
             {loadedPages.has("sources") && (

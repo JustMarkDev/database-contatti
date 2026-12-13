@@ -30,7 +30,8 @@ pub(crate) struct AutomationPrefs {
     pub(crate) ai_model: Option<String>,
     pub(crate) ai_effort: Option<String>,
     pub(crate) pages_per_site: Option<i64>,
-    pub(crate) school_pdfs: Option<i64>,
+    #[serde(alias = "schoolPdfs")]
+    pub(crate) pdfs_per_site: Option<i64>,
 }
 
 fn iso(seconds: Option<i64>) -> Option<String> {
@@ -299,6 +300,7 @@ pub(crate) async fn run_contact_search(
         request.to_owned(),
         prefs.ai_model.clone(),
         prefs.ai_effort.clone(),
+        None,
     )
     .await?;
     let (Some(category), Some(subcategory)) = (plan.category.clone(), plan.subcategory.clone())
@@ -307,13 +309,15 @@ pub(crate) async fn run_contact_search(
             "Non ho capito il tipo di ente in «{request}»: riscrivi la richiesta con il tipo di ente (per esempio «pro loco in Lombardia»)"
         ));
     };
-    let max_pages = prefs.pages_per_site.unwrap_or(3).clamp(1, 6);
-    let max_pdfs = if category == "Istruzione" {
-        prefs.school_pdfs.unwrap_or(0).clamp(0, 2)
-    } else {
-        0
-    };
-    let per_site = (1 + max_pages + max_pdfs) as u64;
+    let max_pages = prefs
+        .pages_per_site
+        .unwrap_or(crate::discovery::DEFAULT_MAX_PAGES_PER_DOMAIN)
+        .clamp(1, crate::discovery::MAX_PAGES_PER_DOMAIN);
+    let max_pdfs = prefs
+        .pdfs_per_site
+        .unwrap_or(crate::discovery::DEFAULT_MAX_PDFS)
+        .clamp(0, crate::discovery::MAX_PDF_LINKS);
+    let per_site = (1 + max_pages) as u64;
     let cap = settings.max_credits_per_run;
     let limit = if cap > 0 {
         MAX_SITES_PER_RUN.min(((cap / per_site).max(1)) as usize)

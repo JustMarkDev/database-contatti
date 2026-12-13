@@ -345,6 +345,16 @@ export type LeadPlan = {
   regione: string | null;
   source_ids: string[];
   web_query: string;
+  note: string | null;
+};
+export type PlanContext = { previous: LeadPlan | null; history: string[] };
+export type PauseReason = "free_reads" | "credits" | "ai_limit";
+export type PausedSearch = {
+  query: string;
+  plan: LeadPlan;
+  reason: PauseReason;
+  resume_at: number;
+  paused_at: number;
 };
 export type SearchLeadList = {
   leads: SearchLeadView[];

@@ -149,6 +149,14 @@ pub(crate) mod testing {
         pub(crate) fn request_count(&self) -> usize {
             self.requests.lock().expect("requests lock").len()
         }
+
+        pub(crate) fn last_user_prompt(&self) -> Option<String> {
+            self.requests
+                .lock()
+                .expect("requests lock")
+                .last()
+                .map(|request| request.user_prompt.clone())
+        }
     }
 
     impl InferenceProvider for ScriptedProvider {

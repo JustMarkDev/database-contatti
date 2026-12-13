@@ -459,7 +459,7 @@ impl KeylessQuota {
     }
 }
 
-fn next_utc_midnight(now: i64) -> i64 {
+pub(crate) fn next_utc_midnight(now: i64) -> i64 {
     (now.div_euclid(86_400) + 1) * 86_400
 }
 
@@ -1404,7 +1404,7 @@ const RUN_CAP_KEY: &str = "contextdev_max_credits_per_run";
 const KEYLESS_KEY: &str = "contextdev_keyless_first";
 const KEYLESS_QUOTA_KEY: &str = "contextdev_keyless_quota";
 const DEFAULT_RESERVE: u64 = 100;
-const DEFAULT_MAX_CREDITS_PER_RUN: u64 = 500;
+const DEFAULT_MAX_CREDITS_PER_RUN: u64 = 0;
 const DEFAULT_CONCURRENCY: usize = 2;
 const MAX_CONCURRENCY: usize = 500;
 

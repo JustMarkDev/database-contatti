@@ -39,7 +39,7 @@ import {
   loadExplorePrefs,
   PAGES_PER_SITE_OPTIONS,
   saveExplorePrefs,
-  SCHOOL_PDF_OPTIONS,
+  PDFS_PER_SITE_OPTIONS,
   type ExplorePrefs,
 } from "../features/explorePrefs";
 import {
@@ -693,10 +693,11 @@ function CreditsTab({ active }: { active: boolean }) {
               onChange={(pagesPerSite) => updateExplore({ ...explore, pagesPerSite })}
             />
             <ChoiceSetting
-              label="PDF per sito di scuola"
-              value={explore.schoolPdfs}
-              options={SCHOOL_PDF_OPTIONS}
-              onChange={(schoolPdfs) => updateExplore({ ...explore, schoolPdfs })}
+              label="PDF per sito"
+              hint="Letti dall'app, nessun credito"
+              value={explore.pdfsPerSite}
+              options={PDFS_PER_SITE_OPTIONS}
+              onChange={(pdfsPerSite) => updateExplore({ ...explore, pdfsPerSite })}
             />
             <NumberSetting
               label="Crediti al massimo per ricerca"

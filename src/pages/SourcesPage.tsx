@@ -362,7 +362,7 @@ export function SourcesPage({ active }: Props) {
 
   async function readNewSites() {
     if (!pendingSites) return;
-    const { pagesPerSite, schoolPdfs } = loadExplorePrefs();
+    const { pagesPerSite, pdfsPerSite } = loadExplorePrefs();
     const confirmed = await confirmDialog({
       title: `Leggere ${pendingSites.toLocaleString("it-IT")} siti?`,
       description:
@@ -378,7 +378,7 @@ export function SourcesPage({ active }: Props) {
         regione: null,
         limit: 50,
         maxPages: pagesPerSite,
-        maxPdfs: schoolPdfs,
+        maxPdfs: pdfsPerSite,
         maxCredits: settings?.max_credits_per_run ?? 0,
       });
       return `${summary.lead_count.toLocaleString("it-IT")} indirizzi, ${summary.page_count.toLocaleString("it-IT")} pagine lette`;
@@ -387,7 +387,7 @@ export function SourcesPage({ active }: Props) {
 
   async function readSeedList(list: SeedListView) {
     if (!list.pending) return;
-    const { pagesPerSite, schoolPdfs } = loadExplorePrefs();
+    const { pagesPerSite, pdfsPerSite } = loadExplorePrefs();
     const confirmed = await confirmDialog({
       title: `Leggere la lista ${list.list_name}?`,
       description: `${list.pending.toLocaleString("it-IT")} siti di questa lista sono ancora da leggere. L'app ne legge una parte e salva gli indirizzi trovati.`,
@@ -402,7 +402,7 @@ export function SourcesPage({ active }: Props) {
         regione: null,
         limit: 50,
         maxPages: pagesPerSite,
-        maxPdfs: schoolPdfs,
+        maxPdfs: pdfsPerSite,
         maxCredits: settings?.max_credits_per_run ?? 0,
       });
       return `${list.list_name}: ${summary.lead_count.toLocaleString("it-IT")} indirizzi, ${summary.page_count.toLocaleString("it-IT")} pagine lette`;

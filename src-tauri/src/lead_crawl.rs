@@ -870,12 +870,40 @@ fn pending_seeds(
         .collect())
 }
 
-fn host_status(has_pages: bool, retry_later: bool) -> Option<&'static str> {
-    match (has_pages, retry_later) {
+const MIN_PAGES_TO_KEEP_INTERRUPTED: usize = 2;
+
+fn host_status(pages_read: usize, retry_later: bool, user_stopped: bool) -> Option<&'static str> {
+    match (pages_read, retry_later) {
+        (pages, true) if user_stopped && pages >= MIN_PAGES_TO_KEEP_INTERRUPTED => Some("crawled"),
         (_, true) => None,
-        (true, false) => Some("crawled"),
-        (false, false) => Some("failed"),
+        (0, false) => Some("failed"),
+        (_, false) => Some("crawled"),
     }
+}
+
+fn reopen_shallow_hosts(
+    db: &Connection,
+    filter: SeedFilter,
+    max_pages: i64,
+) -> Result<usize, String> {
+    db.execute(
+        "UPDATE search_seeds SET status='pending', error=NULL
+         WHERE status='crawled' AND max_pages>0 AND max_pages<?1
+           AND host IN (
+               SELECT host FROM search_seeds
+               WHERE status='crawled' AND max_pages>0 AND max_pages<?1 AND host IS NOT NULL
+                 AND (?2 IS NULL OR list_name=?2) AND (?3 IS NULL OR category=?3)
+                 AND (?4 IS NULL OR subcategory=?4) AND (?5 IS NULL OR regione=?5)
+           )",
+        params![
+            max_pages,
+            filter.list_name,
+            filter.category,
+            filter.subcategory,
+            filter.regione
+        ],
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn mark_host(
@@ -885,11 +913,12 @@ fn mark_host(
     lead_count: usize,
     error: Option<&str>,
     now: &str,
+    max_pages: i64,
 ) -> Result<(), String> {
     db.execute(
-        "UPDATE search_seeds SET status=?2, lead_count=?3, error=?4, crawled_at=?5
+        "UPDATE search_seeds SET status=?2, lead_count=?3, error=?4, crawled_at=?5, max_pages=?6
          WHERE host=?1 AND status='pending'",
-        params![host, status, lead_count as i64, error, now],
+        params![host, status, lead_count as i64, error, now, max_pages],
     )
     .map(|_| ())
     .map_err(|error| error.to_string())
@@ -1440,7 +1469,12 @@ pub(crate) async fn crawl_urls(
         }
         page_count += crawl.pages.len() as i64;
         pdf_found += crawl.pdf_found as i64;
-        let status = host_status(!crawl.pages.is_empty(), crawl.retry_later);
+        let status = host_status(
+            crawl.pages.len(),
+            crawl.retry_later,
+            CANCEL.load(Ordering::SeqCst),
+        );
+        let crawl_depth = job.max_pages;
         let first_error = crawl.errors.first().cloned();
         let host_credits = crawl.credits;
         let cursor = crawl.cursor.clone();
@@ -1461,6 +1495,7 @@ pub(crate) async fn crawl_urls(
                     count,
                     first_error.as_deref(),
                     &persist_now,
+                    crawl_depth,
                 )?;
             }
             add_host_credits(&db, &persist_host, host_credits)?;
@@ -1539,11 +1574,11 @@ pub(crate) async fn crawl_urls(
     if let Some(reason) = &halted {
         errors.insert(0, format!("Ricerca fermata: {reason}"));
     }
-    if let Some(limit) = &ai_limit {
-        errors.insert(
-            0,
-            format!("{AI_LIMIT_STOP}: {limit} I siti non ancora descritti restano da leggere e verranno ripresi alla prossima ricerca."),
-        );
+    let ai_stop = ai_limit.as_ref().map(|limit| {
+        format!("{AI_LIMIT_STOP}: {limit} I siti non ancora descritti restano da leggere e verranno ripresi alla prossima ricerca.")
+    });
+    if let Some(message) = &ai_stop {
+        errors.insert(0, message.clone());
     }
     let (finish_app, finish_run_id) = (app.clone(), run_id.clone());
     let status = match (&halted, cancelled) {
@@ -1595,7 +1630,7 @@ pub(crate) async fn crawl_urls(
         lead_count: lead_total,
         page_count,
         pdf_found,
-        errors: Vec::new(),
+        errors: ai_stop.into_iter().collect(),
     })
 }
 
@@ -1612,6 +1647,7 @@ pub(crate) async fn plan_lead_request(
     request: String,
     ai_model: Option<String>,
     ai_effort: Option<String>,
+    context: Option<crate::lead_ai::PlanContext>,
 ) -> Result<crate::lead_ai::LeadPlan, String> {
     let request = request.trim().to_owned();
     if request.is_empty() {
@@ -1631,7 +1667,8 @@ pub(crate) async fn plan_lead_request(
         .iter()
         .map(|entry| (entry.id, entry.name, entry.note))
         .collect();
-    ai.plan_request(&request, &sources).await
+    ai.plan_request(&request, &sources, &context.unwrap_or_default())
+        .await
 }
 
 pub(crate) fn reset_directory_cursor(db: &Connection, source_id: &str) -> Result<usize, String> {
@@ -1803,15 +1840,10 @@ pub(crate) struct ExploreEstimate {
     pub(crate) max_credits: u64,
 }
 
-pub(crate) fn estimate_sites(seeds: &[SeedRow], max_pages: i64, max_pdfs: i64) -> ExploreEstimate {
-    let schools = seeds
-        .iter()
-        .filter(|seed| seed.context.category.as_deref() == Some("Istruzione"))
-        .count() as u64;
+pub(crate) fn estimate_sites(seeds: &[SeedRow], max_pages: i64) -> ExploreEstimate {
     ExploreEstimate {
         sites: seeds.len(),
-        max_credits: seeds.len() as u64 * (1 + max_pages.max(1) as u64)
-            + schools * max_pdfs.max(0) as u64,
+        max_credits: seeds.len() as u64 * (1 + max_pages.max(1) as u64),
     }
 }
 
@@ -1838,7 +1870,7 @@ pub(crate) async fn estimate_explore(
 ) -> Result<ExploreEstimate, String> {
     let (list_name, category, subcategory, regione) = explore_filter(&request);
     let limit = request.limit.clamp(1, MAX_EXPLORE_SITES);
-    let (max_pages, max_pdfs) =
+    let (max_pages, _) =
         crate::discovery::clamp_run_limits(Some(request.max_pages), Some(request.max_pdfs));
     crate::database::blocking(move || {
         let seeds = pending_seeds(
@@ -1852,7 +1884,7 @@ pub(crate) async fn estimate_explore(
             limit,
             &chrono::Utc::now().to_rfc3339(),
         )?;
-        Ok(estimate_sites(&seeds, max_pages, max_pdfs))
+        Ok(estimate_sites(&seeds, max_pages))
     })
     .await
 }
@@ -1864,27 +1896,25 @@ pub(crate) async fn explore_seeds(
 ) -> Result<SearchRunSummary, String> {
     let (list_name, pick_category, pick_subcategory, pick_regione) = explore_filter(&request);
     let limit = request.limit.clamp(1, MAX_EXPLORE_SITES);
+    let (max_pages, max_pdfs) =
+        crate::discovery::clamp_run_limits(Some(request.max_pages), Some(request.max_pdfs));
     let pick_app = app.clone();
     let pick_list = list_name.clone();
     let seeds = crate::database::blocking(move || {
-        pending_seeds(
-            &*open_db(&pick_app)?,
-            SeedFilter {
-                list_name: pick_list.as_deref(),
-                category: pick_category.as_deref(),
-                subcategory: pick_subcategory.as_deref(),
-                regione: pick_regione.as_deref(),
-            },
-            limit,
-            &chrono::Utc::now().to_rfc3339(),
-        )
+        let db = open_db(&pick_app)?;
+        let filter = SeedFilter {
+            list_name: pick_list.as_deref(),
+            category: pick_category.as_deref(),
+            subcategory: pick_subcategory.as_deref(),
+            regione: pick_regione.as_deref(),
+        };
+        reopen_shallow_hosts(&db, filter, max_pages)?;
+        pending_seeds(&db, filter, limit, &chrono::Utc::now().to_rfc3339())
     })
     .await?;
     if seeds.is_empty() {
         return Err("Nessun sito da esplorare in questo elenco".to_owned());
     }
-    let (max_pages, max_pdfs) =
-        crate::discovery::clamp_run_limits(Some(request.max_pages), Some(request.max_pdfs));
     crawl_urls(
         app,
         CrawlJob {
@@ -2341,10 +2371,17 @@ pub(crate) async fn find_seed_sites(
 mod tests {
     #[test]
     fn host_stopped_midway_stays_pending() {
-        assert_eq!(host_status(true, false), Some("crawled"));
-        assert_eq!(host_status(true, true), None);
-        assert_eq!(host_status(false, true), None);
-        assert_eq!(host_status(false, false), Some("failed"));
+        assert_eq!(host_status(3, false, false), Some("crawled"));
+        assert_eq!(host_status(3, true, false), None);
+        assert_eq!(host_status(0, true, false), None);
+        assert_eq!(host_status(0, false, false), Some("failed"));
+    }
+
+    #[test]
+    fn host_stopped_by_the_user_after_real_work_is_not_read_again() {
+        assert_eq!(host_status(2, true, true), Some("crawled"));
+        assert_eq!(host_status(1, true, true), None);
+        assert_eq!(host_status(0, true, true), None);
     }
 
     #[test]
@@ -2651,7 +2688,7 @@ mod tests {
             now,
         )
         .unwrap();
-        mark_host(&db, "a.test", "crawled", 7, None, now).unwrap();
+        mark_host(&db, "a.test", "crawled", 7, None, now, 3).unwrap();
         add_host_credits(&db, "a.test", 12).unwrap();
         let run = create_run(
             &db,
@@ -2762,7 +2799,7 @@ mod tests {
                 .len(),
             1
         );
-        mark_host(&db, "a.example.test", "crawled", 3, None, now).unwrap();
+        mark_host(&db, "a.example.test", "crawled", 3, None, now, 3).unwrap();
         assert!(
             pending_seeds(&db, SeedFilter::default(), 10, now)
                 .unwrap()
@@ -2791,7 +2828,45 @@ mod tests {
     }
 
     #[test]
-    fn lead_crawl_estimate_counts_map_pages_and_school_pdfs() {
+    fn lead_crawl_reopens_crawled_hosts_only_when_the_page_limit_grows() {
+        let db = crate::test_support::migrated_db();
+        let now = "2026-01-01T00:00:00+00:00";
+        let seeds = [SeedRow {
+            url: Some("https://a.example.test".to_owned()),
+            ..SeedRow::default()
+        }];
+        insert_seeds(&db, "Lista", &seeds, now).unwrap();
+        mark_host(&db, "a.example.test", "crawled", 2, None, now, 3).unwrap();
+        for same_or_lower in [2, 3] {
+            assert_eq!(
+                reopen_shallow_hosts(&db, SeedFilter::default(), same_or_lower).unwrap(),
+                0
+            );
+        }
+        assert!(
+            pending_seeds(&db, SeedFilter::default(), 10, now)
+                .unwrap()
+                .is_empty()
+        );
+        let other_list = SeedFilter {
+            list_name: Some("Altra"),
+            ..SeedFilter::default()
+        };
+        assert_eq!(reopen_shallow_hosts(&db, other_list, 6).unwrap(), 0);
+        assert_eq!(
+            reopen_shallow_hosts(&db, SeedFilter::default(), 6).unwrap(),
+            1
+        );
+        assert_eq!(
+            pending_seeds(&db, SeedFilter::default(), 10, now)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn lead_crawl_estimate_counts_the_map_and_the_pages_but_not_local_pdfs() {
         let seed = |category: &str| SeedRow {
             url: Some("https://a.example.test".to_owned()),
             context: LeadContext {
@@ -2806,13 +2881,13 @@ mod tests {
             seed("Associazioni"),
         ];
         assert_eq!(
-            estimate_sites(&seeds, 3, 2),
+            estimate_sites(&seeds, 3),
             ExploreEstimate {
                 sites: 3,
-                max_credits: 14
+                max_credits: 12
             }
         );
-        assert_eq!(estimate_sites(&[], 3, 0).max_credits, 0);
+        assert_eq!(estimate_sites(&[], 3).max_credits, 0);
     }
 
     #[test]

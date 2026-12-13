@@ -13,6 +13,8 @@ import type {
   LeadFilters,
   LeadDirectory,
   LeadPlan,
+  PausedSearch,
+  PlanContext,
   SearchLeadList,
   SearchRunSummary,
   SearchRunView,
@@ -156,5 +158,12 @@ export const exportSearchLeadsTxt = (filters: LeadFilters, path: string) =>
 export const promoteSearchLeads = (filters: LeadFilters) =>
   invoke<PromoteSearchReport>("promote_search_leads", { filters });
 
-export const planLeadRequest = (request: string) =>
-  invoke<LeadPlan>("plan_lead_request", { request, ...aiChoice() });
+export const planLeadRequest = (request: string, context?: PlanContext) =>
+  invoke<LeadPlan>("plan_lead_request", { request, context: context ?? null, ...aiChoice() });
+
+export const pauseSearch = (query: string, plan: LeadPlan, message: string) =>
+  invoke<PausedSearch | null>("pause_search", { query, plan, message });
+
+export const getPausedSearch = () => invoke<PausedSearch | null>("get_paused_search");
+
+export const clearPausedSearch = () => invoke<void>("clear_paused_search");

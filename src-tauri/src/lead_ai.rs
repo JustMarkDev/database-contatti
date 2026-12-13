@@ -178,6 +178,7 @@ impl LeadAi {
         &self,
         request: &str,
         sources: &[(&str, &str, &str)],
+        context: &PlanContext,
     ) -> Result<LeadPlan, String> {
         let taxonomy: String = self
             .taxonomy
@@ -194,7 +195,7 @@ impl LeadAi {
         let ids: Vec<&str> = sources.iter().map(|(id, _, _)| *id).collect();
         let answer = self
             .ask(format!(
-                "Richiesta dell'utente: {request}\n\nL'utente cerca indirizzi email di enti. \
+                "{conversation}Richiesta dell'utente: {request}\n\nL'utente cerca indirizzi email di enti. \
                  Categorie e sottocategorie ammesse:\n{taxonomy}\nRegioni ammesse: {regions}\n\n\
                  Se la richiesta nomina un ruolo o una persona (per esempio «direttore artistico»), \
                  scegli l'ente che lo impiega (per esempio Cultura / Teatro) e non mettere il ruolo \
@@ -205,7 +206,9 @@ impl LeadAi {
                  \"subcategory\": sottocategoria o null, \"regione\": regione o null, \
                  \"sources\": [id delle fonti che contengono questi enti, al massimo {MAX_PLAN_SOURCES}, anche \
                  nessuna], \"web_query\": \"breve ricerca web in italiano per trovare i siti \
-                 di questi enti\"}}. Usa null quando la richiesta non lo dice."
+                 di questi enti\", \"note\": \"una frase breve in italiano: cosa hai capito o, se \
+                 la richiesta non è chiara, cosa ti serve sapere\"}}. Usa null quando la richiesta non lo dice.",
+                conversation = context.preamble(),
             ))
             .await?;
         Ok(parse_plan(&answer, &self.taxonomy, &ids, request))
@@ -391,13 +394,68 @@ fn text_field(value: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(crate) struct LeadPlan {
     pub(crate) category: Option<String>,
     pub(crate) subcategory: Option<String>,
     pub(crate) regione: Option<String>,
     pub(crate) source_ids: Vec<String>,
     pub(crate) web_query: String,
+    pub(crate) note: Option<String>,
+}
+
+const MAX_PLAN_HISTORY: usize = 6;
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct PlanContext {
+    pub(crate) previous: Option<LeadPlan>,
+    pub(crate) history: Vec<String>,
+}
+
+impl PlanContext {
+    fn preamble(&self) -> String {
+        let history: Vec<&str> = self
+            .history
+            .iter()
+            .map(|message| message.trim())
+            .filter(|message| !message.is_empty())
+            .rev()
+            .take(MAX_PLAN_HISTORY)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let previous = self
+            .previous
+            .as_ref()
+            .filter(|plan| plan.category.is_some());
+        if history.is_empty() && previous.is_none() {
+            return String::new();
+        }
+        let mut text = String::from("Conversazione finora, dal messaggio più vecchio:\n");
+        for message in &history {
+            text.push_str(&format!("- {message}\n"));
+        }
+        if let Some(plan) = previous {
+            let current = serde_json::json!({
+                "category": plan.category,
+                "subcategory": plan.subcategory,
+                "regione": plan.regione,
+                "web_query": plan.web_query,
+            });
+            text.push_str(&format!("Piano attuale: {current}\n"));
+        }
+        text.push_str(
+            "La richiesta che segue può essere un seguito che corregge o completa la precedente \
+             (per esempio «anche in Veneto», «solo i licei», «no, intendo i musei», «in tutta \
+             Italia», «e i comuni?»). In quel caso parti dal piano attuale e cambia soltanto ciò \
+             che l'utente chiede, lasciando uguale il resto. Se invece cambia argomento, ignora \
+             il piano attuale.\n\n",
+        );
+        text
+    }
 }
 
 pub(crate) fn parse_plan(
@@ -441,6 +499,7 @@ pub(crate) fn parse_plan(
         regione,
         source_ids: chosen,
         web_query: text_field(answer, "web_query").unwrap_or_else(|| fallback_query.to_owned()),
+        note: text_field(answer, "note"),
     }
 }
 
@@ -698,6 +757,52 @@ mod tests {
                 ..LeadPlan::default()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn lead_ai_plan_carries_the_conversation_into_follow_ups() {
+        let answer = serde_json::json!({
+            "category": "Enti religiosi", "subcategory": "Parrocchia", "regione": "Veneto",
+            "sources": [], "web_query": "parrocchie Veneto", "note": "Anche il Veneto."
+        });
+        let provider = Arc::new(ScriptedProvider::new(vec![Ok(answer.to_string())]));
+        let ai = LeadAi::with_provider(provider.clone(), taxonomy());
+        let context = PlanContext {
+            previous: Some(LeadPlan {
+                category: Some("Enti religiosi".to_owned()),
+                subcategory: Some("Parrocchia".to_owned()),
+                regione: Some("Lombardia".to_owned()),
+                web_query: "parrocchie Lombardia".to_owned(),
+                ..LeadPlan::default()
+            }),
+            history: vec!["parrocchie in Lombardia".to_owned()],
+        };
+        let plan = ai
+            .plan_request("anche in Veneto", &[], &context)
+            .await
+            .unwrap();
+        assert_eq!(plan.regione.as_deref(), Some("Veneto"));
+        assert_eq!(plan.note.as_deref(), Some("Anche il Veneto."));
+        let prompt = provider.last_user_prompt().unwrap();
+        assert!(prompt.contains("parrocchie in Lombardia"));
+        assert!(prompt.contains("Piano attuale"));
+        assert!(prompt.contains("\"regione\":\"Lombardia\""));
+        assert!(prompt.contains("Richiesta dell'utente: anche in Veneto"));
+
+        let fresh = PlanContext::default().preamble();
+        assert!(fresh.is_empty());
+    }
+
+    #[test]
+    fn lead_ai_plan_history_keeps_only_the_latest_messages() {
+        let context = PlanContext {
+            previous: None,
+            history: (0..10).map(|index| format!("messaggio {index}")).collect(),
+        };
+        let text = context.preamble();
+        assert!(!text.contains("messaggio 3"));
+        assert!(text.contains("messaggio 4") && text.contains("messaggio 9"));
+        assert!(!text.contains("Piano attuale"));
     }
 
     #[tokio::test]

@@ -100,6 +100,7 @@ const MIGRATION_NAMES: [&str; LATEST_SCHEMA_VERSION as usize] = [
     "prune-stale-history",
     "scheduled-jobs",
     "canonical-country-names",
+    "search-seed-crawl-depth",
 ];
 
 pub(crate) fn run_ordered_migrations(db: &Connection, fail_at: Option<i64>) -> Result<(), String> {
@@ -277,8 +278,22 @@ fn apply_migration(db: &Connection, version: i64) -> Result<(), String> {
         81 => migrate_prune_stale_history(db),
         82 => migrate_scheduled_jobs(db),
         83 => migrate_canonical_country_names(db),
+        84 => migrate_search_seed_crawl_depth(db),
         _ => Err(format!("unknown migration {version}")),
     }
+}
+
+fn migrate_search_seed_crawl_depth(db: &Connection) -> Result<(), String> {
+    if has_table(db, "search_seeds")?
+        && !table_columns(db, "search_seeds")?.contains(&"max_pages".to_owned())
+    {
+        db.execute(
+            "ALTER TABLE search_seeds ADD COLUMN max_pages INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn migrate_canonical_country_names(db: &Connection) -> Result<(), String> {
@@ -340,7 +355,7 @@ pub(crate) fn setup_schema(db: &Connection) -> Result<(), String> {
     run_ordered_migrations(db, None)
 }
 
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 83;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 84;
 
 pub(crate) const ACTIVE_TAXONOMY_VERSION: &str = "taxonomy-v1";
 
