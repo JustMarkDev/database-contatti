@@ -22,7 +22,7 @@ export const setNightmailApiKey = (apiKey: string) =>
 export const saveEmailProfile = (profile: {
   senderEmail: string;
   senderName: string;
-  postalAddress: string;
+  postalAddress?: string;
 }) => invoke<EmailSetup>("save_email_profile", { profile });
 export const getSenderStatus = () => invoke<SenderStatus>("get_sender_status");
 export const previewCampaignAudience = (audience: CampaignAudience) =>

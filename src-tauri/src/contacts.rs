@@ -470,7 +470,8 @@ fn contact_record(contact: &ImportContact, category: String, id: String) -> Cont
         category,
         subcategory: contact.subcategory.clone(),
         contact_kind: contact.contact_kind.clone(),
-        paese: contact.paese.clone(),
+        paese: crate::parsing::canonical_country(&contact.paese)
+            .unwrap_or_else(|| "Italia".to_owned()),
         is_pec: contact.is_pec,
         comune: contact.comune.clone(),
         provincia: contact.provincia.clone(),
@@ -902,8 +903,10 @@ pub(crate) fn merge_import_contact_into(
     if existing.contact_kind == "non_determinato" {
         existing.contact_kind = contact.contact_kind.clone();
     }
-    if existing.paese == "Italia" && contact.paese == "Svizzera" {
-        existing.paese = contact.paese.clone();
+    if existing.paese == "Italia"
+        && crate::parsing::canonical_country(&contact.paese).as_deref() == Some("Svizzera")
+    {
+        existing.paese = "Svizzera".to_owned();
     }
     existing.is_pec = existing.is_pec || contact.is_pec;
     if !preserve_inferred_classification {
@@ -958,8 +961,10 @@ pub(crate) fn merge_contact_record_into(existing: &mut ContactRecord, incoming: 
     if existing.contact_kind == "non_determinato" {
         existing.contact_kind = incoming.contact_kind;
     }
-    if existing.paese == "Italia" && incoming.paese == "Svizzera" {
-        existing.paese = incoming.paese;
+    if existing.paese == "Italia"
+        && crate::parsing::canonical_country(&incoming.paese).as_deref() == Some("Svizzera")
+    {
+        existing.paese = "Svizzera".to_owned();
     }
     existing.is_pec = existing.is_pec || incoming.is_pec;
     if !preserve_inferred_classification {

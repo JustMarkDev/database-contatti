@@ -609,7 +609,7 @@ fn error_message(status: reqwest::StatusCode, body: &Value) -> String {
     }
     let known = match code {
         "POSTAL_ADDRESS_REQUIRED" => {
-            "Manca l'indirizzo postale: aggiungilo nelle impostazioni di invio."
+            "Nightmail chiede un indirizzo postale per inviare: aggiungilo e riprova."
         }
         "EMPTY_AUDIENCE" => "Nessun contatto può ricevere questa campagna.",
         "CONTENT_REJECTED_SPAM" => {
@@ -805,9 +805,6 @@ fn setup_problem(setup: &EmailSetup) -> Option<String> {
             sender.email
         ));
     }
-    if setup.postal_address.is_none() {
-        return Some("Manca l'indirizzo postale, obbligatorio in fondo alle campagne.".to_owned());
-    }
     None
 }
 
@@ -850,7 +847,8 @@ pub(crate) async fn set_nightmail_api_key(
 pub(crate) struct EmailProfile {
     sender_email: String,
     sender_name: String,
-    postal_address: String,
+    #[serde(default)]
+    postal_address: Option<String>,
 }
 
 pub(crate) fn clean_postal_address(value: &str) -> Result<String, String> {
@@ -883,7 +881,12 @@ pub(crate) async fn save_email_profile(
     if name.is_empty() {
         return Err("Scrivi il nome del mittente.".to_owned());
     }
-    let postal = clean_postal_address(&profile.postal_address)?;
+    let postal = profile
+        .postal_address
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(clean_postal_address)
+        .transpose()?;
     let domains = sender_domains(&nightmail.get("/v1/domains").await?);
     let probe = EmailSetup {
         domains,
@@ -894,12 +897,14 @@ pub(crate) async fn save_email_profile(
             "Il dominio di {email} non è verificato su Nightmail: scegli un indirizzo su un dominio verificato."
         ));
     }
-    nightmail
-        .patch(
-            "/v1/settings/workspace",
-            &json!({ "postalAddress": postal }),
-        )
-        .await?;
+    if let Some(postal) = postal {
+        nightmail
+            .patch(
+                "/v1/settings/workspace",
+                &json!({ "postalAddress": postal }),
+            )
+            .await?;
+    }
     let sender = Sender { email, name };
     let handle = app.clone();
     crate::database::blocking(move || {
@@ -1819,7 +1824,7 @@ fn finding_text(rule_id: &str) -> Option<(&'static str, &'static str)> {
         ),
         "postal-address" => (
             "Manca l'indirizzo postale",
-            "Aggiungilo nelle impostazioni di invio: compare in fondo a ogni email.",
+            "Nightmail lo chiede per inviare: aggiungilo qui sotto.",
         ),
         "warmup" => (
             "Il mittente è in rodaggio",
@@ -3345,7 +3350,7 @@ mod tests {
                 status,
                 &json!({ "error": { "code": "POSTAL_ADDRESS_REQUIRED", "message": "x" } })
             ),
-            "Manca l'indirizzo postale: aggiungilo nelle impostazioni di invio."
+            "Nightmail chiede un indirizzo postale per inviare: aggiungilo e riprova."
         );
         assert_eq!(
             error_message(

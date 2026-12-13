@@ -99,6 +99,7 @@ const MIGRATION_NAMES: [&str; LATEST_SCHEMA_VERSION as usize] = [
     "index-safe-lookups",
     "prune-stale-history",
     "scheduled-jobs",
+    "canonical-country-names",
 ];
 
 pub(crate) fn run_ordered_migrations(db: &Connection, fail_at: Option<i64>) -> Result<(), String> {
@@ -275,8 +276,43 @@ fn apply_migration(db: &Connection, version: i64) -> Result<(), String> {
         80 => migrate_index_safe_lookups(db),
         81 => migrate_prune_stale_history(db),
         82 => migrate_scheduled_jobs(db),
+        83 => migrate_canonical_country_names(db),
         _ => Err(format!("unknown migration {version}")),
     }
+}
+
+fn migrate_canonical_country_names(db: &Connection) -> Result<(), String> {
+    for (table, nullable) in [("contacts", false), ("search_leads", true)] {
+        if !has_table(db, table)? || !table_columns(db, table)?.contains(&"paese".to_owned()) {
+            continue;
+        }
+        let values: Vec<String> = db
+            .prepare(&format!(
+                "SELECT DISTINCT paese FROM {table} WHERE paese IS NOT NULL"
+            ))
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<Vec<String>, _>>()
+            })
+            .map_err(|error| error.to_string())?;
+        for value in values {
+            let canonical = match crate::parsing::canonical_country(&value) {
+                Some(canonical) => Some(canonical),
+                None if nullable => None,
+                None => Some("Italia".to_owned()),
+            };
+            if canonical.as_deref() == Some(value.as_str()) {
+                continue;
+            }
+            db.execute(
+                &format!("UPDATE {table} SET paese=?1 WHERE paese=?2"),
+                params![canonical, value],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn schema_object_sql(
@@ -304,7 +340,7 @@ pub(crate) fn setup_schema(db: &Connection) -> Result<(), String> {
     run_ordered_migrations(db, None)
 }
 
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 82;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 83;
 
 pub(crate) const ACTIVE_TAXONOMY_VERSION: &str = "taxonomy-v1";
 

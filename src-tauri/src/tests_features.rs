@@ -2645,7 +2645,7 @@ fn discovery_pages() -> Vec<FetchedPage> {
 
 #[test]
 fn search_discovery_migration_creates_tables_fresh_and_upgrades_from_v46() {
-    assert_eq!(LATEST_SCHEMA_VERSION, 82);
+    assert_eq!(LATEST_SCHEMA_VERSION, 83);
 
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();

@@ -111,7 +111,6 @@ function SetupCard({
   const [senderEmail, setSenderEmail] = useState(
     setup.sender?.email ?? (readyDomains[0] ? `info@${readyDomains[0].name}` : ""),
   );
-  const [postalAddress, setPostalAddress] = useState(setup.postalAddress ?? "");
   const [saving, setSaving] = useState(false);
 
   async function saveKey(value: string) {
@@ -130,7 +129,7 @@ function SetupCard({
   async function saveProfile() {
     setSaving(true);
     try {
-      onChange(await saveEmailProfile({ senderEmail, senderName, postalAddress }));
+      onChange(await saveEmailProfile({ senderEmail, senderName }));
       toast.success("Mittente salvato");
       onClose?.();
     } catch (error) {
@@ -216,23 +215,8 @@ function SetupCard({
                 />
               </Field>
             </div>
-            <Field label="Indirizzo postale" hint="Obbligatorio: compare in piccolo in fondo.">
-              <textarea
-                aria-label="Indirizzo postale"
-                className="native-textarea"
-                rows={2}
-                value={postalAddress}
-                onChange={(event) => setPostalAddress(event.target.value)}
-                placeholder={"Via e numero\nCAP Città (Provincia)"}
-              />
-            </Field>
             <div className="email-setup-actions">
-              <Button
-                type="submit"
-                disabled={
-                  saving || !senderName.trim() || !senderEmail.trim() || !postalAddress.trim()
-                }
-              >
+              <Button type="submit" disabled={saving || !senderName.trim() || !senderEmail.trim()}>
                 Salva
               </Button>
               {setup.keyConfigured && !setup.keyFromEnv && (
