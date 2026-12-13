@@ -1058,6 +1058,37 @@ fn infer_geography_from_filename(file_name: &str) -> (Option<String>, Option<Str
     }
 }
 
+pub(crate) fn canonical_country(value: &str) -> Option<String> {
+    let key = normalize_key(value);
+    match key.as_str() {
+        "" => None,
+        "italia" | "italy" | "italie" | "italien" | "it" | "ita" => Some("Italia".to_owned()),
+        "svizzera"
+        | "switzerland"
+        | "suisse"
+        | "schweiz"
+        | "svizra"
+        | "ch"
+        | "che"
+        | "confederazioneelvetica" => Some("Svizzera".to_owned()),
+        _ => Some(
+            value
+                .split_whitespace()
+                .map(|word| {
+                    let mut chars = word.chars();
+                    chars.next().map_or_else(String::new, |first| {
+                        first
+                            .to_uppercase()
+                            .chain(chars.flat_map(char::to_lowercase))
+                            .collect()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+    }
+}
+
 fn infer_country(file: &ImportFile) -> &'static str {
     let context = normalize_key(&display_name(file));
     if ["svizzera", "suisse", "schweiz", "switzerland"]
