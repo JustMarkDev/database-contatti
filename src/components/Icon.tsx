@@ -10,6 +10,7 @@ import {
   FolderOpenIcon,
   Mail01Icon,
   File01Icon,
+  FilterIcon,
   PlusSignIcon,
   ViewIcon,
   PauseIcon,
@@ -40,6 +41,7 @@ export type IconName =
   | "download"
   | "file"
   | "folder"
+  | "filter"
   | "plus";
 
 const icons: Record<IconName, IconSvgElement> = {
@@ -61,6 +63,7 @@ const icons: Record<IconName, IconSvgElement> = {
   download: Download01Icon,
   file: File01Icon,
   folder: FolderOpenIcon,
+  filter: FilterIcon,
   plus: PlusSignIcon,
 };
 

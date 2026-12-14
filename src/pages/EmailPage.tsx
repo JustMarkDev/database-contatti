@@ -1329,9 +1329,9 @@ function Composer({
                   onChange={(event) => editByHand({ previewText: event.target.value })}
                 />
               </Field>
-              <Field label="HTML">
+              <Field label="Codice del messaggio">
                 <textarea
-                  aria-label="HTML dell'email"
+                  aria-label="Codice del messaggio"
                   className="native-textarea email-html-input"
                   rows={10}
                   spellCheck={false}
@@ -1639,11 +1639,12 @@ export function EmailPage({
   }, []);
 
   return (
-    <section className="content-island" aria-label="Invio Email" hidden={!active}>
+    <section className="content-island" aria-label="Email" hidden={!active}>
       <div className="island-section island-section-header">
         <header className="topbar">
           <div>
-            <h1>Invio Email</h1>
+            <h1>Email</h1>
+            <p className="topbar-description">Prepara e invia le tue email.</p>
           </div>
           {hasSender && setup?.sender && (
             <div className="header-metrics">

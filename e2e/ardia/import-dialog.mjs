@@ -17,12 +17,12 @@ async function openPage(label) {
 }
 
 await openPage("Contatti");
-await page.wait({ text: "Indirizzi importati, deduplicati e classificati." });
-await page.click("text=Importa contatti");
-await page.wait({ text: "Seleziona file" });
+await page.wait({ text: "La tua rubrica. Importa, cerca e tieni in ordine i contatti." });
+await page.click("text=Aggiungi contatti");
+await page.wait({ text: "Importa da file" });
 
 const menu = await page.evaluate(() => {
-  const element = document.querySelector("[role='menu'][aria-label='Tipo di importazione']");
+  const element = document.querySelector("[role='menu'][aria-label='Come aggiungere contatti']");
   if (!element) return null;
   return {
     label: element.getAttribute("aria-label"),
@@ -32,10 +32,11 @@ const menu = await page.evaluate(() => {
   };
 });
 
-if (!menu) throw new Error("menu di importazione non aperto");
-assertEqual(menu.label, "Tipo di importazione", "etichetta menu");
-assertEqual(menu.items.length, 2, "numero voci menu");
-assertEqual(menu.items[0], "Seleziona file", "prima voce menu");
-assertEqual(menu.items[1], "Seleziona cartelle", "seconda voce menu");
+if (!menu) throw new Error("menu di aggiunta non aperto");
+assertEqual(menu.label, "Come aggiungere contatti", "etichetta menu");
+assertEqual(menu.items.length, 3, "numero voci menu");
+assertEqual(menu.items[0], "Importa da file", "prima voce menu");
+assertEqual(menu.items[1], "Importa da cartella", "seconda voce menu");
+assertEqual(menu.items[2], "Cerca nuovi contatti", "terza voce menu");
 
 return { page: "import-dialog", items: menu.items };

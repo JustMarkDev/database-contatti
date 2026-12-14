@@ -3431,7 +3431,7 @@ fn deterministic_raw_context_backfill_migration_populates_empty_contact_fields()
     assert_eq!(comune, Some("Agliè".to_string()));
     assert_eq!(prov, Some("Torino".to_string()));
     assert_eq!(reg, Some("Piemonte".to_string()));
-    assert_eq!(macroarea, Some("Nord-Ovest".to_string()));
+    assert_eq!(macroarea, Some("Nord".to_string()));
 }
 
 #[test]

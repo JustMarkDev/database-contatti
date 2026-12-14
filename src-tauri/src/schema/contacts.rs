@@ -616,19 +616,7 @@ pub(crate) fn macroarea_sql() -> String {
     format!("CASE lower(replace(trim(regione),'-',' ')){arms} END")
 }
 
-pub(crate) fn migrate_macroarea_from_regione(db: &Connection) -> Result<(), String> {
-    let generated: bool = db
-        .query_row(
-            "SELECT hidden=2 FROM pragma_table_xinfo('contacts') WHERE name='macroarea'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?
-        .unwrap_or(false);
-    if generated {
-        return Ok(());
-    }
+fn rebuild_macroarea_column(db: &Connection) -> Result<(), String> {
     let triggers: Vec<(String, String)> = db
         .prepare(
             "SELECT name,sql FROM sqlite_master
@@ -659,6 +647,26 @@ pub(crate) fn migrate_macroarea_from_regione(db: &Connection) -> Result<(), Stri
             .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+pub(crate) fn migrate_macroarea_from_regione(db: &Connection) -> Result<(), String> {
+    let generated: bool = db
+        .query_row(
+            "SELECT hidden=2 FROM pragma_table_xinfo('contacts') WHERE name='macroarea'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .unwrap_or(false);
+    if generated {
+        return Ok(());
+    }
+    rebuild_macroarea_column(db)
+}
+
+pub(crate) fn migrate_merge_north_macroarea(db: &Connection) -> Result<(), String> {
+    rebuild_macroarea_column(db)
 }
 
 pub(crate) fn migrate_pec_label_detection(db: &Connection) -> Result<(), String> {
@@ -949,6 +957,44 @@ pub(crate) fn migrate_scheduled_jobs(db: &Connection) -> Result<(), String> {
              created_at INTEGER NOT NULL,
              updated_at INTEGER NOT NULL
          );
+         CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled,status,next_run_at);",
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn migrate_import_contact_tasks(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "ALTER TABLE scheduled_jobs RENAME TO scheduled_jobs_legacy;
+         DROP INDEX IF EXISTS idx_scheduled_jobs_due;
+         CREATE TABLE scheduled_jobs (
+             id TEXT PRIMARY KEY,
+             kind TEXT NOT NULL CHECK(kind IN ('contact_search','ai_enrichment','import_contacts')),
+             label TEXT NOT NULL,
+             request TEXT NOT NULL DEFAULT '',
+             reclassify_all INTEGER NOT NULL DEFAULT 0 CHECK(reclassify_all IN (0,1)),
+             every_minutes INTEGER CHECK(every_minutes IS NULL OR every_minutes>=60),
+             enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+             next_run_at INTEGER,
+             status TEXT NOT NULL DEFAULT 'idle' CHECK(status IN ('idle','running')),
+             last_started_at INTEGER,
+             last_finished_at INTEGER,
+             last_outcome TEXT CHECK(last_outcome IS NULL OR last_outcome IN ('ok','error')),
+             last_summary TEXT,
+             run_count INTEGER NOT NULL DEFAULT 0,
+             created_by TEXT NOT NULL DEFAULT 'app',
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL
+         );
+         INSERT INTO scheduled_jobs(
+             id,kind,label,request,reclassify_all,every_minutes,enabled,next_run_at,status,
+             last_started_at,last_finished_at,last_outcome,last_summary,run_count,created_by,
+             created_at,updated_at
+         )
+         SELECT id,kind,label,request,reclassify_all,every_minutes,enabled,next_run_at,status,
+             last_started_at,last_finished_at,last_outcome,last_summary,run_count,created_by,
+             created_at,updated_at
+         FROM scheduled_jobs_legacy;
+         DROP TABLE scheduled_jobs_legacy;
          CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled,status,next_run_at);",
     )
     .map_err(|error| error.to_string())

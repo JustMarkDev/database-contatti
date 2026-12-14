@@ -43,7 +43,7 @@ const SERVICES: Array<{
   {
     key: "contextdev",
     title: "Ricerca siti",
-    description: "Trova i siti quando cerchi lead.",
+    description: "Trova i siti giusti per la ricerca.",
     step: 3,
   },
 ];

@@ -4,10 +4,18 @@ use std::time::Duration;
 
 pub(crate) const KIND_CONTACT_SEARCH: &str = "contact_search";
 pub(crate) const KIND_AI_ENRICHMENT: &str = "ai_enrichment";
+pub(crate) const KIND_IMPORT_CONTACTS: &str = "import_contacts";
 const PREFS_KEY: &str = "automation_prefs";
 const MAX_SITES_PER_RUN: usize = 500;
 const MAX_EXPLORE_ROUNDS: usize = 50;
 const TICK: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Deserialize)]
+struct ImportTask {
+    paths: Vec<String>,
+    #[serde(default)]
+    category: String,
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub(crate) struct Task {
@@ -105,7 +113,20 @@ pub(crate) fn queue_task(
         }
         KIND_CONTACT_SEARCH => format!("Cerca contatti: {request}"),
         KIND_AI_ENRICHMENT if reclassify_all => "Riclassifica tutto il database".to_owned(),
-        KIND_AI_ENRICHMENT => "Arricchisci database".to_owned(),
+        KIND_AI_ENRICHMENT => "Completa i dati dei contatti".to_owned(),
+        KIND_IMPORT_CONTACTS => {
+            let task: ImportTask = serde_json::from_str(request)
+                .map_err(|_| "Elenco dei file da importare non valido".to_owned())?;
+            if task.paths.is_empty() {
+                return Err("Nessun file o cartella da importare".to_owned());
+            }
+            let count = task.paths.len();
+            if count == 1 {
+                "Importa 1 file o cartella".to_owned()
+            } else {
+                format!("Importa {count} file o cartelle")
+            }
+        }
         other => return Err(format!("Tipo di attività non valido: {other:?}")),
     };
     let id = crate::contacts::new_contact_id();
@@ -203,6 +224,10 @@ fn blocking<T: Send + 'static>(
 
 fn add(totals: (i64, i64), summary: &crate::SearchRunSummary) -> (i64, i64) {
     (totals.0 + summary.lead_count, totals.1 + summary.page_count)
+}
+
+fn add_pair(totals: (i64, i64), part: (i64, i64)) -> (i64, i64) {
+    (totals.0 + part.0, totals.1 + part.1)
 }
 
 fn ai_stop(summary: &crate::SearchRunSummary) -> Option<String> {
@@ -303,12 +328,22 @@ pub(crate) async fn run_contact_search(
         None,
     )
     .await?;
-    let (Some(category), Some(subcategory)) = (plan.category.clone(), plan.subcategory.clone())
-    else {
+    let Some(category) = plan.category.clone() else {
         return Err(format!(
             "Non ho capito il tipo di ente in «{request}»: riscrivi la richiesta con il tipo di ente (per esempio «pro loco in Lombardia»)"
         ));
     };
+    let mut targets = plan.subcategories.clone();
+    if targets.is_empty()
+        && let Some(subcategory) = plan.subcategory.clone()
+    {
+        targets.push(subcategory);
+    }
+    if targets.is_empty() {
+        return Err(format!(
+            "Non ho capito il tipo di ente in «{request}»: riscrivi la richiesta con il tipo di ente (per esempio «pro loco in Lombardia»)"
+        ));
+    }
     let max_pages = prefs
         .pages_per_site
         .unwrap_or(crate::discovery::DEFAULT_MAX_PAGES_PER_DOMAIN)
@@ -324,21 +359,29 @@ pub(crate) async fn run_contact_search(
     } else {
         MAX_SITES_PER_RUN
     };
-    let scope = SearchScope {
+    let regione = plan
+        .regione
+        .clone()
+        .filter(|value| !value.trim().is_empty());
+    let make_scope = |subcategory: &str| SearchScope {
         category: category.clone(),
-        subcategory: subcategory.clone(),
-        regione: plan
-            .regione
-            .clone()
-            .filter(|value| !value.trim().is_empty()),
+        subcategory: subcategory.to_owned(),
+        regione: regione.clone(),
         limit,
         max_pages,
         max_pdfs,
         max_credits: cap,
-        prefs,
+        prefs: prefs.clone(),
     };
+    let scopes: Vec<SearchScope> = targets.iter().map(|target| make_scope(target)).collect();
     let mut notes = Vec::new();
-    let mut totals = read_all_sites(app, &scope).await?;
+    let mut totals = (0, 0);
+    for scope in &scopes {
+        if crate::lead_crawl::cancelled() {
+            break;
+        }
+        totals = add_pair(totals, read_all_sites(app, scope).await?);
+    }
     if totals.0 == 0 && !plan.source_ids.is_empty() {
         for source_id in &plan.source_ids {
             if crate::lead_crawl::cancelled() {
@@ -346,8 +389,8 @@ pub(crate) async fn run_contact_search(
             }
             let request = crate::lead_crawl::DirectoryRequest {
                 source_id: Some(source_id.clone()),
-                ai_model: scope.prefs.ai_model.clone(),
-                ai_effort: scope.prefs.ai_effort.clone(),
+                ai_model: prefs.ai_model.clone(),
+                ai_effort: prefs.ai_effort.clone(),
                 ..crate::lead_crawl::DirectoryRequest::default()
             };
             match crate::lead_crawl::explore_directory(app.clone(), request).await {
@@ -360,50 +403,86 @@ pub(crate) async fn run_contact_search(
                 Err(error) => notes.push(format!("{source_id}: {error}")),
             }
         }
-        let again = read_all_sites(app, &scope).await?;
-        totals = (totals.0 + again.0, totals.1 + again.1);
+        for scope in &scopes {
+            if crate::lead_crawl::cancelled() {
+                break;
+            }
+            totals = add_pair(totals, read_all_sites(app, scope).await?);
+        }
     }
     if totals.0 == 0 && !crate::lead_crawl::cancelled() {
-        let discovery = crate::lead_candidates::SearchDiscoveryRequest {
-            query: Some(plan.web_query.trim().to_owned()).filter(|query| !query.is_empty()),
-            category: Some(category.clone()),
-            subcategory: Some(subcategory.clone()),
-            regione: scope.regione.clone(),
-            max_credits: cap,
-            ..crate::lead_candidates::SearchDiscoveryRequest::default()
-        };
-        if let Err(error) = crate::lead_candidates::discover_by_search(app.clone(), discovery).await
-        {
-            notes.push(format!("Ricerca web: {error}"));
-        }
-        if settings.maps_enabled {
-            let maps = crate::lead_candidates::SearchDiscoveryRequest {
+        for scope in &scopes {
+            if crate::lead_crawl::cancelled() {
+                break;
+            }
+            let discovery = crate::lead_candidates::SearchDiscoveryRequest {
+                query: Some(plan.web_query.trim().to_owned()).filter(|query| !query.is_empty()),
                 category: Some(category.clone()),
-                subcategory: Some(subcategory.clone()),
+                subcategory: Some(scope.subcategory.clone()),
                 regione: scope.regione.clone(),
                 max_credits: cap,
                 ..crate::lead_candidates::SearchDiscoveryRequest::default()
             };
-            if let Err(error) = crate::lead_candidates::discover_by_maps(app.clone(), maps).await {
-                notes.push(format!("Google Maps: {error}"));
+            if let Err(error) =
+                crate::lead_candidates::discover_by_search(app.clone(), discovery).await
+            {
+                notes.push(format!("Ricerca web: {error}"));
+            }
+            if settings.maps_enabled {
+                let maps = crate::lead_candidates::SearchDiscoveryRequest {
+                    category: Some(category.clone()),
+                    subcategory: Some(scope.subcategory.clone()),
+                    regione: scope.regione.clone(),
+                    max_credits: cap,
+                    ..crate::lead_candidates::SearchDiscoveryRequest::default()
+                };
+                if let Err(error) =
+                    crate::lead_candidates::discover_by_maps(app.clone(), maps).await
+                {
+                    notes.push(format!("Google Maps: {error}"));
+                }
             }
         }
-        let again = read_all_sites(app, &scope).await?;
-        totals = (totals.0 + again.0, totals.1 + again.1);
+        for scope in &scopes {
+            if crate::lead_crawl::cancelled() {
+                break;
+            }
+            totals = add_pair(totals, read_all_sites(app, scope).await?);
+        }
     }
-    let place = scope
-        .regione
+    let place = regione
         .as_deref()
         .map(|regione| format!(", {regione}"))
         .unwrap_or_default();
     let mut summary = format!(
-        "{} indirizzi nuovi da {} pagine ({category} / {subcategory}{place})",
-        totals.0, totals.1
+        "{} indirizzi nuovi da {} pagine ({category} / {}{place})",
+        totals.0,
+        totals.1,
+        targets.join(", ")
     );
     if !notes.is_empty() {
         summary.push_str(&format!(". Avvisi: {}", notes.join("; ")));
     }
     Ok(summary)
+}
+
+pub(crate) async fn run_import_contacts(
+    app: &tauri::AppHandle,
+    request: &str,
+) -> Result<String, String> {
+    let task: ImportTask = serde_json::from_str(request)
+        .map_err(|_| "Elenco dei file da importare non valido".to_owned())?;
+    if task.paths.is_empty() {
+        return Err("Nessun file o cartella da importare".to_owned());
+    }
+    let report =
+        crate::imports::import_contact_paths(app.clone(), task.paths, task.category).await?;
+    Ok(format!(
+        "Importazione completata: {} nuovi contatti, {} aggiornati da {} file",
+        report.new_canonical_contacts,
+        report.existing_contacts_updated,
+        report.files.len()
+    ))
 }
 
 pub(crate) async fn run_ai_enrichment(
@@ -432,9 +511,10 @@ pub(crate) async fn run_ai_enrichment(
         serde_json::from_value(request).map_err(|error| error.to_string())?;
     crate::ai_commands::start_ai_classification(app.clone(), request).await?;
     Ok(if reclassify_all {
-        "Riclassificazione completa avviata: segui l'avanzamento in Classificazione IA".to_owned()
+        "Riclassificazione completa avviata: segui l'avanzamento in Contatti → Completa i dati"
+            .to_owned()
     } else {
-        "Arricchimento avviato: segui l'avanzamento in Classificazione IA".to_owned()
+        "Completamento avviato: segui l'avanzamento in Contatti → Completa i dati".to_owned()
     })
 }
 
@@ -442,6 +522,7 @@ async fn execute(app: &tauri::AppHandle, job: &Task) -> Result<String, String> {
     match job.kind.as_str() {
         KIND_CONTACT_SEARCH => run_contact_search(app, &job.request).await,
         KIND_AI_ENRICHMENT => run_ai_enrichment(app, job.reclassify_all).await,
+        KIND_IMPORT_CONTACTS => run_import_contacts(app, &job.request).await,
         other => Err(format!("Tipo di automazione sconosciuto: {other}")),
     }
 }

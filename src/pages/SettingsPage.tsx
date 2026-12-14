@@ -2,8 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { detectOpencode, detectSubq, getSubqApiKey, setSubqApiKey } from "../api/ai";
 import { getMcpCommand, syncAutomationPrefs } from "../api/agentTasks";
 import { exportDatabaseBackup, importDatabaseBackup } from "../api/backup";
-import { clearBlacklist } from "../api/blacklist";
-import { clearContacts, refreshDashboard } from "../api/contacts";
+import { refreshDashboard } from "../api/contacts";
 import {
   getContextdevApiKey,
   getContextdevSettings,
@@ -94,44 +93,17 @@ function formatCount(value: number) {
   return value.toLocaleString("it-IT");
 }
 
-type Tab = "services" | "credits" | "data";
+type Tab = "services" | "credits" | "search" | "data";
 
 type Props = {
   active: boolean;
   busy: boolean;
   setBusy: (value: string | false) => void;
-  databaseTotal: number;
-  blacklistCount: number;
   onSummary: (contacts: number, blacklist: number, reviewCount: number) => void | Promise<void>;
-  onDatabaseCleared?: () => void;
   onDatabaseRestored?: () => void | Promise<void>;
   onBlacklistCount: (value: number) => void | Promise<void>;
   onOpenSetup?: () => void;
 };
-
-async function confirmDestructiveAction(kind: "database" | "blacklist") {
-  const database = kind === "database";
-  const firstConfirmed = await confirmDialog({
-    title: database ? "Eliminare tutti i contatti?" : "Eliminare tutta la blacklist?",
-    description: database
-      ? "Cancella tutti i contatti. La blacklist resta. Non si può annullare."
-      : "Cancella tutti gli indirizzi in blacklist. Non si può annullare.",
-    actionLabel: "Continua",
-    cancelLabel: "Annulla",
-    variant: "destructive",
-  });
-  if (!firstConfirmed) return false;
-
-  return confirmDialog({
-    title: "Conferma definitiva",
-    description: database
-      ? "I contatti saranno eliminati per sempre."
-      : "La blacklist sarà eliminata per sempre.",
-    actionLabel: "Elimina definitivamente",
-    cancelLabel: "Annulla",
-    variant: "destructive",
-  });
-}
 
 function SettingsGroup({
   title,
@@ -399,12 +371,12 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
                 })
               }
             >
-              <SelectTrigger aria-label="Effort OpenCode">
+              <SelectTrigger aria-label="Impegno del modello">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="default">
-                  Effort predefinito{defaultEffort ? ` (${defaultEffort})` : ""}
+                  Impegno predefinito{defaultEffort ? ` (${defaultEffort})` : ""}
                 </SelectItem>
                 {EFFORT_LEVELS.map((level) => (
                   <SelectItem key={level} value={level}>
@@ -441,9 +413,13 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
       </ServiceRow>
       {mcpCommand && (
         <ServiceRow
-          name="Agenti esterni (MCP)"
-          role="Leggono i contatti e avviano ricerche: registra questo comando nel client MCP"
+          name="Assistenti AI (MCP)"
+          role="Leggono i contatti e avviano ricerche da soli: incolla questo comando nel programma che usi"
         >
+          <p className="settings-note">
+            Può leggere ed esportare i contatti, importare file, avviare ricerche e completare i
+            dati in background.
+          </p>
           <div className="flex flex-wrap items-center gap-2">
             <code className="settings-code" aria-label="Comando MCP">
               {mcpCommand}
@@ -544,7 +520,7 @@ function UsageHistory({ history }: { history: ContextDevUsageHistory | null }) {
             <strong>{formatCount(history.history.total_credits_used)}</strong> crediti ·{" "}
             {formatCount(history.history.total_request_count)} richieste
           </p>
-          <div className="usage-bars" role="img" aria-label="Crediti context.dev usati per giorno">
+          <div className="usage-bars" role="img" aria-label="Crediti usati ogni giorno">
             {days.map((day) => (
               <span
                 key={day.start}
@@ -563,8 +539,8 @@ function UsageHistory({ history }: { history: ContextDevUsageHistory | null }) {
               <TableHead>Ricerca</TableHead>
               <TableHead>Data</TableHead>
               <TableHead className="text-right">Crediti</TableHead>
-              <TableHead className="text-right">Gratuite</TableHead>
-              <TableHead className="text-right">Lead</TableHead>
+              <TableHead className="text-right">Letture gratuite</TableHead>
+              <TableHead className="text-right">Contatti</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -589,13 +565,6 @@ function CreditsTab({ active }: { active: boolean }) {
   const [contextdev, setContextdev] = useState<ContextDevSettings | null>(null);
   const [usage, setUsage] = useState<ContextDevUsage | null>(null);
   const [history, setHistory] = useState<ContextDevUsageHistory | null>(null);
-  const [explore, setExplore] = useState<ExplorePrefs>(loadExplorePrefs);
-
-  function updateExplore(next: ExplorePrefs) {
-    setExplore(next);
-    saveExplorePrefs(next);
-    void syncAutomationPrefs();
-  }
 
   useEffect(() => {
     if (!active) return;
@@ -664,7 +633,7 @@ function CreditsTab({ active }: { active: boolean }) {
         </dl>
         {topupWithoutBudget && (
           <Badge className="self-start" variant="warning">
-            Auto-Topup senza budget
+            Ricarica automatica senza budget
           </Badge>
         )}
         {usage?.problem && <p className="settings-note">{usage.problem}</p>}
@@ -678,6 +647,54 @@ function CreditsTab({ active }: { active: boolean }) {
               }
             />
             Usa prima le letture gratuite
+          </label>
+        )}
+      </SettingsGroup>
+
+      <UsageHistory history={history} />
+    </>
+  );
+}
+
+function SearchSettingsTab({ active }: { active: boolean }) {
+  const [contextdev, setContextdev] = useState<ContextDevSettings | null>(null);
+  const [explore, setExplore] = useState<ExplorePrefs>(loadExplorePrefs);
+
+  function updateExplore(next: ExplorePrefs) {
+    setExplore(next);
+    saveExplorePrefs(next);
+    void syncAutomationPrefs();
+  }
+
+  useEffect(() => {
+    if (!active) return;
+    void getContextdevSettings().then(setContextdev, () => setContextdev(null));
+  }, [active]);
+
+  async function saveContextdev(next: ContextDevSettings) {
+    try {
+      setContextdev(await setContextdevSettings(next));
+    } catch (error) {
+      toast.error(String(error));
+    }
+  }
+
+  return (
+    <>
+      <SettingsGroup title="Come trova siti nuovi">
+        <p className="settings-note">
+          La ricerca web e i link in uscita dai siti già letti sono sempre attivi.
+        </p>
+        {contextdev && (
+          <label className="settings-check">
+            <input
+              type="checkbox"
+              checked={contextdev.maps_enabled}
+              onChange={(event) =>
+                void saveContextdev({ ...contextdev, maps_enabled: event.currentTarget.checked })
+              }
+            />
+            Usa anche Google Maps
           </label>
         )}
       </SettingsGroup>
@@ -716,8 +733,6 @@ function CreditsTab({ active }: { active: boolean }) {
           </div>
         </SettingsGroup>
       )}
-
-      <UsageHistory history={history} />
     </>
   );
 }
@@ -726,10 +741,7 @@ export function SettingsPage({
   active,
   busy,
   setBusy,
-  databaseTotal,
-  blacklistCount,
   onSummary,
-  onDatabaseCleared,
   onDatabaseRestored,
   onBlacklistCount,
   onOpenSetup,
@@ -757,33 +769,33 @@ export function SettingsPage({
     try {
       const today = new Date().toISOString().slice(0, 10);
       const path = await platform.saveFile({
-        defaultPath: `database_contatti_backup_${today}.zip`,
+        defaultPath: `copia-contatti-${today}.zip`,
         filters: [
-          { name: "Archivio di backup ZIP (.zip)", extensions: ["zip"] },
+          { name: "Copia di sicurezza (.zip)", extensions: ["zip"] },
           { name: "Database SQLite (.sqlite3, .db)", extensions: ["sqlite3", "db"] },
         ],
       });
       if (!path) return;
 
-      setBusy("Backup in corso");
-      const toastId = toast.loading("Creo il backup…");
+      setBusy("Copia di sicurezza in corso");
+      const toastId = toast.loading("Creo la copia di sicurezza…");
       try {
         const report = await exportDatabaseBackup(path);
         const sizeDisplay =
           report.size_bytes >= 1024 * 1024 * 1024
             ? `${(report.size_bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
             : `${(report.size_bytes / (1024 * 1024)).toFixed(1)} MB`;
-        toast.success(`Backup esportato (${sizeDisplay})`, {
+        toast.success(`Copia di sicurezza salvata (${sizeDisplay})`, {
           id: toastId,
           description: report.path,
         });
       } catch (error) {
-        toast.error("Backup non riuscito", { id: toastId, description: String(error) });
+        toast.error("Copia di sicurezza non riuscita", { id: toastId, description: String(error) });
       } finally {
         setBusy(false);
       }
     } catch (error) {
-      toast.error("Impossibile salvare il backup", { description: String(error) });
+      toast.error("Impossibile salvare la copia di sicurezza", { description: String(error) });
     }
   }
 
@@ -791,23 +803,23 @@ export function SettingsPage({
     try {
       const selected = await platform.openFiles({
         multiple: false,
-        filters: [{ name: "Backup del database", extensions: ["zip", "sqlite3", "db"] }],
+        filters: [{ name: "Copia di sicurezza", extensions: ["zip", "sqlite3", "db"] }],
       });
       if (!selected) return;
       const filePath = Array.isArray(selected) ? selected[0] : selected;
       if (!filePath) return;
 
       const confirmed = await confirmDialog({
-        title: "Ripristinare il backup?",
+        title: "Ripristinare la copia di sicurezza?",
         description: "Tutti i dati attuali vengono sostituiti. Non si può annullare.",
-        actionLabel: "Ripristina database",
+        actionLabel: "Ripristina",
         cancelLabel: "Annulla",
         variant: "destructive",
       });
       if (!confirmed) return;
 
-      setBusy("Ripristino database in corso");
-      const toastId = toast.loading("Ripristino il database…");
+      setBusy("Ripristino in corso");
+      const toastId = toast.loading("Ripristino la copia…");
       try {
         const report = await importDatabaseBackup(filePath);
         if (onDatabaseRestored) {
@@ -821,9 +833,9 @@ export function SettingsPage({
           );
           await onBlacklistCount(dashboard.blacklist_count);
         }
-        toast.success("Database ripristinato", {
+        toast.success("Copia ripristinata", {
           id: toastId,
-          description: `${report.contact_count.toLocaleString("it-IT")} contatti, ${report.blacklist_count.toLocaleString("it-IT")} in blacklist.`,
+          description: `${report.contact_count.toLocaleString("it-IT")} contatti, ${report.blacklist_count.toLocaleString("it-IT")} esclusi.`,
         });
       } catch (error) {
         toast.error("Ripristino non riuscito", { id: toastId, description: String(error) });
@@ -831,38 +843,7 @@ export function SettingsPage({
         setBusy(false);
       }
     } catch (error) {
-      toast.error("Impossibile aprire il backup", { description: String(error) });
-    }
-  }
-
-  async function clearDatabase() {
-    if (!(await confirmDestructiveAction("database"))) return;
-    setBusy("Eliminazione contatti in corso");
-    const toastId = toast.loading("Elimino i contatti…");
-    try {
-      await clearContacts();
-      await onSummary(0, blacklistCount, 0);
-      onDatabaseCleared?.();
-      toast.success("Contatti eliminati", { id: toastId });
-    } catch (error) {
-      toast.error(String(error), { id: toastId });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function clearBlacklistEntries() {
-    if (!(await confirmDestructiveAction("blacklist"))) return;
-    setBusy("Eliminazione blacklist in corso");
-    const toastId = toast.loading("Elimino la blacklist…");
-    try {
-      await clearBlacklist();
-      await onBlacklistCount(0);
-      toast.success("Blacklist eliminata", { id: toastId });
-    } catch (error) {
-      toast.error(String(error), { id: toastId });
-    } finally {
-      setBusy(false);
+      toast.error("Impossibile aprire la copia di sicurezza", { description: String(error) });
     }
   }
 
@@ -877,7 +858,7 @@ export function SettingsPage({
             {version && (
               <Badge
                 variant="outline"
-                className="font-mono"
+                className="font-mono normal-case tracking-normal"
                 aria-label={`Versione applicazione ${version}`}
                 title={`Versione applicazione ${version}`}
               >
@@ -894,7 +875,8 @@ export function SettingsPage({
         onChange={setTab}
         tabs={[
           { value: "services", label: "Servizi" },
-          { value: "credits", label: "Crediti" },
+          { value: "credits", label: "Consumo" },
+          { value: "search", label: "Ricerca" },
           { value: "data", label: "Dati" },
         ]}
       />
@@ -902,49 +884,26 @@ export function SettingsPage({
       <div className="settings-body">
         {tab === "services" && <ServicesTab active={active} onOpenSetup={onOpenSetup} />}
         {tab === "credits" && <CreditsTab active={active} />}
+        {tab === "search" && <SearchSettingsTab active={active} />}
         {tab === "data" && (
-          <>
-            <SettingsGroup title="Backup">
-              <p className="settings-note">Un unico file .zip con contatti, blacklist e storico.</p>
-              <div className="flex flex-wrap gap-2">
-                <Button type="button" onClick={() => void handleExportBackup()} disabled={busy}>
-                  <Icon name="download" size={16} className="size-4" />
-                  Esporta backup database
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => void handleImportBackup()}
-                  disabled={busy}
-                >
-                  <Icon name="upload" size={16} className="size-4" />
-                  Ripristina da backup
-                </Button>
-              </div>
-            </SettingsGroup>
-            <details className="settings-danger">
-              <summary>Azioni distruttive</summary>
-              <p className="settings-note">Cancellano i dati per sempre. Chiedono due conferme.</p>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  type="button"
-                  variant="destructive"
-                  onClick={() => void clearDatabase()}
-                  disabled={busy || databaseTotal === 0}
-                >
-                  Ripulisci database
-                </Button>
-                <Button
-                  type="button"
-                  variant="destructive"
-                  onClick={() => void clearBlacklistEntries()}
-                  disabled={busy || blacklistCount === 0}
-                >
-                  Ripulisci blacklist
-                </Button>
-              </div>
-            </details>
-          </>
+          <SettingsGroup title="Copia di sicurezza">
+            <p className="settings-note">Un unico file .zip con contatti, esclusi e storico.</p>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" onClick={() => void handleExportBackup()} disabled={busy}>
+                <Icon name="download" size={16} className="size-4" />
+                Salva copia di sicurezza
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => void handleImportBackup()}
+                disabled={busy}
+              >
+                <Icon name="upload" size={16} className="size-4" />
+                Ripristina copia
+              </Button>
+            </div>
+          </SettingsGroup>
         )}
       </div>
     </section>

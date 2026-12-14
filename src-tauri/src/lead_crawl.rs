@@ -237,6 +237,11 @@ pub(crate) struct SeedListView {
     pub(crate) subcategory: Option<String>,
 }
 
+pub(crate) fn prune_unreachable_seeds(db: &Connection) -> Result<usize, String> {
+    db.execute("DELETE FROM search_seeds WHERE status='failed'", [])
+        .map_err(|error| error.to_string())
+}
+
 pub(crate) fn seed_lists(db: &Connection) -> Result<Vec<SeedListView>, String> {
     let mut statement = db
         .prepare(
@@ -1708,7 +1713,12 @@ pub(crate) fn cancel_lead_crawl() {
 
 #[tauri::command]
 pub(crate) async fn list_seed_lists(app: tauri::AppHandle) -> Result<Vec<SeedListView>, String> {
-    crate::database::blocking(move || seed_lists(&*open_db(&app)?)).await
+    crate::database::blocking(move || {
+        let db = open_db(&app)?;
+        prune_unreachable_seeds(&db)?;
+        seed_lists(&db)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2969,6 +2979,27 @@ mod tests {
             }
         );
         assert_eq!(estimate_sites(&[], 3).max_credits, 0);
+    }
+
+    #[test]
+    fn lead_crawl_prunes_unreachable_seed_sites() {
+        let db = crate::test_support::migrated_db();
+        let now = "2026-01-01T00:00:00+00:00";
+        insert_seeds_with_status(
+            &db,
+            "Elenco irraggiungibile",
+            &[SeedRow {
+                url: Some("https://unreachable.example.test".to_owned()),
+                name: Some("Irraggiungibile".to_owned()),
+                ..SeedRow::default()
+            }],
+            "failed",
+            now,
+        )
+        .unwrap();
+        assert_eq!(seed_lists(&db).unwrap().len(), 1);
+        assert_eq!(prune_unreachable_seeds(&db).unwrap(), 1);
+        assert!(seed_lists(&db).unwrap().is_empty());
     }
 
     #[test]

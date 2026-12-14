@@ -3,8 +3,8 @@ import { useState } from "react";
 import { mergeProps } from "@base-ui/react/merge-props";
 import { useRender } from "@base-ui/react/use-render";
 import { cva, type VariantProps } from "class-variance-authority";
-import { MorphIcon } from "morphicons/react";
-import { SidebarLeft01Icon, SidebarRight01Icon } from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { SidebarLeft01Icon } from "@hugeicons/core-free-icons";
 import { cn } from "../../lib/utils";
 import { Button } from "./button";
 import { Separator } from "./separator";
@@ -72,7 +72,7 @@ export function Sidebar({
       <div
         data-slot="sidebar-gap"
         className={cn(
-          "relative w-[calc(var(--sidebar-width)+var(--sidebar-island-inset)+var(--sidebar-island-gap))] bg-transparent transition-[width] duration-200 ease-linear",
+          "relative w-[calc(var(--sidebar-width)+var(--sidebar-island-inset)+var(--sidebar-island-gap))] bg-transparent ",
           "group-data-[collapsible=offcanvas]:w-0",
           "group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+var(--sidebar-island-inset)+var(--sidebar-island-gap))]",
         )}
@@ -81,7 +81,7 @@ export function Sidebar({
         data-slot="sidebar-container"
         data-side={side}
         className={cn(
-          "sidebar-island fixed top-(--sidebar-island-inset-top) bottom-(--sidebar-island-inset) left-(--sidebar-island-inset) z-10 hidden h-auto w-(--sidebar-width) transition-[left,right,width] duration-200 ease-linear group-data-[collapsible=icon]:w-(--sidebar-width-icon) group-data-[collapsible=offcanvas]:left-[calc((var(--sidebar-width)+var(--sidebar-island-inset))*-1)] md:flex",
+          "sidebar-island fixed top-(--sidebar-island-inset-top) bottom-(--sidebar-island-inset) left-(--sidebar-island-inset) z-10 hidden h-auto w-(--sidebar-width)  group-data-[collapsible=icon]:w-(--sidebar-width-icon) group-data-[collapsible=offcanvas]:left-[calc((var(--sidebar-width)+var(--sidebar-island-inset))*-1)] md:flex",
           className,
         )}
         {...props}
@@ -98,26 +98,25 @@ export function Sidebar({
 }
 
 export function SidebarTrigger({ className, onClick, ...props }: ComponentProps<typeof Button>) {
-  const { toggleSidebar, state, isMobile, openMobile } = useSidebar();
-  const expanded = isMobile ? openMobile : state === "expanded";
+  const { toggleSidebar } = useSidebar();
   return (
     <Button
       data-slot="sidebar-trigger"
       variant="ghost"
       size="icon"
-      className={cn("sidebar-chrome-trigger size-6 rounded-md p-0", className)}
+      className={cn("sidebar-chrome-trigger size-6 rounded-[2px] p-0", className)}
       onClick={(event) => {
         onClick?.(event);
         toggleSidebar();
       }}
       {...props}
     >
-      <MorphIcon
-        icon={expanded ? SidebarLeft01Icon : SidebarRight01Icon}
-        size={14}
+      <HugeiconsIcon
+        icon={SidebarLeft01Icon}
+        size={15}
         strokeWidth={1.75}
-        spring="snappy"
-        reducedMotion="user"
+        color="currentColor"
+        aria-hidden="true"
       />
       <span className="sr-only">Comprimi/espandi menu</span>
     </Button>
@@ -224,12 +223,12 @@ export function SidebarMenuItem({ className, ...props }: ComponentProps<"li">) {
 }
 
 const sidebarMenuButtonVariants = cva(
-  "peer/menu-button flex w-full items-center gap-2.5 overflow-hidden rounded-lg px-2.5 text-left font-medium text-muted-foreground outline-none transition-colors group-data-[collapsible=icon]:size-9! group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0! hover:bg-white/[0.04] hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring disabled:pointer-events-none disabled:opacity-50 data-active:bg-white/[0.07] data-active:text-foreground data-active:shadow-[inset_0_0_0_1px_rgb(255_255_255/0.035)] data-active:[&_svg]:text-brand [&_svg]:size-[18px] [&_svg]:shrink-0 [&>span:last-child]:truncate",
+  "peer/menu-button flex w-full items-center gap-2.5 overflow-hidden rounded-[2px] px-2.5 text-left text-[11px] font-medium tracking-[0.12em] uppercase text-muted-foreground outline-none transition-colors group-data-[collapsible=icon]:size-9! group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0! hover:bg-white/[0.04] hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50 data-active:bg-primary/20 data-active:text-foreground data-active:shadow-[inset_2px_0_0_var(--brand)] data-active:[&_svg]:text-brand [&_svg]:size-[18px] [&_svg]:shrink-0 [&>span:last-child]:truncate",
   {
     variants: {
       size: {
-        default: "h-9 text-[13.5px]",
-        sm: "h-8 text-sm",
+        default: "h-10",
+        sm: "h-8",
       },
     },
     defaultVariants: { size: "default" },
@@ -288,7 +287,7 @@ export function SidebarMenuBadge({ className, ...props }: ComponentProps<"div">)
     <div
       data-slot="sidebar-menu-badge"
       className={cn(
-        "pointer-events-none absolute right-2 top-1/2 flex h-[18px] min-w-[18px] -translate-y-1/2 items-center justify-center rounded-md bg-brand/15 px-1.5 text-[11px] font-semibold text-brand tabular-nums select-none group-data-[collapsible=icon]:hidden",
+        "pointer-events-none absolute right-2 top-1/2 flex h-[18px] min-w-[18px] -translate-y-1/2 items-center justify-center rounded-[2px] bg-primary/30 px-1.5 text-[10px] font-medium text-brand tabular-nums select-none group-data-[collapsible=icon]:hidden",
         className,
       )}
       {...props}
@@ -305,10 +304,10 @@ export function SidebarMenuSkeleton({
   return (
     <div
       data-slot="sidebar-menu-skeleton"
-      className={cn("flex h-9 items-center gap-2 rounded-md px-2", className)}
+      className={cn("flex h-9 items-center gap-2 rounded-[2px] px-2", className)}
       {...props}
     >
-      {showIcon && <Skeleton className="size-4 rounded-md" />}
+      {showIcon && <Skeleton className="size-4 rounded-[2px]" />}
       <Skeleton
         className="h-4 max-w-(--skeleton-width) flex-1"
         style={{ "--skeleton-width": width } as CSSProperties}

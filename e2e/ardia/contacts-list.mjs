@@ -1,17 +1,5 @@
 const SHELL = "section[aria-label='Contatti']";
-const CONTACT_COLUMNS = [
-  "email",
-  "ente",
-  "categoria",
-  "sottocategoria",
-  "comune",
-  "provincia",
-  "regione",
-  "pec",
-  "fonti",
-  "punteggio",
-  "classificazione",
-];
+const CONTACT_COLUMNS = ["Contatto", "Sottocategoria", "Macroarea", "Regione"];
 
 function assertEqual(actual, expected, label) {
   if (actual !== expected) {
@@ -25,12 +13,12 @@ function assertIncludes(values, expected, label) {
   }
 }
 
-await page.wait({ text: "Indirizzi importati, deduplicati e classificati." });
+await page.wait({ text: "La tua rubrica. Importa, cerca e tieni in ordine i contatti." });
 
 assertEqual((await page.text(`${SHELL} h1`)).trim(), "Contatti", "titolo pagina");
 assertEqual(
   (await page.text(`${SHELL} .topbar-description`)).trim(),
-  "Indirizzi importati, deduplicati e classificati.",
+  "La tua rubrica. Importa, cerca e tieni in ordine i contatti.",
   "descrizione pagina",
 );
 
@@ -43,21 +31,22 @@ for (const column of CONTACT_COLUMNS) {
   assertIncludes(headers, column, "intestazioni tabella");
 }
 
-const imported = await page.evaluate(() => {
-  const button = [...document.querySelectorAll("section[aria-label='Contatti'] button")].find(
-    (candidate) => candidate.textContent.trim() === "Importa contatti",
+const add = await page.evaluate(() => {
+  const texts = [...document.querySelectorAll("section[aria-label='Contatti'] button")].map(
+    (candidate) => candidate.textContent.trim(),
   );
-  return button ? button.textContent.trim() : null;
+  return { add: texts.includes("Aggiungi contatti"), export: texts.includes("Esporta email") };
 });
-assertEqual(imported, "Importa contatti", "pulsante importazione");
+if (!add.add) throw new Error("manca il pulsante Aggiungi contatti");
+if (!add.export) throw new Error("manca il pulsante Esporta email");
 
 const placeholder = await page.evaluate(
   () =>
     document
-      .querySelector("section[aria-label='Contatti'] input[placeholder^='Cerca email']")
+      .querySelector("section[aria-label='Contatti'] input[placeholder^='Cerca per']")
       ?.getAttribute("placeholder") ?? null,
 );
-assertEqual(placeholder, "Cerca email, file, categoria, località…", "campo di ricerca contatti");
+assertEqual(placeholder, "Cerca per email, ente, categoria o località…", "campo di ricerca");
 
 const rows = await page.count("section[aria-label='Contatti'] tbody tr");
 if (rows > 0) {

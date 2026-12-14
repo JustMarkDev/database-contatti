@@ -101,6 +101,8 @@ const MIGRATION_NAMES: [&str; LATEST_SCHEMA_VERSION as usize] = [
     "scheduled-jobs",
     "canonical-country-names",
     "search-seed-crawl-depth",
+    "import-contact-tasks",
+    "merge-north-macroarea",
 ];
 
 pub(crate) fn run_ordered_migrations(db: &Connection, fail_at: Option<i64>) -> Result<(), String> {
@@ -279,6 +281,8 @@ fn apply_migration(db: &Connection, version: i64) -> Result<(), String> {
         82 => migrate_scheduled_jobs(db),
         83 => migrate_canonical_country_names(db),
         84 => migrate_search_seed_crawl_depth(db),
+        85 => migrate_import_contact_tasks(db),
+        86 => migrate_merge_north_macroarea(db),
         _ => Err(format!("unknown migration {version}")),
     }
 }
@@ -355,7 +359,7 @@ pub(crate) fn setup_schema(db: &Connection) -> Result<(), String> {
     run_ordered_migrations(db, None)
 }
 
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 84;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 86;
 
 pub(crate) const ACTIVE_TAXONOMY_VERSION: &str = "taxonomy-v1";
 

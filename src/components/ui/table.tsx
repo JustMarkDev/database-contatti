@@ -45,7 +45,7 @@ export function TableHead({ className, ...props }: ComponentProps<"th">) {
     <th
       data-slot="table-head"
       className={cn(
-        "h-9 px-3 text-left align-middle text-xs font-medium whitespace-nowrap text-faint",
+        "h-10 px-3 text-left align-middle text-[10px] font-medium tracking-[0.14em] uppercase whitespace-nowrap text-faint",
         className,
       )}
       {...props}
@@ -57,7 +57,7 @@ export function TableCell({ className, ...props }: ComponentProps<"td">) {
   return (
     <td
       data-slot="table-cell"
-      className={cn("h-10 px-3 py-1.5 align-middle whitespace-nowrap", className)}
+      className={cn("h-14 px-3 py-2 align-middle whitespace-nowrap", className)}
       {...props}
     />
   );

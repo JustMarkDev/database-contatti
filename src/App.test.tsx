@@ -28,7 +28,7 @@ const contact = {
   comune: "Torino",
   provincia: "Torino",
   regione: "Piemonte",
-  macroarea: "Nord-Ovest",
+  macroarea: "Nord",
   website: null,
   source_url: null,
   classification_method: "file",
@@ -154,6 +154,7 @@ function defaultInvoke(command: string) {
       category: [],
       subcategory: [],
       regione: [],
+      macroarea: [],
       provincia: [],
       method: [],
       pec: [],
@@ -191,6 +192,19 @@ function defaultInvoke(command: string) {
       model: "subq-snap-1.3",
       error: null,
     });
+  if (command === "get_email_setup")
+    return Promise.resolve({
+      keyConfigured: false,
+      keyFromEnv: false,
+      workspaceName: null,
+      postalAddress: null,
+      domains: [],
+      sender: null,
+      ready: false,
+      problem: "Scegli il mittente",
+    });
+  if (command === "get_sender_status") return Promise.resolve(null);
+  if (command === "list_email_campaigns") return Promise.resolve([]);
   if (command === "get_subq_api_key")
     return Promise.resolve({
       configured: true,
@@ -228,8 +242,18 @@ function defaultInvoke(command: string) {
   return Promise.resolve({});
 }
 
+async function openClassification() {
+  fireEvent.click(screen.getByTitle("Contatti"));
+  fireEvent.click(await screen.findByRole("tab", { name: /Completa i dati/ }));
+}
+
+async function openExcluded() {
+  fireEvent.click(screen.getByTitle("Esclusi"));
+  await screen.findByRole("region", { name: "Esclusi" });
+}
+
 describe("App orchestration", () => {
-  it("places AI classification right after the email tools in the sidebar", async () => {
+  it("keeps the sidebar to the four main sections", async () => {
     render(<App />);
     await screen.findByText("info@example.it");
 
@@ -238,41 +262,28 @@ describe("App orchestration", () => {
       .getAllByRole("button")
       .map((button) => button.getAttribute("title"));
 
-    expect(sidebarItems.slice(0, 4)).toEqual([
-      "Contatti",
-      "Cerca contatti",
-      "Invio Email",
-      "Classificazione IA",
-    ]);
-    expect(sidebarItems).not.toContain("Candidati");
+    expect(sidebarItems).toEqual(["Contatti", "Cerca", "Email", "Esclusi"]);
+    expect(sidebarItems).not.toContain("Classificazione IA");
+    expect(sidebarItems).not.toContain("Blacklist");
+    expect(sidebarItems).not.toContain("Fonti");
     expect(sidebarItems).not.toContain("Impostazioni");
 
     const general = screen.getByRole("list", { name: "Impostazioni generali" });
     expect(within(general).getByTitle("Impostazioni")).toBeInTheDocument();
   });
 
-  it("places lead search above the blacklist and renders it on activation", async () => {
+  it("opens the contact search from the Cerca section", async () => {
     render(<App />);
     await screen.findByText("info@example.it");
 
-    const navigation = screen.getByRole("list", { name: "Navigazione principale" });
-    const titles = within(navigation)
-      .getAllByRole("button")
-      .map((button) => button.getAttribute("title"));
-    expect(titles.slice(0, 4)).toEqual([
-      "Contatti",
-      "Cerca contatti",
-      "Invio Email",
-      "Classificazione IA",
-    ]);
-    expect(titles.indexOf("Cerca contatti")).toBeLessThan(titles.indexOf("Blacklist"));
-
-    await userEvent.click(screen.getByTitle("Cerca contatti"));
+    await userEvent.click(screen.getByTitle("Cerca"));
     const island = await screen.findByRole("region", { name: "Cerca contatti" });
     expect(island).toHaveClass("content-island");
     expect(
       within(island).getByRole("heading", { level: 1, name: "Cerca contatti" }),
     ).toBeInTheDocument();
+    expect(within(island).getByRole("tab", { name: "Assistente" })).toBeInTheDocument();
+    expect(within(island).getByRole("tab", { name: "Fonti" })).toBeInTheDocument();
   });
 
   afterEach(() => {
@@ -332,7 +343,7 @@ describe("App orchestration", () => {
     expect(islands[0].querySelector(".advanced-filters-grid")).not.toBeNull();
     expect(islands[0].querySelector(".contacts-table")).not.toBeNull();
     expect(
-      within(islands[0] as HTMLElement).getByRole("button", { name: "Importa contatti" }),
+      within(islands[0] as HTMLElement).getByRole("button", { name: "Aggiungi contatti" }),
     ).toBeInTheDocument();
   });
 
@@ -341,15 +352,13 @@ describe("App orchestration", () => {
     await screen.findByText("info@example.it");
 
     for (const [title, heading] of [
-      ["Classificazione IA", "Classificazione IA"],
-      ["Blacklist", "Blacklist"],
-      ["Impostazioni", "Impostazioni"],
       ["Contatti", "Contatti"],
+      ["Cerca", "Cerca contatti"],
+      ["Email", "Email"],
+      ["Impostazioni", "Impostazioni"],
     ] as const) {
       await userEvent.click(screen.getByTitle(title));
-      const island = await screen.findByRole("region", {
-        name: title === "Classificazione IA" ? "Classificazione IA" : heading,
-      });
+      const island = await screen.findByRole("region", { name: heading });
       expect(island).toHaveClass("content-island");
       expect(within(island).getByRole("heading", { level: 1, name: heading })).toBeInTheDocument();
     }
@@ -369,16 +378,14 @@ describe("App orchestration", () => {
 
       await userEvent.click(screen.getByRole("button", { name: "Apri menu" }));
       const navigation = await screen.findByRole("list", { name: "Navigazione principale" });
-      await userEvent.click(within(navigation).getByTitle("Classificazione IA"));
+      await userEvent.click(within(navigation).getByTitle("Email"));
 
       await waitFor(() =>
         expect(
           screen.queryByRole("list", { name: "Navigazione principale" }),
         ).not.toBeInTheDocument(),
       );
-      expect(
-        await screen.findByRole("heading", { name: "Classificazione IA" }),
-      ).toBeInTheDocument();
+      expect(await screen.findByRole("heading", { name: "Email" })).toBeInTheDocument();
     } finally {
       Object.defineProperty(window, "innerWidth", { configurable: true, value: previousWidth });
     }
@@ -389,28 +396,18 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
 
-    await userEvent.click(screen.getByRole("button", { name: "Importa contatti" }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Seleziona cartelle" }));
+    await userEvent.click(screen.getByRole("button", { name: "Aggiungi contatti" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Importa da cartella" }));
     expect(openFiles).toHaveBeenCalledWith({ directory: true, multiple: true });
 
-    await userEvent.click(screen.getByRole("button", { name: "Importa contatti" }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Seleziona file" }));
+    await userEvent.click(screen.getByRole("button", { name: "Aggiungi contatti" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Importa da file" }));
     expect(openFiles).toHaveBeenCalledWith(
       expect.objectContaining({ multiple: true, filters: expect.any(Array) }),
     );
   });
 
-  it("shows concise explanations for both contact exports", async () => {
-    render(<App />);
-    await screen.findByText("info@example.it");
-    await userEvent.hover(screen.getByRole("button", { name: "Esporta email" }));
-    expect(await screen.findByText("Solo gli indirizzi filtrati.")).toBeInTheDocument();
-    await userEvent.unhover(screen.getByRole("button", { name: "Esporta email" }));
-    await userEvent.hover(screen.getByRole("button", { name: "Esporta tutto" }));
-    expect(await screen.findByText("Tutti i campi dei contatti filtrati.")).toBeInTheDocument();
-  });
-
-  it("uses the streamlined blacklist heading and explains both exports", async () => {
+  it("shows the excluded tab with a single email export", async () => {
     invoke.mockImplementation((command: string) => {
       if (command === "refresh_dashboard")
         return Promise.resolve({ ...dashboard, blacklist_count: 1 });
@@ -419,52 +416,30 @@ describe("App orchestration", () => {
     });
     render(<App />);
     await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByTitle("Blacklist"));
+    await openExcluded();
     expect(await screen.findByRole("heading", { name: /Indirizzi esclusi/ })).toBeInTheDocument();
-    expect(
-      screen.queryByText(
-        "Le email presenti in questo elenco vengono escluse automaticamente dalle importazioni.",
-      ),
-    ).not.toBeInTheDocument();
-
-    await userEvent.hover(screen.getByRole("button", { name: "Esporta email" }));
-    expect(await screen.findByText("Esporta solo gli indirizzi filtrati.")).toBeInTheDocument();
-    await userEvent.unhover(screen.getByRole("button", { name: "Esporta email" }));
-    await userEvent.hover(screen.getByRole("button", { name: "Esporta tutto" }));
-    expect(await screen.findByText("Esporta indirizzi, date e note filtrati.")).toBeInTheDocument();
-  });
-
-  it("keeps destructive actions collapsed in Settings", async () => {
-    render(<App />);
-    await screen.findByText("info@example.it");
-    expect(screen.queryByRole("button", { name: "Ripulisci database" })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByTitle("Impostazioni"));
-    await userEvent.click(await screen.findByRole("tab", { name: "Dati" }));
-    const summary = await screen.findByText("Azioni distruttive");
-    expect(summary.closest("details")).not.toHaveAttribute("open");
-    await userEvent.click(summary);
-    expect(screen.getByRole("button", { name: "Ripulisci database" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Ripulisci blacklist" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Esporta email" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Esporta tutto" })).not.toBeInTheDocument();
   });
 
   it("shows a single cascade enrichment control", async () => {
     render(<App />);
-    fireEvent.click(screen.getByTitle("Classificazione IA"));
-    expect(await screen.findByRole("heading", { name: "Classificazione IA" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Arricchisci database" })).toBeInTheDocument();
+    await openClassification();
+    expect(await screen.findByRole("heading", { level: 1, name: "Contatti" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Completa i dati" })).toBeInTheDocument();
     expect(screen.queryByRole("radiogroup", { name: "Provider IA" })).not.toBeInTheDocument();
   });
 
   it("enables enrichment when SubQ Snap and OpenCode are available", async () => {
     render(<App />);
-    fireEvent.click(screen.getByTitle("Classificazione IA"));
-    expect(await screen.findByRole("button", { name: "Arricchisci database" })).toBeEnabled();
+    await openClassification();
+    expect(await screen.findByRole("button", { name: "Completa i dati" })).toBeEnabled();
   });
 
   it("shows a loading state instead of a stale key prompt while checking availability", async () => {
     render(<App />);
-    fireEvent.click(screen.getByTitle("Classificazione IA"));
-    expect(await screen.findByRole("heading", { name: "Classificazione IA" })).toBeInTheDocument();
+    await openClassification();
+    expect(await screen.findByRole("heading", { level: 1, name: "Contatti" })).toBeInTheDocument();
     await waitFor(() =>
       expect(screen.queryByText("Verifica disponibilità…")).not.toBeInTheDocument(),
     );
@@ -477,8 +452,9 @@ describe("App orchestration", () => {
     render(<App />);
     await act(async () => {});
     expect(invoke.mock.calls.filter(([command]) => command === "detect_subq")).toHaveLength(0);
-    fireEvent.click(screen.getByTitle("Classificazione IA"));
-    await act(async () => {});
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /Completa i dati/ }));
+    });
     expect(invoke.mock.calls.filter(([command]) => command === "detect_subq")).toHaveLength(1);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000);
@@ -507,10 +483,10 @@ describe("App orchestration", () => {
     const next = await screen.findByRole("button", { name: "Successiva" });
     await waitFor(() => expect(next).toBeEnabled());
 
-    await userEvent.click(screen.getByTitle("Blacklist"));
+    await openExcluded();
     expect(await screen.findByText("strict@blocked.it")).toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("button", { name: "Successiva" })).toBeEnabled());
-    expect(screen.queryByText(/Caricamento (contatti|blacklist)/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Caricamento (contatti|esclusi)/)).not.toBeInTheDocument();
   });
 
   it("explains that only valid unique addresses are added to the blacklist", async () => {
@@ -530,13 +506,13 @@ describe("App orchestration", () => {
     });
 
     render(<App />);
-    await userEvent.click(screen.getByTitle("Blacklist"));
+    await openExcluded();
     await screen.findByText("imported@blocked.it");
-    await userEvent.click(screen.getByRole("button", { name: "Importa blacklist" }));
+    await userEvent.click(screen.getByRole("button", { name: "Importa elenco" }));
 
     expect(
       await screen.findByText(
-        /Importazione completata: 9[. ]?955 indirizzi validi e unici aggiunti alla blacklist\./,
+        /Importazione completata: 9[. ]?955 indirizzi validi e unici aggiunti agli esclusi\./,
       ),
     ).toBeInTheDocument();
     expect(
@@ -556,7 +532,7 @@ describe("App orchestration", () => {
       return defaultInvoke(command);
     });
     render(<App />);
-    await userEvent.click(screen.getByTitle("Blacklist"));
+    await openExcluded();
     await screen.findByPlaceholderText("Aggiungi un'email…");
     const input = screen.getByPlaceholderText("Aggiungi un'email…");
     await userEvent.type(input, "manual@example.test");
@@ -565,7 +541,7 @@ describe("App orchestration", () => {
       email: "manual@example.test",
       note: undefined,
     });
-    expect(await screen.findByText("Indirizzo aggiunto alla blacklist")).toBeInTheDocument();
+    expect(await screen.findByText("Indirizzo aggiunto agli esclusi")).toBeInTheDocument();
   });
 
   it("reclassify all starts a forced run with the model chosen in settings", async () => {
@@ -580,8 +556,8 @@ describe("App orchestration", () => {
     );
     render(<App />);
     await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByTitle("Classificazione IA"));
-    await userEvent.click(screen.getByRole("button", { name: "Riclassifica tutto" }));
+    await openClassification();
+    await userEvent.click(screen.getByRole("button", { name: "Rifai tutto" }));
     const dialog = await screen.findByRole("alertdialog");
     await userEvent.click(within(dialog).getByRole("button", { name: "Riclassifica tutto" }));
     await waitFor(() =>
@@ -633,8 +609,8 @@ describe("App orchestration", () => {
     });
     render(<App />);
     await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByTitle("Classificazione IA"));
-    const start = screen.getByRole("button", { name: "Arricchisci database" });
+    await openClassification();
+    const start = await screen.findByRole("button", { name: "Completa i dati" });
     await userEvent.click(start);
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(
@@ -654,7 +630,7 @@ describe("App orchestration", () => {
     expect(startCall?.[1]).not.toHaveProperty("request.escalationModel");
     expect(await screen.findByRole("button", { name: "Ferma" })).toBeEnabled();
     fireEvent.click(screen.getByTitle("Contatti"));
-    expect(screen.getByRole("button", { name: /Importa contatti/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Aggiungi contatti" })).toBeEnabled();
     progressListener?.({
       payload: {
         phase: "running",
@@ -666,12 +642,11 @@ describe("App orchestration", () => {
         message: "in corso",
       },
     });
-    fireEvent.click(screen.getByTitle("Classificazione IA"));
-    expect(await screen.findByText(/50% · 2\/4/)).toBeInTheDocument();
+    await openClassification();
+    expect(await screen.findByText("50%")).toBeInTheDocument();
+    expect(screen.getByText("2 di 4")).toBeInTheDocument();
     expect(screen.getByRole("progressbar")).toBeInTheDocument();
-    expect(
-      within(screen.getByLabelText("Riepilogo esecuzione")).getByText("in corso"),
-    ).toBeInTheDocument();
+    expect(screen.getByText("In corso")).toBeInTheDocument();
   });
 
   it("shows the full pending review total when only the oldest page is loaded", async () => {
@@ -682,15 +657,17 @@ describe("App orchestration", () => {
     );
     render(<App />);
     await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByTitle("Classificazione IA"));
-    expect(await screen.findByText(/250 da approvare/)).toBeInTheDocument();
+    await openClassification();
+    expect(
+      await screen.findByRole("heading", { name: /Proposte da approvare.*250/ }),
+    ).toBeInTheDocument();
   });
 
   it("routes review approval and rejection to their commands", async () => {
     render(<App />);
     await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByTitle("Classificazione IA"));
-    await userEvent.click(screen.getByRole("button", { name: "Approva" }));
+    await openClassification();
+    await userEvent.click(await screen.findByRole("button", { name: "Approva" }));
     expect(invoke).toHaveBeenCalledWith("approve_classification_review", {
       reviewId: "review-1",
       category: null,
@@ -743,20 +720,12 @@ describe("App orchestration", () => {
     });
     render(<App />);
     await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByTitle("Classificazione IA"));
+    await openClassification();
     expect(await screen.findByRole("button", { name: "Riprendi" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Annulla" })).toBeEnabled();
     expect(screen.getByText("Esecuzione interrotta")).toBeInTheDocument();
-    expect(
-      await screen.findByRole("heading", { name: "Attività in tempo reale" }),
-    ).toBeInTheDocument();
-    expect(
-      within(screen.getByLabelText("Riepilogo esecuzione")).getByText("in pausa"),
-    ).toBeInTheDocument();
+    expect(screen.getByText("In pausa")).toBeInTheDocument();
     expect(screen.queryByText(/cascade\/|test · paused/)).not.toBeInTheDocument();
-    expect(
-      await screen.findByText(/a@example\.it · comune → Torino · SubQ Snap/),
-    ).toBeInTheDocument();
   });
 
   it("shows pausing as a distinct non-interactive state", async () => {
@@ -778,7 +747,7 @@ describe("App orchestration", () => {
     );
     render(<App />);
     await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByTitle("Classificazione IA"));
+    await openClassification();
     expect(await screen.findByRole("button", { name: "Arresto in corso…" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Annulla" })).toBeEnabled();
   });
@@ -813,7 +782,7 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     expect(invoke).not.toHaveBeenCalledWith("resume_ai_classification", expect.anything());
-    await userEvent.click(screen.getByTitle("Classificazione IA"));
+    await openClassification();
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("resume_ai_classification", {
         runId: "run-shutdown",
@@ -887,11 +856,15 @@ describe("App orchestration", () => {
   it("loads deferred pages on first activation", async () => {
     render(<App />);
     await screen.findByText("info@example.it");
-    expect(screen.queryByRole("heading", { name: "Classificazione IA" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/L'app completa categoria e località in background/),
+    ).not.toBeInTheDocument();
     expect(invoke.mock.calls.filter(([command]) => command === "detect_subq")).toHaveLength(0);
 
-    await userEvent.click(screen.getByTitle("Classificazione IA"));
-    expect(await screen.findByRole("heading", { name: "Classificazione IA" })).toBeInTheDocument();
+    await openClassification();
+    expect(
+      (await screen.findAllByText(/L'app completa categoria e località in background/)).length,
+    ).toBeGreaterThan(0);
   });
 
   it("applies contact filters without rebuilding dashboard facets", async () => {
@@ -917,7 +890,7 @@ describe("App orchestration", () => {
       invoke.mock.calls.filter(([command]) => command === "refresh_dashboard").length;
     expect(dashboardCalls()).toBe(1);
 
-    const search = screen.getByPlaceholderText("Cerca email, file, categoria, località…");
+    const search = screen.getByPlaceholderText("Cerca per email, ente, categoria o località…");
     await userEvent.type(search, "filtered");
     await waitFor(
       () =>
@@ -940,79 +913,11 @@ describe("App orchestration", () => {
       invoke.mock.calls.filter(([command]) => command === "refresh_dashboard").length;
     expect(dashboardCalls()).toBe(1);
 
-    await userEvent.click(screen.getByTitle("Blacklist"));
-    await screen.findByRole("heading", { name: "Blacklist" });
+    await openExcluded();
+    await screen.findByRole("heading", { name: /Indirizzi esclusi/ });
     await userEvent.click(screen.getByTitle("Contatti"));
     expect(await screen.findByText("info@example.it")).toBeInTheDocument();
     expect(dashboardCalls()).toBe(1);
-  });
-
-  it("does not let an old contact page replace an authoritative mutation refresh", async () => {
-    const oldPage = deferred<{
-      contacts: Array<typeof contact>;
-      total: number;
-      limit: number;
-      offset: number;
-      has_previous: boolean;
-      has_next: boolean;
-    }>();
-    let refreshCalls = 0;
-    invoke.mockImplementation((command: string) => {
-      if (command === "refresh_dashboard") {
-        refreshCalls += 1;
-        return Promise.resolve(
-          refreshCalls === 1
-            ? dashboard
-            : { ...dashboard, filtered: { contacts: [], total: 0 }, database_total: 0 },
-        );
-      }
-      if (command === "list_contacts") return oldPage.promise;
-      return defaultInvoke(command);
-    });
-    render(<App />);
-    await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByRole("button", { name: "Cancella" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Cancella contatto" }));
-    await waitFor(() => expect(refreshCalls).toBe(2));
-    await act(() => {
-      oldPage.resolve({
-        contacts: [contact],
-        total: 1,
-        limit: 100,
-        offset: 0,
-        has_previous: false,
-        has_next: false,
-      });
-      return oldPage.promise;
-    });
-    expect(screen.queryByRole("cell", { name: "info@example.it" })).not.toBeInTheDocument();
-  });
-
-  it("uses native streaming export after an explicit save choice", async () => {
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    vi.mocked(save).mockResolvedValue("C:\\exports\\contacts.csv");
-    invoke.mockImplementation((command: string) =>
-      command === "export_contacts_csv"
-        ? Promise.resolve({ path: "C:\\exports\\contacts.csv", rows_written: 42 })
-        : defaultInvoke(command),
-    );
-    render(<App />);
-    await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByRole("button", { name: "Esporta tutto" }));
-    await userEvent.click(
-      screen.getByRole("checkbox", { name: "Includi anche classificazioni da verificare" }),
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Scegli destinazione" }));
-    expect(invoke).toHaveBeenCalledWith("export_contacts_csv", {
-      filters: expect.any(Object),
-      path: "C:\\exports\\contacts.csv",
-      includeUntrustedClassifications: true,
-    });
-    expect(await screen.findByText(/Esportazione completata: 42 righe/)).toBeInTheDocument();
-    expect(invoke).not.toHaveBeenCalledWith(
-      "list_contacts",
-      expect.objectContaining({ limit: 1_000_000 }),
-    );
   });
 
   it("exports only filtered email rows without requesting the paginated list", async () => {
@@ -1026,11 +931,10 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByRole("button", { name: "Esporta email" }));
-    await userEvent.click(screen.getByRole("button", { name: "Scegli destinazione" }));
     expect(invoke).toHaveBeenCalledWith("export_contact_emails_csv", {
       filters: expect.any(Object),
       path: "C:\\exports\\emails.csv",
-      includeUntrustedClassifications: false,
+      includeUntrustedClassifications: true,
     });
     expect(await screen.findByText(/Esportazione completata: 1 righe/)).toBeInTheDocument();
     expect(invoke).not.toHaveBeenCalledWith(
@@ -1058,7 +962,7 @@ describe("App orchestration", () => {
       return defaultInvoke(command);
     });
     render(<App />);
-    fireEvent.click(screen.getByTitle("Blacklist"));
+    await openExcluded();
     const next = await screen.findByRole("button", { name: "Successiva" });
     await waitFor(() => expect(next).toBeEnabled());
     fireEvent.click(next);
@@ -1092,35 +996,6 @@ describe("App orchestration", () => {
     expect(invoke).toHaveBeenCalledWith("list_blacklist", { query: "new", limit: 100, offset: 0 });
   });
 
-  it("uses native blacklist export and displays export failures", async () => {
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    vi.mocked(save)
-      .mockResolvedValueOnce("C:\\exports\\blacklist.csv")
-      .mockResolvedValueOnce("C:\\exports\\contacts.csv");
-    invoke.mockImplementation((command: string) => {
-      if (command === "refresh_dashboard")
-        return Promise.resolve({ ...dashboard, blacklist_count: 1 });
-      if (command === "export_blacklist_csv")
-        return Promise.resolve({ path: "C:\\exports\\blacklist.csv", rows_written: 3 });
-      if (command === "export_contacts_csv")
-        return Promise.reject(new Error("target already exists"));
-      return defaultInvoke(command);
-    });
-    render(<App />);
-    await screen.findByText("info@example.it");
-    fireEvent.click(screen.getByTitle("Blacklist"));
-    await userEvent.click(screen.getByRole("button", { name: "Esporta tutto" }));
-    expect(invoke).toHaveBeenCalledWith("export_blacklist_csv", {
-      query: "",
-      path: "C:\\exports\\blacklist.csv",
-    });
-    expect(await screen.findByText(/Esportazione completata: 3 righe/)).toBeInTheDocument();
-    fireEvent.click(screen.getByTitle("Contatti"));
-    await userEvent.click(screen.getByRole("button", { name: "Esporta tutto" }));
-    await userEvent.click(screen.getByRole("button", { name: "Scegli destinazione" }));
-    expect(await screen.findByText(/target already exists/)).toBeInTheDocument();
-  });
-
   it("exports blacklist emails without the metadata columns", async () => {
     const { save } = await import("@tauri-apps/plugin-dialog");
     vi.mocked(save).mockResolvedValue("C:\\exports\\blacklist-emails.csv");
@@ -1134,7 +1009,7 @@ describe("App orchestration", () => {
     });
     render(<App />);
     await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByTitle("Blacklist"));
+    await openExcluded();
     await screen.findByText("export@blocked.it");
     await userEvent.click(screen.getByRole("button", { name: "Esporta email" }));
     expect(invoke).toHaveBeenCalledWith("export_blacklist_emails_csv", {
@@ -1142,23 +1017,6 @@ describe("App orchestration", () => {
       path: "C:\\exports\\blacklist-emails.csv",
     });
     expect(await screen.findByText(/Esportazione completata: 1 righe/)).toBeInTheDocument();
-  });
-
-  it("gates database clearing behind confirmation", async () => {
-    render(<App />);
-    await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByTitle("Impostazioni"));
-    await userEvent.click(await screen.findByRole("tab", { name: "Dati" }));
-    await userEvent.click(screen.getByText("Azioni distruttive"));
-    const clear = screen.getByRole("button", { name: "Ripulisci database" });
-    await userEvent.click(clear);
-    await userEvent.click(await screen.findByRole("button", { name: "Annulla" }));
-    expect(invoke).not.toHaveBeenCalledWith("clear_database");
-    await userEvent.click(clear);
-    await userEvent.click(await screen.findByRole("button", { name: "Continua" }));
-    expect(invoke).not.toHaveBeenCalledWith("clear_database");
-    await userEvent.click(await screen.findByRole("button", { name: "Elimina definitivamente" }));
-    expect(invoke).toHaveBeenCalledWith("clear_database");
   });
 
   it("saves the context.dev API key from Settings", async () => {
@@ -1197,9 +1055,9 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Impostazioni"));
-    await userEvent.click(await screen.findByRole("tab", { name: "Crediti" }));
+    await userEvent.click(await screen.findByRole("tab", { name: "Consumo" }));
     expect(await screen.findByText("900")).toBeInTheDocument();
-    expect(screen.getByText("Auto-Topup senza budget")).toBeInTheDocument();
+    expect(screen.getByText("Ricarica automatica senza budget")).toBeInTheDocument();
     expect(
       screen.getByText("Auto-Topup di context.dev è attivo senza budget mensile"),
     ).toBeInTheDocument();
@@ -1236,39 +1094,19 @@ describe("App orchestration", () => {
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Impostazioni"));
     expect(await screen.findByText("Solo letture gratuite")).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("tab", { name: "Crediti" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Consumo" }));
     expect(await screen.findByText("180 su 200")).toBeInTheDocument();
     expect(screen.getByText("pro loco Veneto")).toBeInTheDocument();
-    expect(
-      screen.getByRole("img", { name: "Crediti context.dev usati per giorno" }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Crediti usati ogni giorno" })).toBeInTheDocument();
   });
 
-  it("leaves Google Maps discovery to the sources page", async () => {
+  it("keeps search discovery settings under Ricerca", async () => {
     render(<App />);
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Impostazioni"));
-    await userEvent.click(await screen.findByRole("tab", { name: "Crediti" }));
-    await screen.findByText("Limiti per ricerca");
-    expect(screen.queryByText(/Google Maps/)).not.toBeInTheDocument();
-  });
-
-  it("gates blacklist clearing behind two confirmations", async () => {
-    invoke.mockImplementation((command: string) => {
-      if (command === "refresh_dashboard")
-        return Promise.resolve({ ...dashboard, blacklist_count: 1 });
-      return defaultInvoke(command);
-    });
-    render(<App />);
-    await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByTitle("Impostazioni"));
-    await userEvent.click(await screen.findByRole("tab", { name: "Dati" }));
-    await userEvent.click(screen.getByText("Azioni distruttive"));
-    await userEvent.click(screen.getByRole("button", { name: "Ripulisci blacklist" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Continua" }));
-    expect(invoke).not.toHaveBeenCalledWith("clear_blacklist");
-    await userEvent.click(await screen.findByRole("button", { name: "Elimina definitivamente" }));
-    expect(invoke).toHaveBeenCalledWith("clear_blacklist");
+    await userEvent.click(await screen.findByRole("tab", { name: "Ricerca" }));
+    await screen.findByText("Come trova siti nuovi");
+    expect(screen.getByLabelText("Usa anche Google Maps")).toBeInTheDocument();
   });
 
   it("exports database backup from Settings page", async () => {
@@ -1290,7 +1128,7 @@ describe("App orchestration", () => {
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Impostazioni"));
     await userEvent.click(await screen.findByRole("tab", { name: "Dati" }));
-    const exportBtn = screen.getByRole("button", { name: /Esporta backup database/i });
+    const exportBtn = screen.getByRole("button", { name: /Salva copia di sicurezza/i });
     await userEvent.click(exportBtn);
 
     await waitFor(() => {
@@ -1298,7 +1136,7 @@ describe("App orchestration", () => {
         destinationPath: "backup.zip",
       });
     });
-    expect(await screen.findByText(/Backup esportato/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Copia di sicurezza salvata/i)).toBeInTheDocument();
   });
 
   it("restores database backup from Settings page after confirmation", async () => {
@@ -1318,10 +1156,10 @@ describe("App orchestration", () => {
     await screen.findByText("info@example.it");
     await userEvent.click(screen.getByTitle("Impostazioni"));
     await userEvent.click(await screen.findByRole("tab", { name: "Dati" }));
-    const importBtn = screen.getByRole("button", { name: "Ripristina da backup" });
+    const importBtn = screen.getByRole("button", { name: "Ripristina copia" });
     await userEvent.click(importBtn);
 
-    const confirmBtn = await screen.findByRole("button", { name: "Ripristina database" });
+    const confirmBtn = await screen.findByRole("button", { name: "Ripristina" });
     await userEvent.click(confirmBtn);
 
     await waitFor(() => {
@@ -1329,7 +1167,7 @@ describe("App orchestration", () => {
         sourcePath: "backup.zip",
       });
     });
-    expect(await screen.findByText(/Database ripristinato/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Copia ripristinata/i)).toBeInTheDocument();
   });
 
   it("keeps individual contact import errors suppressed in the UI", async () => {
@@ -1342,8 +1180,8 @@ describe("App orchestration", () => {
     );
     render(<App />);
     await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByRole("button", { name: /Importa contatti/ }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Seleziona file" }));
+    await userEvent.click(screen.getByRole("button", { name: "Aggiungi contatti" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Importa da file" }));
     expect(await screen.findByText("Error: bad row")).toBeInTheDocument();
   });
 
@@ -1359,7 +1197,7 @@ describe("App orchestration", () => {
 
     render(<App />);
     await screen.findByText("info@example.it");
-    const search = screen.getByPlaceholderText("Cerca email, file, categoria, località…");
+    const search = screen.getByPlaceholderText("Cerca per email, ente, categoria o località…");
     fireEvent.change(search, { target: { value: "old" } });
     await waitFor(() => expect(listCalls).toBe(1));
     fireEvent.change(search, { target: { value: "new" } });
@@ -1393,7 +1231,7 @@ describe("App orchestration", () => {
 
     render(<App />);
     await screen.findByText("info@example.it");
-    const search = screen.getByPlaceholderText("Cerca email, file, categoria, località…");
+    const search = screen.getByPlaceholderText("Cerca per email, ente, categoria o località…");
     fireEvent.change(search, { target: { value: "current" } });
     await waitFor(() => expect(listCalls).toBe(1));
     fireEvent.change(search, { target: { value: "current2" } });
@@ -1413,7 +1251,6 @@ describe("App orchestration", () => {
   });
 
   it("keeps the newest blacklist result when an older search resolves last", async () => {
-    vi.useFakeTimers();
     const oldRequest = deferred<ReturnType<typeof blacklistResult>>();
     const newRequest = deferred<ReturnType<typeof blacklistResult>>();
     let blacklistCalls = 0;
@@ -1424,14 +1261,12 @@ describe("App orchestration", () => {
     });
 
     render(<App />);
-    fireEvent.click(screen.getByTitle("Blacklist"));
-    await act(() => vi.advanceTimersByTimeAsync(150));
-    expect(blacklistCalls).toBe(1);
+    await openExcluded();
+    await waitFor(() => expect(blacklistCalls).toBe(1));
     fireEvent.change(screen.getByPlaceholderText("Cerca email…"), {
       target: { value: "new" },
     });
-    await act(() => vi.advanceTimersByTimeAsync(150));
-    expect(blacklistCalls).toBe(2);
+    await waitFor(() => expect(blacklistCalls).toBe(2));
     await act(() => {
       newRequest.resolve(blacklistResult("new", 2));
       return newRequest.promise;
@@ -1446,11 +1281,9 @@ describe("App orchestration", () => {
     expect(screen.getByText("new@blocked.it")).toBeInTheDocument();
     expect(screen.queryByText("old@blocked.it")).not.toBeInTheDocument();
     expect(screen.getByText(/1–1 di 2/)).toBeInTheDocument();
-    vi.useRealTimers();
   });
 
   it("ignores a blacklist rejection after page exit and displays the newest active rejection", async () => {
-    vi.useFakeTimers();
     const staleRequest = deferred<ReturnType<typeof blacklistResult>>();
     const latestRequest = deferred<ReturnType<typeof blacklistResult>>();
     let blacklistCalls = 0;
@@ -1461,21 +1294,19 @@ describe("App orchestration", () => {
     });
 
     render(<App />);
-    fireEvent.click(screen.getByTitle("Blacklist"));
-    await act(() => vi.advanceTimersByTimeAsync(150));
+    await openExcluded();
+    await waitFor(() => expect(blacklistCalls).toBe(1));
     fireEvent.click(screen.getByTitle("Contatti"));
     await act(async () => staleRequest.reject(new Error("inactive blacklist error")));
     expect(screen.queryByText(/inactive blacklist error/)).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTitle("Blacklist"));
-    await act(() => vi.advanceTimersByTimeAsync(150));
+    await openExcluded();
+    await waitFor(() => expect(blacklistCalls).toBe(2));
     await act(async () => latestRequest.reject(new Error("latest blacklist error")));
     expect(screen.getByText(/latest blacklist error/)).toBeInTheDocument();
-    vi.useRealTimers();
   });
 
   it("keeps dashboard and blacklist request generations independent", async () => {
-    vi.useFakeTimers();
     const dashboardRequest = deferred<ReturnType<typeof dashboardResult>>();
     const blacklistRequest = deferred<ReturnType<typeof blacklistResult>>();
     invoke.mockImplementation((command: string) => {
@@ -1485,8 +1316,14 @@ describe("App orchestration", () => {
     });
 
     render(<App />);
-    fireEvent.click(screen.getByTitle("Blacklist"));
-    await act(() => vi.advanceTimersByTimeAsync(150));
+    await openExcluded();
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("list_blacklist", {
+        query: "",
+        limit: 100,
+        offset: 0,
+      }),
+    );
     await act(() => {
       dashboardRequest.resolve({ ...dashboardResult("dashboard", 4), blacklist_count: 0 });
       return dashboardRequest.promise;
@@ -1502,7 +1339,6 @@ describe("App orchestration", () => {
   });
 
   it("does not update state after unmounting with dashboard and blacklist requests pending", async () => {
-    vi.useFakeTimers();
     const dashboardRequest = deferred<ReturnType<typeof dashboardResult>>();
     const blacklistRequest = deferred<ReturnType<typeof blacklistResult>>();
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -1513,8 +1349,14 @@ describe("App orchestration", () => {
     });
 
     const view = render(<App />);
-    fireEvent.click(screen.getByTitle("Blacklist"));
-    await act(() => vi.advanceTimersByTimeAsync(150));
+    await openExcluded();
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("list_blacklist", {
+        query: "",
+        limit: 100,
+        offset: 0,
+      }),
+    );
     view.unmount();
     await act(async () => {
       dashboardRequest.resolve(dashboardResult("late", 1));
@@ -1522,7 +1364,6 @@ describe("App orchestration", () => {
       await Promise.all([dashboardRequest.promise, blacklistRequest.promise]);
     });
     expect(consoleError).not.toHaveBeenCalled();
-    vi.useRealTimers();
   });
 
   it("keeps the blacklist size when a search narrows the list", async () => {
@@ -1534,7 +1375,7 @@ describe("App orchestration", () => {
       return defaultInvoke(command);
     });
     render(<App />);
-    await userEvent.click(screen.getByTitle("Blacklist"));
+    await openExcluded();
     await screen.findByText("all@blocked.it");
     const size = () =>
       screen.getByRole("heading", { name: /Indirizzi esclusi/ }).querySelector("span")?.textContent;
@@ -1555,13 +1396,13 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     const before = dashboards;
-    await userEvent.click(screen.getByTitle("Blacklist"));
+    await openExcluded();
     await userEvent.type(
       await screen.findByPlaceholderText("Aggiungi un'email…"),
       "info@example.it",
     );
     await userEvent.click(screen.getByRole("button", { name: "Aggiungi" }));
-    await screen.findByText("Indirizzo aggiunto alla blacklist");
+    await screen.findByText("Indirizzo aggiunto agli esclusi");
     await userEvent.click(screen.getByTitle("Contatti"));
     await waitFor(() => expect(dashboards).toBeGreaterThan(before));
   });
@@ -1570,33 +1411,28 @@ describe("App orchestration", () => {
     render(<App />);
     await screen.findByText("info@example.it");
     expect(screen.getAllByRole("columnheader").map((header) => header.textContent)).toEqual([
-      "email",
-      "ente",
-      "categoria",
-      "sottocategoria",
-      "comune",
-      "provincia",
-      "regione",
-      "pec",
-      "fonti",
-      "punteggio",
-      "classificazione",
-      "azioni",
+      "Contatto",
+      "Sottocategoria",
+      "Macroarea",
+      "Regione",
     ]);
-    expect(screen.getByText("file")).toBeInTheDocument();
-    expect(screen.queryByText(/90\s*%/)).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Dettagli" }));
+    expect(screen.getAllByText("Nord").length).toBeGreaterThan(0);
+    await userEvent.click(screen.getAllByRole("row")[1]);
     const sheet = await screen.findByRole("dialog");
-    expect(within(sheet).getByText("Macroarea")).toBeInTheDocument();
-    expect(within(sheet).getByText("Nord-Ovest")).toBeInTheDocument();
-    expect(within(sheet).getByText("contact-1")).toBeInTheDocument();
-    expect(within(sheet).getByText("Punteggio")).toBeInTheDocument();
-    expect(within(sheet).getByText("72")).toBeInTheDocument();
+    expect(within(sheet).getByRole("heading", { name: "Organizzazione" })).toBeInTheDocument();
+    expect(within(sheet).getByRole("heading", { name: "Categoria" })).toBeInTheDocument();
+    expect(within(sheet).getByRole("heading", { name: "Macroarea" })).toBeInTheDocument();
+    expect(within(sheet).getByRole("heading", { name: "Zona" })).toBeInTheDocument();
+    expect(within(sheet).getByText("PEC")).toBeInTheDocument();
+    expect(within(sheet).getAllByText("Torino").length).toBeGreaterThan(0);
+    expect(within(sheet).queryByText("contact-1")).not.toBeInTheDocument();
+    expect(within(sheet).queryByText("Punteggio")).not.toBeInTheDocument();
   });
 
   it("filters contacts by minimum quality score", async () => {
     render(<App />);
     await screen.findByText("info@example.it");
+    await userEvent.click(screen.getByRole("button", { name: "Filtri" }));
     fireEvent.change(screen.getByLabelText("Punteggio minimo"), { target: { value: "60" } });
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("list_contacts", {
@@ -1620,27 +1456,18 @@ describe("App orchestration", () => {
           includeTotal: true,
         }),
       );
-    const header = () => screen.getByRole("columnheader", { name: "punteggio" });
+    const header = () => screen.getByRole("columnheader", { name: "Sottocategoria" });
     await userEvent.click(within(header()).getByRole("button"));
-    await sortedBy({ column: "score", direction: "desc" });
-    expect(header()).toHaveAttribute("aria-sort", "descending");
+    await sortedBy({ column: "subcategory", direction: "asc" });
+    expect(header()).toHaveAttribute("aria-sort", "ascending");
     await userEvent.click(within(header()).getByRole("button"));
-    await sortedBy({ column: "score", direction: "asc" });
+    await sortedBy({ column: "subcategory", direction: "desc" });
     await userEvent.click(within(header()).getByRole("button"));
     await sortedBy(null);
     await userEvent.click(
-      within(screen.getByRole("columnheader", { name: "comune" })).getByRole("button"),
+      within(screen.getByRole("columnheader", { name: "Regione" })).getByRole("button"),
     );
-    await sortedBy({ column: "comune", direction: "asc" });
-  });
-
-  it("deletes a contact only after confirmation", async () => {
-    render(<App />);
-    await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByRole("button", { name: "Cancella" }));
-    await userEvent.click(await screen.findByRole("button", { name: "Annulla" }));
-    expect(invoke).not.toHaveBeenCalledWith("delete_contact", expect.anything());
-    expect(screen.getByText("info@example.it")).toBeInTheDocument();
+    await sortedBy({ column: "regione", direction: "asc" });
   });
 
   it("searches contacts and shows the running activity while an import is in progress", async () => {
@@ -1652,11 +1479,11 @@ describe("App orchestration", () => {
     });
     render(<App />);
     await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByRole("button", { name: /Importa contatti/ }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Seleziona file" }));
+    await userEvent.click(screen.getByRole("button", { name: "Aggiungi contatti" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Importa da file" }));
     expect(await screen.findByText("Importazione contatti in corso")).toBeInTheDocument();
     await userEvent.type(
-      screen.getByPlaceholderText("Cerca email, file, categoria, località…"),
+      screen.getByPlaceholderText("Cerca per email, ente, categoria o località…"),
       "avis",
     );
     await waitFor(() =>
@@ -1684,8 +1511,8 @@ describe("App orchestration", () => {
     });
     render(<App />);
     await screen.findByText("info@example.it");
-    await userEvent.click(screen.getByRole("button", { name: /Importa contatti/ }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Seleziona file" }));
+    await userEvent.click(screen.getByRole("button", { name: "Aggiungi contatti" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Importa da file" }));
     await userEvent.click(await screen.findByRole("button", { name: "Ferma importazione" }));
     expect(invoke).toHaveBeenCalledWith("control_import", { action: "cancel" });
     expect(screen.getByText("Importazione in corso")).toBeInTheDocument();

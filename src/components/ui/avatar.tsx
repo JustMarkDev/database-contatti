@@ -11,7 +11,7 @@ export function Avatar({
       data-slot="avatar"
       data-size={size}
       className={cn(
-        "relative flex size-9 shrink-0 rounded-lg border border-border select-none data-[size=lg]:size-10 data-[size=sm]:size-6",
+        "relative flex size-9 shrink-0 rounded-[2px] border border-border select-none data-[size=lg]:size-10 data-[size=sm]:size-6",
         className,
       )}
       {...props}
