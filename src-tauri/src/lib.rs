@@ -867,10 +867,13 @@ pub fn run() {
             agent_tasks::start(app.handle().clone());
             tauri::async_runtime::spawn(email_campaigns::watch_campaigns(app.handle().clone()));
             let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                if let Err(error) = open_db(&handle) {
-                    eprintln!("[db] Pre-warm database fallito: {error}");
+            std::thread::spawn(move || match open_db(&handle) {
+                Ok(db) => {
+                    if let Err(error) = lead_crawl::prune_unreachable_seeds(&db) {
+                        eprintln!("[db] Pulizia siti irraggiungibili fallita: {error}");
+                    }
                 }
+                Err(error) => eprintln!("[db] Pre-warm database fallito: {error}"),
             });
             Ok(())
         })

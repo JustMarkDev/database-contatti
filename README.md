@@ -6,6 +6,10 @@ i dati applicativi sono conservati in SQLite.
 
 ## Funzioni principali
 
+- interfaccia interamente in italiano, organizzata in cinque aree: **Contatti**,
+  **Cerca**, **Email**, **Esclusi** e **Impostazioni**. Il completamento dei dati
+  vive dentro Contatti, le fonti dentro Cerca e le impostazioni di ricerca dentro
+  Impostazioni;
 - importazione di `.xlsx`, `.xlsm`, `.xlsb`, `.xla`, `.xlam`, `.ods`, `.odt`,
   `.csv`, `.txt` e `.tsv` (`.xls` legacy non è supportato);
 - normalizzazione delle email, classificazione IA e validazione DNS;
@@ -13,6 +17,10 @@ i dati applicativi sono conservati in SQLite.
   candidati separati e motivi di quarantena/soppressione;
 - filtri inclusivi/esclusivi, ricerca e paginazione a blocchi di 100 righe;
 - blacklist persistente, applicata anche ai contatti già presenti;
+- ricerca assistita che accetta richieste naturali, mantiene il contesto nei
+  follow-up e può cercare più sottocategorie nella stessa richiesta;
+- elenchi già usati nascosti per impostazione predefinita, con un interruttore
+  per rivederli;
 - arricchimento con passo deterministico, poi Cascade SubQ Snap e
   escalation OpenCode Muse Spark 1.3 solo sui gap di tassonomia; apply automatico
   di etichette e geografia, revisione manuale solo per i gap, con pausa/ripresa;
@@ -60,10 +68,11 @@ I backup esportati non contengono le chiavi API (SubQ, context.dev); il ripristi
 conserva quelle del database sostituito. Prima di ripristinare, il database attivo
 viene salvato come `contatti.sqlite3.pre-restore` nella cartella dati.
 
-La cancellazione di una voce dalla blacklist non ripristina automaticamente un
+La rimozione di una voce dagli esclusi non ripristina automaticamente un
 contatto: l'evidenza conservata passa in quarantena e richiede una nuova
-verifica. La pulizia del database conserva la blacklist; la pulizia della
-blacklist conserva i contatti già importati.
+verifica. La cancellazione massiva di contatti o esclusi non è esposta
+nell'interfaccia; un assistente MCP può eliminare un'intera categoria o
+sottocategoria con `delete_contacts_by_filter`.
 
 ## Accesso per assistenti (MCP)
 
@@ -87,17 +96,26 @@ Strumenti in lettura: `search_contacts`, `list_filter_options`, `get_overview`,
 `search_blacklist`.
 
 Strumenti in scrittura: `start_contact_search`, `start_ai_enrichment`,
-`cancel_task`, `add_found_contacts`, `add_to_blacklist`, `remove_from_blacklist`,
-`delete_contacts`.
+`import_contacts`, `export_contacts`, `cancel_task`, `add_found_contacts`,
+`add_to_blacklist`, `remove_from_blacklist`, `delete_contacts`,
+`delete_contacts_by_filter`.
 
 `start_contact_search` mette in coda una ricerca con la stessa logica di **Cerca
-contatti**, a partire da una richiesta in linguaggio naturale; `start_ai_enrichment`
-mette in coda un arricchimento IA. L'app aperta esegue le attività in coda una
-alla volta, solo quando non è già in corso una ricerca, un'importazione o
-un'esecuzione IA, con il modello OpenCode e le pagine per sito scelti nelle
-Impostazioni. L'esito si legge con `get_task`. La pianificazione (ripetere una
-ricerca ogni giorno, per esempio) spetta al client MCP. Attenzione: i dati letti
-vengono inviati al fornitore dell'assistente collegato.
+contatti**, a partire da una richiesta in linguaggio naturale; il pianificatore
+può scegliere più sottocategorie nella stessa ricerca e, nei follow-up, mantenerle
+e aggiungerne altre. `delete_contacts_by_filter` elimina in modo permanente tutti
+i contatti di una categoria e, se indicata, di una sottocategoria;
+`start_ai_enrichment` mette in coda il completamento dei dati; `import_contacts`
+mette in coda l'importazione di file o cartelle. L'app aperta esegue le attività
+in coda una alla volta, solo quando non è già in corso una ricerca,
+un'importazione o un'esecuzione IA, con il modello OpenCode e le pagine per sito
+scelti nelle Impostazioni. L'esito si legge con `get_task`. `export_contacts`
+scrive invece subito un CSV nel percorso indicato. I risultati sono già ridotti
+ai campi utili (email, ente, persona, ruolo, categoria, zona, PEC): i dettagli
+tecnici del database restano fuori dagli strumenti e dall'interfaccia. La
+pianificazione (ripetere una ricerca ogni giorno, per esempio) spetta al client
+MCP. Attenzione: i dati letti vengono inviati al fornitore dell'assistente
+collegato.
 
 ## Prerequisiti
 
@@ -318,10 +336,10 @@ manualmente `PRAGMA user_version`: lo schema viene aggiornato dalle migrazioni.
    righe: i valori lunghi sono troncati con i puntini (il titolo della cella e
    **Dettagli** mostrano il valore completo). A parità di valore l'ordine segue
    l'indirizzo nella stessa direzione, quindi le pagine non si rimescolano.
-5. La tabella mostra le colonne di lavoro (email, ente, categoria, sottocategoria,
-   comune, provincia, regione, PEC, fonti indipendenti, punteggio, classificazione); la
-   classificazione è in ambra per gli stati esclusi di default dall'export. La colonna azioni resta fissa a destra: **Dettagli** (icona
-   occhio) apre la scheda con tutti i campi del contatto. **Cancella** (icona
+5. La tabella mostra solo le colonne utili (contatto, categoria, zona, stato);
+   PEC e **Da verificare** sono badge nella riga. La colonna azioni resta fissa a
+   destra: **Dettagli** (icona occhio) apre la scheda con i dati essenziali del
+   contatto, senza campi tecnici. **Cancella** (icona
    cestino) chiede
    conferma: il contatto esce da elenco ed export, le righe sorgente restano in
    quarantena; solo una nuova
@@ -371,9 +389,9 @@ Gli indirizzi chiaramente automatici (`no-reply`, `do-not-reply`,
 come candidati soppressi, ma non entrano in **Contatti**, export. Caselle istituzionali utili come `info`, `segreteria`,
 `postmaster`, `privacy` e `webmaster` non sono escluse da questa regola.
 
-### Gestire la blacklist
+### Gestire gli esclusi
 
-Importare file `.csv` o `.txt` dalla pagina **Blacklist**. L'operazione è
+Importare file `.csv` o `.txt` dalla scheda **Impostazioni → Esclusi**. L'operazione è
 atomica: inserimento delle nuove voci, soppressione dei candidati e rimozione
 dalla proiezione dei contatti esportabili avvengono nella stessa transazione.
 Le righe sorgente non vengono eliminate. Duplicati e differenze di maiuscole
@@ -389,9 +407,10 @@ avviso elenca i file scartati.
 
 ### Esportare
 
-**Esporta CSV** apre una finestra nativa per scegliere la destinazione.
-L'esportazione dei contatti rispetta i filtri correnti; quella della blacklist
-rispetta la ricerca corrente. La scrittura è progressiva e pubblica il file solo
+**Esporta email** scrive solo gli indirizzi, senza chiedere quali campi
+includere, e apre la finestra nativa per la destinazione. L'esportazione dei
+contatti rispetta i filtri correnti; quella degli esclusi rispetta la ricerca
+corrente. La scrittura è progressiva e pubblica il file solo
 al completamento. Per evitare perdite di dati, un file di destinazione già
 esistente non viene sovrascritto: scegliere un nuovo nome. Su dischi senza
 collegamenti fisici (exFAT/FAT, alcune condivisioni di rete) il file viene
@@ -528,11 +547,11 @@ accettate solo se riguardano link e indirizzi presenti nella pagina e voci
 della tassonomia. I lead di ogni sito sono salvati appena il sito è finito:
 **Ferma esplorazione** conserva quelli già trovati.
 
-### Classificazione IA
+### Completare i dati
 
 L'arricchimento considera solo i contatti esportabili: indirizzi soppressi,
 automatici o senza routing non vengono inviati a provider a pagamento.
-Il controllo **Arricchisci database** parte dal passo deterministico (codici
+Il controllo **Completa i dati** parte dal passo deterministico (codici
 scuola, domini istituzionali esatti come forze dell'ordine e PEC collegate,
 regioni, ministeri, università note, comuni `comune.<nome>.<pv>.it`,
 `comune.<sigla>.it` (capoluogo) e `comune.<nome>.it` (solo se il nome è univoco
@@ -626,7 +645,7 @@ alla UI: l'arricchimento continua in background.
 - **Annulla** rende la run terminale (disponibile anche durante l'arresto);
 - dopo una chiusura o un crash, all'apertura successiva le run `running` /
   `pausing` di un'altra sessione tornano in `paused` e si possono riprendere
-  o annullare dalla pagina Classificazione IA.
+  o annullare dalla scheda **Contatti → Completa i dati**.
 
 Una run completata, annullata o fallita non può essere ripresa. La pagina mostra
 un feed di attività live (progresso e modifiche campo per campo) aggiornato

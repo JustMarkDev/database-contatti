@@ -54,8 +54,6 @@ describe("SettingsPage", () => {
         active
         busy={false}
         setBusy={vi.fn()}
-        databaseTotal={0}
-        blacklistCount={0}
         onSummary={vi.fn()}
         onBlacklistCount={vi.fn()}
       />,

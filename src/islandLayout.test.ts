@@ -310,9 +310,10 @@ describe("sidebar toggle placement", () => {
     expect(ruleBodyFor(".sidebar-header-toggle")).toContain("margin-left: auto");
   });
 
-  it("stacks brand and toggle in the collapsed icon rail", () => {
+  it("centers the toggle in the collapsed icon rail", () => {
     const body = ruleBodyFor('[data-slot="sidebar"][data-collapsible="icon"] .sidebar-header-row');
-    expect(body).toContain("flex-direction: column");
+    expect(body).toContain("justify-content: center");
+    expect(body).toContain("padding: 0");
   });
 
   it("removes the old floating chrome toggle and its header clearance", () => {

@@ -1,85 +1,47 @@
 import type { ReactNode } from "react";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "./ui/sheet";
 import type { Contact } from "../types";
-import { formatClassificationMethod, formatContactKind } from "../features/contactFormat";
+import { formatContactKind } from "../features/contactFormat";
 
 const yesNo = (value: boolean) => (value ? "Sì" : "No");
-const list = (values: string[] | null | undefined) => (values?.length ? values.join(" · ") : null);
 
 function sections(c: Contact): DetailSection[] {
   return [
     [
-      "Email",
+      "Contatto",
       [
-        ["Email originale", c.raw_email],
-        ["Chiave confronto", c.email_comparison_key],
-        ["Normalizzazione", c.normalization_method],
+        ["Email", c.email],
         ["PEC", yesNo(c.is_pec)],
-        ["Casella di ruolo", yesNo(c.is_role_mailbox)],
-        ["Usa e getta", yesNo(c.is_disposable)],
-        ["Segnaposto", yesNo(c.is_placeholder)],
-        ["Possibile refuso", yesNo(c.is_typo_suspected)],
-      ],
-    ],
-    [
-      "Ente e persona",
-      [
-        ["Organizzazione", c.organization_name],
-        ["Denominazione", c.denomination],
-        ["Persona", c.person_name],
-        ["Ruolo", c.role],
-        ["Dipartimento", c.department],
-        ["Codice ufficiale", c.official_code],
-        ["Tipo contatto", formatContactKind(c.contact_kind)],
+        ["Tipo", formatContactKind(c.contact_kind)],
         ["Sito web", c.website],
       ],
     ],
     [
-      "Classificazione",
+      "Organizzazione",
       [
-        ["Categoria", c.category],
-        ["Sottocategoria", c.subcategory],
-        ["Metodo", formatClassificationMethod(c.classification_method)],
-        ["Confidenza", `${Math.round(c.classification_confidence * 100)}%`],
-        ["Stato", c.classification_state],
-        ["Motivo stato", c.classification_state_reason],
-        ["Evidenze", list(c.classification_evidence)],
-        ["Da revisionare", yesNo(c.needs_review)],
-        ["Versione tassonomia", c.taxonomy_version],
+        ["Ente", c.organization_name ?? c.denomination],
+        ["Persona", c.person_name],
+        ["Ruolo", c.role],
+        ["Ufficio o gruppo", c.department],
       ],
     ],
     [
-      "Località",
+      "Categoria",
+      [
+        ["Categoria", c.category],
+        ["Sottocategoria", c.subcategory],
+      ],
+    ],
+    ["Macroarea", [["Macroarea", c.macroarea]]],
+    [
+      "Zona",
       [
         ["Indirizzo", c.address],
         ["CAP", c.postal_code],
         ["Comune", c.comune],
         ["Provincia", c.provincia],
         ["Regione", c.regione],
-        ["Macroarea", c.macroarea],
         ["Paese", c.paese],
-      ],
-    ],
-    [
-      "Verifica",
-      [
-        ["Punteggio", c.quality_score],
-        ["Stato", c.status],
-        ["Note validazione", list(c.validation_notes)],
-        ["Instradamento", c.routing_status],
-        ["Casella", c.mailbox_status],
-        ["Ultima conferma", c.last_confirmed_at],
-      ],
-    ],
-    [
-      "Fonti",
-      [
-        ["URL origine", c.source_url],
-        ["Occorrenze", c.source_occurrence_count],
-        ["Fonti indipendenti", c.independent_source_count],
-        ["Prima occorrenza", c.first_seen_at],
-        ["Ultima occorrenza", c.last_seen_at],
-        ["ID contatto", c.id],
       ],
     ],
   ];
@@ -134,12 +96,13 @@ export function ContactDetailsSheet({
   contact: Contact | null;
   onClose: () => void;
 }) {
+  const description = contact
+    ? [contact.subcategory, contact.category].filter(Boolean).join(" · ")
+    : "";
   return (
     <DetailsSheet
       title={contact?.email ?? null}
-      description={
-        contact ? [contact.category, contact.subcategory].filter(Boolean).join(" / ") : ""
-      }
+      description={description}
       sections={contact ? sections(contact) : []}
       onClose={onClose}
     />

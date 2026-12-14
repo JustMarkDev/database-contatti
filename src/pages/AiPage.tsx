@@ -6,7 +6,6 @@ import {
   detectOpencode,
   detectSubq,
   getResumableAiRun,
-  listAiFieldChanges,
   listAiRuns,
   listPendingReviews,
   pauseAiClassification,
@@ -16,13 +15,12 @@ import {
 } from "../api/ai";
 import { platform } from "../platform";
 import { Button } from "../components/ui/button";
-import { Card, CardContent, CardHeader } from "../components/ui/card";
+import { Card, CardContent } from "../components/ui/card";
 import { Icon } from "../components/Icon";
 import { confirmDialog } from "../components/ui/confirm-dialog";
-import { loadOpenCodePrefs, withOpenCodePrefs } from "../features/opencodePrefs";
+import { withOpenCodePrefs } from "../features/opencodePrefs";
 import { Progress } from "../components/ui/progress";
 import type {
-  AiFieldChange,
   AiProgress,
   AiRun,
   AiStartRequest,
@@ -30,8 +28,6 @@ import type {
   Review,
   SubqStatus,
 } from "../types";
-
-const ACTIVITY_LIMIT = 200;
 
 const CASCADE_REQUEST: AiStartRequest = {
   thinking: true,
@@ -49,126 +45,26 @@ const CASCADE_REQUEST: AiStartRequest = {
   cheapSkipSubAbove: 0.88,
 };
 
-const fieldLabels: Record<string, string> = {
-  category: "categoria",
-  subcategory: "sottocategoria",
-  comune: "comune",
-  provincia: "provincia",
-  regione: "regione",
-  classificazione: "classificazione",
-};
-
-const liveFieldNames = new Set(Object.keys(fieldLabels));
-
-type ActivityEntry = {
-  id: string;
-  at: number;
-  text: string;
-  tone?: "ok" | "warn" | "error";
-};
-
-function isCoarseProgress(text: string) {
-  return / · (aggiornato|nessuna modifica|gap tassonomia proposto)\b/u.test(text);
-}
-
-function isNotableProgress(text: string) {
-  if (!text.trim() || isCoarseProgress(text)) return false;
-  if (/^(ai|deterministic) · \d+\/\d+$/u.test(text)) return false;
-  return true;
-}
-
 type Props = {
   active: boolean;
   onContactsChanged: () => void;
   onReviewCount: (value: number) => void;
   sharedDatabaseTotal: number;
+  embedded?: boolean;
 };
 
-function formatClock(at: number) {
-  return new Intl.DateTimeFormat("it-IT", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  }).format(new Date(at));
-}
-
-function formatRunStatus(status: string) {
-  switch (status) {
-    case "running":
-      return "in corso";
-    case "pausing":
-      return "arresto…";
-    case "paused":
-      return "in pausa";
-    case "completed":
-      return "completata";
-    case "cancelled":
-      return "annullata";
-    case "failed":
-      return "fallita";
-    default:
-      return status;
-  }
-}
-
-function sourceLabel(evidence: string[]): string | null {
-  const marker = evidence.find((entry) => entry.startsWith("via:"));
-  if (!marker) return null;
-  switch (marker.slice(4)) {
-    case "snap":
-      return "SubQ Snap";
-    case "jev":
-      return "Jev";
-    case "muse-minimal":
-      return "OpenCode";
-    case "muse-high":
-      return "OpenCode (retry)";
-    default:
-      return marker.slice(4);
-  }
-}
-
-function changeToActivity(change: AiFieldChange): ActivityEntry | null {
-  if (!liveFieldNames.has(change.field_name)) return null;
-  const label = fieldLabels[change.field_name] ?? change.field_name;
-  const from = (change.old_value ?? "").trim();
-  const to = (change.new_value ?? "").trim();
-  let detail: string;
-  switch (change.change_kind) {
-    case "aggiunto":
-      detail = `${label} → ${to || "—"}`;
-      break;
-    case "modificato":
-      detail = `${label}: ${from || "—"} → ${to || "—"}`;
-      break;
-    case "in_revisione":
-      detail = `${label} proposta: ${from ? `${from} → ` : ""}${to || "—"}`;
-      break;
-    case "saltato":
-      detail = "saltato (già classificato)";
-      break;
-  }
-  const via = sourceLabel(change.evidence ?? []);
-  return {
-    id: `change:${change.id}`,
-    at: change.created_at ? Date.parse(change.created_at) || Date.now() : Date.now(),
-    text: via ? `${change.email} · ${detail} · ${via}` : `${change.email} · ${detail}`,
-    tone:
-      change.change_kind === "saltato"
-        ? "warn"
-        : change.status === "pending_review"
-          ? "warn"
-          : "ok",
-  };
-}
-
-export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabaseTotal }: Props) {
+export function AiPage({
+  active,
+  onContactsChanged,
+  onReviewCount,
+  sharedDatabaseTotal,
+  embedded = false,
+}: Props) {
   const [opencode, setOpencode] = useState<OpenCodeStatus | null>(null);
   const [subq, setSubq] = useState<SubqStatus | null>(null);
   const [availabilityLoading, setAvailabilityLoading] = useState(true);
   const [progress, setProgress] = useState<AiProgress | null>(null);
   const [run, setRun] = useState<AiRun | null>(null);
-  const [activity, setActivity] = useState<ActivityEntry[]>([]);
   const [reviews, setReviews] = useState<Review[]>([]);
   const [reviewTotal, setReviewTotal] = useState(0);
   const [pendingAction, setPendingAction] = useState<"start" | "pause" | "resume" | "stop" | null>(
@@ -177,32 +73,16 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const mounted = useRef(true);
   const autoResumeStarted = useRef(false);
-  const activityRef = useRef<HTMLDivElement | null>(null);
-  const stickToLive = useRef(true);
-  const progressSeq = useRef(0);
-  const seenChangeIdsRef = useRef<Set<string>>(new Set());
   const pendingProgressRef = useRef<AiProgress | null>(null);
   const progressFrameRef = useRef(0);
-  const pullTimerRef = useRef(0);
   const lifecycleTimerRef = useRef(0);
-  const latestRunIdRef = useRef<string | null>(null);
-
-  const pushActivity = useCallback((entries: ActivityEntry[]) => {
-    if (!entries.length) return;
-    setActivity((previous) => {
-      const known = new Set(previous.map((entry) => entry.id));
-      const next = entries.filter((entry) => !known.has(entry.id));
-      if (!next.length) return previous;
-      return [...next, ...previous].slice(0, ACTIVITY_LIMIT);
-    });
-  }, []);
+  const lastRunStatus = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
       if (progressFrameRef.current) cancelAnimationFrame(progressFrameRef.current);
-      if (pullTimerRef.current) window.clearTimeout(pullTimerRef.current);
       if (lifecycleTimerRef.current) window.clearTimeout(lifecycleTimerRef.current);
     };
   }, []);
@@ -219,13 +99,7 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
     const all = (await listAiRuns()) ?? [];
     const latest = all[0] ?? null;
     if (!mounted.current) return;
-    setRun((previous) => {
-      if (previous?.id && latest?.id && previous.id !== latest.id) {
-        setActivity([]);
-        seenChangeIdsRef.current = new Set();
-      }
-      return latest;
-    });
+    setRun(latest);
     setPendingAction((action) => {
       if (!latest) return action;
       if (["start", "resume"].includes(action ?? "") && latest.status === "running") {
@@ -237,46 +111,15 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
       return action;
     });
     return latest;
-  }, [listAiRuns]);
-
-  const pullLiveChanges = useCallback(
-    async (runId: string) => {
-      try {
-        const value = await listAiFieldChanges(runId, 0, 120);
-        const changes = value?.changes ?? [];
-        const fresh = changes.filter((change) => !seenChangeIdsRef.current.has(change.id));
-        if (!fresh.length) return;
-        for (const change of fresh) seenChangeIdsRef.current.add(change.id);
-        pushActivity(
-          fresh.map(changeToActivity).filter((entry): entry is ActivityEntry => entry !== null),
-        );
-      } catch {}
-    },
-    [listAiFieldChanges, pushActivity],
-  );
-
-  const schedulePullLiveChanges = useCallback(
-    (runId: string) => {
-      latestRunIdRef.current = runId;
-      if (pullTimerRef.current) return;
-      pullTimerRef.current = window.setTimeout(() => {
-        pullTimerRef.current = 0;
-        const id = latestRunIdRef.current;
-        if (id) void pullLiveChanges(id);
-      }, 750);
-    },
-    [pullLiveChanges],
-  );
+  }, []);
 
   const scheduleLifecycleRefresh = useCallback(() => {
     if (lifecycleTimerRef.current) return;
     lifecycleTimerRef.current = window.setTimeout(() => {
       lifecycleTimerRef.current = 0;
-      void refreshLifecycle().then((latest) => {
-        if (latest?.id) schedulePullLiveChanges(latest.id);
-      });
+      void refreshLifecycle();
     }, 1_500);
-  }, [refreshLifecycle, schedulePullLiveChanges]);
+  }, [refreshLifecycle]);
 
   useEffect(() => {
     if (!active) return;
@@ -305,11 +148,10 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [active, detectOpencode, detectSubq]);
+  }, [active]);
 
   const providerAvailable = (subq?.available ?? false) && (opencode?.available ?? false);
 
-  const lastRunStatus = useRef<string | undefined>(undefined);
   useEffect(() => {
     const previous = lastRunStatus.current;
     lastRunStatus.current = run?.status;
@@ -322,8 +164,7 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
     let cleanup: (() => void) | undefined;
     void platform
       .listen<AiProgress>("ai-progress", (event) => {
-        const payload = event.payload;
-        pendingProgressRef.current = payload;
+        pendingProgressRef.current = event.payload;
         if (!progressFrameRef.current) {
           progressFrameRef.current = requestAnimationFrame(() => {
             progressFrameRef.current = 0;
@@ -331,25 +172,13 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
             if (latest) setProgress(latest);
           });
         }
-        const text = payload.message || payload.error;
-        if (text && isNotableProgress(text)) {
-          progressSeq.current += 1;
-          pushActivity([
-            {
-              id: `progress:${progressSeq.current}:${payload.processed}:${text}`,
-              at: Date.now(),
-              text,
-              tone: payload.error ? "error" : undefined,
-            },
-          ]);
-        }
         scheduleLifecycleRefresh();
       })
       .then((fn) => {
         cleanup = fn;
       });
     return () => cleanup?.();
-  }, [pushActivity, scheduleLifecycleRefresh]);
+  }, [scheduleLifecycleRefresh]);
 
   useEffect(() => {
     if (!active) return;
@@ -372,13 +201,6 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
         setRun(value);
         setPendingAction("resume");
         setActionMessage("Ripresa automatica…");
-        pushActivity([
-          {
-            id: `resume-auto:${value.id}`,
-            at: Date.now(),
-            text: "Ripresa automatica dell'esecuzione interrotta alla chiusura",
-          },
-        ]);
         return resumeAiClassification(value.id)
           .then(() => refresh())
           .catch((error) => toast.error(String(error)))
@@ -390,26 +212,15 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
           });
       })
       .catch(() => {});
-  }, [active, getResumableAiRun, providerAvailable, pushActivity, refresh, resumeAiClassification]);
-
-  useEffect(() => {
-    if (!run?.id) return;
-    void pullLiveChanges(run.id);
-  }, [pullLiveChanges, run?.id]);
+  }, [active, getResumableAiRun, providerAvailable, refresh, resumeAiClassification]);
 
   useEffect(() => {
     if (!run?.id || !["running", "pausing"].includes(run.status)) return;
     const interval = window.setInterval(() => {
-      void pullLiveChanges(run.id);
       void refreshLifecycle();
     }, 1_000);
     return () => window.clearInterval(interval);
-  }, [pullLiveChanges, refreshLifecycle, run?.id, run?.status]);
-
-  useEffect(() => {
-    if (!stickToLive.current || !activityRef.current) return;
-    activityRef.current.scrollTop = 0;
-  }, [activity]);
+  }, [refreshLifecycle, run?.id, run?.status]);
 
   const runActive = Boolean(run && ["running", "pausing"].includes(run.status));
   const runPaused = run?.status === "paused";
@@ -435,17 +246,8 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
 
   async function start(force = false) {
     setPendingAction("start");
-    setActionMessage("Avvio arricchimento…");
+    setActionMessage("Avvio…");
     setProgress(null);
-    setActivity([]);
-    seenChangeIdsRef.current = new Set();
-    pushActivity([
-      {
-        id: `start:${Date.now()}`,
-        at: Date.now(),
-        text: `${force ? "Avvio riclassificazione completa" : "Avvio arricchimento"} SubQ Snap → ${loadOpenCodePrefs().model ?? "modello OpenCode predefinito"}`,
-      },
-    ]);
     try {
       window.setTimeout(() => void refreshLifecycle(), 50);
       await startAiClassification(withOpenCodePrefs({ ...CASCADE_REQUEST, force }));
@@ -453,14 +255,6 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
       await refreshLifecycle();
     } catch (error) {
       toast.error(String(error));
-      pushActivity([
-        {
-          id: `start-error:${Date.now()}`,
-          at: Date.now(),
-          text: String(error),
-          tone: "error",
-        },
-      ]);
     } finally {
       setPendingAction(null);
       setActionMessage(null);
@@ -474,9 +268,6 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
     try {
       await pauseAiClassification(run.id);
       await refreshLifecycle();
-      pushActivity([
-        { id: `pause:${Date.now()}`, at: Date.now(), text: "Pausa richiesta", tone: "warn" },
-      ]);
     } catch (error) {
       toast.error(String(error));
     } finally {
@@ -493,7 +284,6 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
       await resumeAiClassification(run.id);
       await refresh();
       await refreshLifecycle();
-      pushActivity([{ id: `resume:${Date.now()}`, at: Date.now(), text: "Esecuzione ripresa" }]);
     } catch (error) {
       toast.error(String(error));
     } finally {
@@ -509,14 +299,6 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
     try {
       await cancelAiClassification(run.id);
       await refreshLifecycle();
-      pushActivity([
-        {
-          id: `stop:${Date.now()}`,
-          at: Date.now(),
-          text: "Esecuzione annullata",
-          tone: "warn",
-        },
-      ]);
     } catch (error) {
       toast.error(String(error));
     } finally {
@@ -537,7 +319,7 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
     if (run?.status === "pausing") return "Arresto in corso…";
     if (runActive) return "Ferma";
     if (runPaused) return "Riprendi";
-    return "Arricchisci database";
+    return "Completa i dati";
   })();
 
   async function onPrimary() {
@@ -554,22 +336,15 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
 
   if (!active) return null;
 
-  return (
-    <section className="content-island" aria-label="Classificazione IA">
-      <div className="island-section island-section-header">
-        <header className="topbar">
-          <div>
-            <h1>Classificazione IA</h1>
-            <p className="topbar-description">
-              Completa categoria e località. Le proposte incerte aspettano te.
-            </p>
-          </div>
-        </header>
-      </div>
-
-      <Card className="island-section ai-panel" aria-label="Arricchimento">
-        <CardContent className="flex flex-col gap-4">
-          <div className="ai-control-row">
+  const content = (
+    <>
+      <Card className="island-section ai-panel" aria-label="Completamento dei dati">
+        <CardContent className="ai-simple">
+          <div className="ai-primary-row">
+            <div className="ai-state">
+              <span className="ai-kicker">Stato</span>
+              <strong>{runActive ? "In corso" : runPaused ? "In pausa" : "Pronto"}</strong>
+            </div>
             <div className="actions-row">
               <Button onClick={() => void onPrimary()} disabled={primaryDisabled}>
                 <Icon
@@ -579,15 +354,6 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
                 />
                 {primaryLabel}
               </Button>
-              {!runActive && !runPaused && (
-                <Button
-                  variant="outline"
-                  onClick={() => void startReclassifyAll()}
-                  disabled={primaryDisabled}
-                >
-                  Riclassifica tutto
-                </Button>
-              )}
               {(runActive || runPaused) && (
                 <Button
                   variant="outline"
@@ -598,115 +364,64 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
                 </Button>
               )}
             </div>
-            {!availabilityLoading && !providerAvailable && (
-              <p className="ai-provider-status is-down" role="status">
-                {!subq?.available
-                  ? `SubQ Snap non pronto${subq?.error ? `: ${subq.error}` : ""} (vedi Impostazioni)`
-                  : `OpenCode non pronto${opencode?.error ? `: ${opencode.error}` : ""} (vedi Impostazioni)`}
-              </p>
-            )}
-            {!availabilityLoading && providerAvailable && opencode?.version && (
-              <p className="ai-provider-status" role="status">
-                SubQ Snap e OpenCode {opencode.version} pronti
-              </p>
-            )}
           </div>
 
+          {!availabilityLoading && !providerAvailable && (
+            <p className="ai-provider-status is-down" role="status">
+              {!subq?.available
+                ? `SubQ Snap non pronto${subq?.error ? `: ${subq.error}` : ""} (vedi Impostazioni)`
+                : `OpenCode non pronto${opencode?.error ? `: ${opencode.error}` : ""} (vedi Impostazioni)`}
+            </p>
+          )}
+
           {(runActive || runPaused || processed > 0) && (
-            <div className="progress-card" aria-label="Avanzamento">
-              <div className="ai-progress-heading">
-                <strong>
-                  {percentLabel}% · {processed}/{total || "…"}
-                </strong>
+            <div className="ai-progress-block" aria-label="Avanzamento">
+              <div className="ai-progress-line">
+                <strong>{percentLabel}%</strong>
+                <span>
+                  {processed.toLocaleString("it-IT")} di{" "}
+                  {total ? total.toLocaleString("it-IT") : "…"}
+                </span>
               </div>
               <Progress value={total > 0 ? Math.min(100, Math.round(percent)) : null} />
               {actionMessage && <p>{actionMessage}</p>}
               {run?.interruption_reason && <p>{run.interruption_reason}</p>}
             </div>
           )}
-        </CardContent>
-      </Card>
 
-      <Card className="island-section ai-log-panel" aria-label="Attività in tempo reale">
-        <CardHeader className="section-heading">
-          <div>
-            <h2>Attività in tempo reale</h2>
-            {run ? (
-              <dl className="ai-run-metrics" aria-label="Riepilogo esecuzione">
-                <div className="ai-run-metric ai-run-metric-status">
-                  <dt>Stato</dt>
-                  <dd>{formatRunStatus(run.status)}</dd>
-                </div>
-                <div className="ai-run-metric">
-                  <dt>Elaborati</dt>
-                  <dd>
-                    {run.processed.toLocaleString("it-IT")}/{run.total.toLocaleString("it-IT")}
-                  </dd>
-                </div>
-                <div className="ai-run-metric">
-                  <dt>Aggiornati</dt>
-                  <dd>{run.updated.toLocaleString("it-IT")}</dd>
-                </div>
-                <div className="ai-run-metric">
-                  <dt>Lacune</dt>
-                  <dd>{run.reviews_created.toLocaleString("it-IT")}</dd>
-                </div>
-                <div className="ai-run-metric">
-                  <dt>Saltati</dt>
-                  <dd>{run.skipped.toLocaleString("it-IT")}</dd>
-                </div>
-                <div className="ai-run-metric">
-                  <dt>Errori</dt>
-                  <dd>{run.errors.toLocaleString("it-IT")}</dd>
-                </div>
-              </dl>
-            ) : null}
-          </div>
-        </CardHeader>
-        <CardContent>
-          <div
-            className="ai-activity-log"
-            ref={activityRef}
-            role="log"
-            aria-live="polite"
-            aria-relevant="additions"
-            onScroll={(event) => {
-              stickToLive.current = event.currentTarget.scrollTop < 24;
-            }}
-          >
-            {activity.length === 0 && (
-              <p className="ai-empty-state">Nessuna attività. Avvia l'arricchimento.</p>
-            )}
-            {activity.map((entry) => (
-              <div
-                key={entry.id}
-                className={`ai-activity-line${entry.tone ? ` ai-activity-${entry.tone}` : ""}`}
+          {!runActive && !runPaused && (
+            <div className="ai-secondary-row">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void startReclassifyAll()}
+                disabled={primaryDisabled}
               >
-                <time dateTime={new Date(entry.at).toISOString()}>{formatClock(entry.at)}</time>
-                <span>{entry.text}</span>
-              </div>
-            ))}
-          </div>
+                Rifai tutto
+              </Button>
+            </div>
+          )}
         </CardContent>
       </Card>
 
       {reviews.length > 0 && (
-        <Card className="island-section ai-panel" aria-label="Lacune di tassonomia">
-          <CardHeader className="section-heading">
-            <div>
-              <h2>Lacune di tassonomia · {reviewTotal.toLocaleString("it-IT")} da approvare</h2>
-            </div>
-          </CardHeader>
-          <CardContent className="review-list">
+        <div className="island-section ai-reviews" aria-label="Proposte da approvare">
+          <header className="section-heading">
+            <h2>
+              Proposte da approvare
+              <span className="ai-review-count">{reviewTotal.toLocaleString("it-IT")}</span>
+            </h2>
+          </header>
+          <div className="review-list">
             {reviews.map((review) => (
-              <div className="review-card" key={review.id}>
-                <strong>{review.email}</strong>
-                <p>
-                  {review.current_category}
-                  {review.current_subcategory ? ` / ${review.current_subcategory}` : ""}{" "}
-                  <span className="review-arrow">→</span> {review.proposed_category}
-                  {review.proposed_subcategory ? ` / ${review.proposed_subcategory}` : ""}
-                </p>
+              <article className="review-card" key={review.id}>
+                <div>
+                  <strong>{review.email}</strong>
+                  <p>
+                    {review.proposed_category}
+                    {review.proposed_subcategory ? ` / ${review.proposed_subcategory}` : ""}
+                  </p>
+                </div>
                 <div className="actions-row">
                   <Button
                     size="sm"
@@ -736,11 +451,29 @@ export function AiPage({ active, onContactsChanged, onReviewCount, sharedDatabas
                     Rifiuta
                   </Button>
                 </div>
-              </div>
+              </article>
             ))}
-          </CardContent>
-        </Card>
+          </div>
+        </div>
       )}
+    </>
+  );
+
+  if (embedded) return content;
+
+  return (
+    <section className="content-island" aria-label="Completa i dati">
+      <div className="island-section island-section-header">
+        <header className="topbar">
+          <div>
+            <h1>Completa i dati</h1>
+            <p className="topbar-description">
+              L'app completa categoria e località in background. Tu approvi solo i casi incerti.
+            </p>
+          </div>
+        </header>
+      </div>
+      {content}
     </section>
   );
 }

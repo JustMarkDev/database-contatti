@@ -197,17 +197,29 @@ impl LeadAi {
             .ask(format!(
                 "{conversation}Richiesta dell'utente: {request}\n\nL'utente cerca indirizzi email di enti. \
                  Categorie e sottocategorie ammesse:\n{taxonomy}\nRegioni ammesse: {regions}\n\n\
-                 Se la richiesta nomina un ruolo o una persona (per esempio «direttore artistico»), \
-                 scegli l'ente che lo impiega (per esempio Cultura / Teatro) e non mettere il ruolo \
-                 in category o subcategory: il ruolo verrà letto nelle pagine dei contatti. \
-                 La web_query deve trovare i siti degli enti (per esempio «teatri Lombardia»), \
+                 Se la richiesta nomina un ruolo, una materia o una persona (per esempio «insegnanti di \
+                 cyberbullismo», «direttore artistico»), non è possibile filtrare quel ruolo: scegli \
+                 l'ente che lo impiega (per esempio Istruzione / Istituto comprensivo oppure Cultura / \
+                 Teatro) e spiega in note che il ruolo verrà letto nelle pagine dei contatti.\
+                 Se l'utente chiede più sottocategorie (per esempio infanzia e primaria), mettile tutte \
+                 in subcategories, al massimo 4; subcategory è la prima. Se è un seguito, mantieni le \
+                 sottocategorie già scelte e aggiungi quelle nuove. Se chiede un'area più ampia di una \
+                 regione (per esempio Nord Italia) e non è una regione ammessa, non inventare: scegli \
+                 una regione rappresentativa e spiega nella note che si può ripetere per le altre.\
+                 Nella note ricorda che i risultati riportano la regione, così le aree della campagna \
+                 si scelgono dopo. Se manca una sottocategoria utile (per esempio infanzia e primaria \
+                 per gli istituti comprensivi), proponila e chiedi se aggiungerla. \
+                 La web_query deve trovare i siti degli enti (per esempio «istituti comprensivi Lombardia»), \
                  non pagine su una persona.\n\n\
                  Fonti disponibili:\n{catalog}\nRispondi {{\"category\": categoria o null, \
-                 \"subcategory\": sottocategoria o null, \"regione\": regione o null, \
+                 \"subcategory\": sottocategoria principale o null, \
+                 \"subcategories\": [sottocategorie scelte, anche una sola], \
+                 \"regione\": regione o null, \
                  \"sources\": [id delle fonti che contengono questi enti, al massimo {MAX_PLAN_SOURCES}, anche \
                  nessuna], \"web_query\": \"breve ricerca web in italiano per trovare i siti \
-                 di questi enti\", \"note\": \"una frase breve in italiano: cosa hai capito o, se \
-                 la richiesta non è chiara, cosa ti serve sapere\"}}. Usa null quando la richiesta non lo dice.",
+                 di questi enti\", \"note\": \"risposta naturale in italiano, 1-3 frasi: cosa puoi \
+                 fare, cosa non puoi fare e una domanda o proposta concreta per il passo successivo\"}}. \
+                 Usa null quando la richiesta non lo dice.",
                 conversation = context.preamble(),
             ))
             .await?;
@@ -399,6 +411,8 @@ fn text_field(value: &Value, key: &str) -> Option<String> {
 pub(crate) struct LeadPlan {
     pub(crate) category: Option<String>,
     pub(crate) subcategory: Option<String>,
+    #[serde(default)]
+    pub(crate) subcategories: Vec<String>,
     pub(crate) regione: Option<String>,
     pub(crate) source_ids: Vec<String>,
     pub(crate) web_query: String,
@@ -442,6 +456,7 @@ impl PlanContext {
             let current = serde_json::json!({
                 "category": plan.category,
                 "subcategory": plan.subcategory,
+                "subcategories": plan.subcategories,
                 "regione": plan.regione,
                 "web_query": plan.web_query,
             });
@@ -469,13 +484,42 @@ pub(crate) fn parse_plan(
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(&wanted))
     });
-    let subcategory = category.and_then(|(_, subcategories)| {
-        let wanted = text_field(answer, "subcategory")?;
-        subcategories
-            .iter()
-            .find(|name| name.eq_ignore_ascii_case(&wanted))
-            .cloned()
-    });
+    let mut wanted_subcategories: Vec<String> = Vec::new();
+    if let Some(primary) = text_field(answer, "subcategory") {
+        wanted_subcategories.push(primary);
+    }
+    for item in answer["subcategories"].as_array().into_iter().flatten() {
+        if let Some(value) = item
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            wanted_subcategories.push(value.to_owned());
+        }
+    }
+    let mut subcategories = category
+        .map(|(_, allowed)| {
+            wanted_subcategories
+                .iter()
+                .filter_map(|wanted| {
+                    allowed
+                        .iter()
+                        .find(|name| name.eq_ignore_ascii_case(wanted))
+                        .cloned()
+                })
+                .fold(Vec::new(), |mut unique, name| {
+                    if !unique.contains(&name) {
+                        unique.push(name);
+                    }
+                    unique
+                })
+        })
+        .unwrap_or_default();
+    let subcategory = subcategories.first().cloned();
+    if let Some(primary) = subcategory.clone() {
+        subcategories.retain(|name| name != &primary);
+        subcategories.insert(0, primary);
+    }
     let regione = text_field(answer, "regione").and_then(|wanted| {
         crate::parsing::REGIONS
             .iter()
@@ -496,6 +540,7 @@ pub(crate) fn parse_plan(
     LeadPlan {
         category: category.map(|(name, _)| name.clone()),
         subcategory,
+        subcategories,
         regione,
         source_ids: chosen,
         web_query: text_field(answer, "web_query").unwrap_or_else(|| fallback_query.to_owned()),
@@ -618,6 +663,25 @@ mod tests {
             ),
             ("Associazioni".to_owned(), vec!["CAI".to_owned()]),
         ]
+    }
+
+    #[test]
+    fn lead_ai_plan_accepts_multiple_subcategories() {
+        let answer = serde_json::json!({
+            "category": "Enti religiosi",
+            "subcategory": "Parrocchia",
+            "subcategories": ["Parrocchia", "Oratorio / centro giovanile", "Inventata"],
+            "regione": "Lombardia",
+            "web_query": "parrocchie e oratori Lombardia",
+            "note": "Posso cercare parrocchie e oratori; vuoi aggiungere altro?"
+        });
+        let plan = parse_plan(&answer, &taxonomy(), &[], "fallback");
+        assert_eq!(
+            plan.subcategories,
+            ["Parrocchia", "Oratorio / centro giovanile"]
+        );
+        assert_eq!(plan.subcategory.as_deref(), Some("Parrocchia"));
+        assert!(plan.note.unwrap().contains("vuoi aggiungere"));
     }
 
     #[test]

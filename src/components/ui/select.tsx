@@ -29,7 +29,7 @@ export function SelectTrigger({ className, children, ...props }: SelectPrimitive
     <SelectPrimitive.Trigger
       data-slot="select-trigger"
       className={cn(
-        "flex h-8 w-full items-center justify-between gap-2 rounded-lg border border-input bg-field px-2.5 text-[13px] text-foreground outline-none transition-colors hover:border-border-strong focus-visible:ring-3 focus-visible:ring-ring/25 disabled:pointer-events-none disabled:opacity-50",
+        "flex h-8 w-full items-center justify-between gap-2 rounded-[2px] border border-input bg-field px-2.5 text-[13px] text-foreground outline-none transition-colors hover:border-border-strong focus-visible:ring-3 focus-visible:ring-ring/25 disabled:pointer-events-none disabled:opacity-50",
         className,
       )}
       {...props}
@@ -66,7 +66,7 @@ export function SelectContent({ className, children, ...props }: SelectPrimitive
         <SelectPrimitive.Popup
           data-slot="select-content"
           className={cn(
-            "z-50 min-w-(--anchor-width) origin-(--transform-origin) overflow-hidden rounded-xl border border-border bg-popover p-1 text-[13px] text-popover-foreground shadow-[0_16px_40px_-12px_rgb(0_0_0/0.7)] outline-none duration-100 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+            "z-50 min-w-(--anchor-width) origin-(--transform-origin) overflow-hidden rounded-[2px] border border-border bg-popover p-1 text-[13px] text-popover-foreground shadow-none outline-none duration-100 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
             className,
           )}
           {...props}
@@ -83,7 +83,7 @@ export function SelectItem({ className, children, ...props }: SelectPrimitive.It
     <SelectPrimitive.Item
       data-slot="select-item"
       className={cn(
-        "relative flex min-h-8 cursor-default select-none items-center rounded-md py-1.5 pe-8 ps-2 outline-none data-disabled:pointer-events-none data-disabled:opacity-50 data-highlighted:bg-accent data-highlighted:text-accent-foreground",
+        "relative flex min-h-8 cursor-default select-none items-center rounded-[2px] py-1.5 pe-8 ps-2 outline-none data-disabled:pointer-events-none data-disabled:opacity-50 data-highlighted:bg-accent data-highlighted:text-accent-foreground",
         className,
       )}
       {...props}

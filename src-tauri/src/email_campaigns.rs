@@ -19,7 +19,7 @@ const SAMPLE_SIZE: usize = 5;
 const SYNC_PAGE_LIMIT: usize = 200;
 const CONSENT_EVIDENCE: &str = "Indirizzi email istituzionali pubblicati dagli enti stessi su fonti pubbliche (siti ufficiali e registri della pubblica amministrazione), usati per comunicazioni professionali pertinenti alla loro attività.";
 const UNSUBSCRIBE_NOTE: &str = "Se preferisce non ricevere più nostre comunicazioni, può usare il link «Unsubscribe» qui sotto.";
-pub(crate) const MACROAREAS: [&str; 5] = ["Nord-Ovest", "Nord-Est", "Centro", "Sud", "Isole"];
+pub(crate) const MACROAREAS: [&str; 4] = ["Nord", "Centro", "Sud", "Isole"];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

@@ -2,7 +2,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { LeadDirectory, SearchLeadList, SearchLeadView } from "../types";
-import { emptyLeadFilters, formatMethod, LEAD_COLUMNS, SearchPage } from "./SearchPage";
+import { emptyLeadFilters, SearchPage } from "./SearchPage";
 
 const {
   invoke,
@@ -200,6 +200,7 @@ function defaultInvoke(command: string): Promise<unknown> {
         category: [],
         subcategory: [],
         regione: [{ value: "Lombardia", count: 2 }],
+        macroarea: [{ value: "Nord", count: 2 }],
         provincia: [],
         method: [],
         pec: [],
@@ -255,22 +256,24 @@ describe("SearchPage", () => {
 
   it("lists the sandbox with the contact columns and opens the details", async () => {
     await renderPage();
-    const table = screen.getByRole("table", { name: "Lead" });
+    const table = screen.getByRole("table", { name: "Contatti trovati" });
     expect(
       within(table)
         .getAllByRole("columnheader")
         .map((header) => header.textContent),
-    ).toEqual([...LEAD_COLUMNS, "azioni"]);
-    await userEvent.click(screen.getAllByRole("button", { name: "Dettagli" })[0]);
-    expect(await screen.findByText("Chiave confronto")).toBeInTheDocument();
+    ).toEqual(["Contatto", "Sottocategoria", "Macroarea", "Regione"]);
+    await userEvent.click(screen.getAllByRole("row")[1]);
+    const sheet = await screen.findByRole("dialog");
+    expect(within(sheet).getByRole("heading", { name: "Contatto" })).toBeInTheDocument();
+    expect(within(sheet).getByRole("heading", { name: "Organizzazione" })).toBeInTheDocument();
   });
 
   it("turns a free-form request into a plan and runs the known sites", async () => {
     await renderPage();
     await sendMessage("pro loco in Lombardia");
-    expect(await screen.findByText(/CAI sezioni/)).toBeInTheDocument();
-    expect(screen.getByText(/Base: CAI · 251 siti/)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: /Sì, procedi/ }));
+    expect(await screen.findByText(/Posso cercare CAI in Lombardia/)).toBeInTheDocument();
+    expect(screen.getByText(/CAI · Lombardia/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Avvia ricerca/ }));
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(
         "explore_seeds",
@@ -305,7 +308,7 @@ describe("SearchPage", () => {
     });
     await renderPage();
     await sendMessage("pro loco in Lombardia");
-    await userEvent.click(await screen.findByRole("button", { name: /Sì, procedi/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Avvia ricerca/ }));
     expect(await screen.findByText(stop)).toBeInTheDocument();
     expect(invoke.mock.calls.filter(([command]) => command === "explore_seeds")).toHaveLength(1);
     expect(invoke).not.toHaveBeenCalledWith("discover_by_search", expect.anything());
@@ -331,7 +334,7 @@ describe("SearchPage", () => {
     });
     await renderPage();
     await sendMessage("pro loco in Lombardia");
-    await userEvent.click(await screen.findByRole("button", { name: /Sì, procedi/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Avvia ricerca/ }));
     expect(await screen.findByText(/letture gratuite di oggi sono finite/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Riprendi ora" })).toBeInTheDocument();
     expect(invoke).toHaveBeenCalledWith(
@@ -350,9 +353,9 @@ describe("SearchPage", () => {
     });
     await renderPage();
     await sendMessage("pro loco in Lombardia");
-    await userEvent.click(await screen.findByRole("button", { name: /Sì, procedi/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Avvia ricerca/ }));
     expect(await screen.findByText(/1 indirizzi nuovi/)).toBeInTheDocument();
-    expect(screen.getByText(/4 erano già in libreria o in blacklist/)).toBeInTheDocument();
+    expect(screen.getByText(/4 erano già in libreria o negli esclusi/)).toBeInTheDocument();
   });
 
   it("still imports the free open-data source when credits are out, then pauses", async () => {
@@ -377,7 +380,7 @@ describe("SearchPage", () => {
     });
     await renderPage();
     await sendMessage("pro loco in Lombardia");
-    await userEvent.click(await screen.findByRole("button", { name: /Sì, procedi/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Avvia ricerca/ }));
     expect(await screen.findByText(/7 indirizzi nuovi/)).toBeInTheDocument();
     expect(await screen.findByText(/crediti context.dev sono finiti/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Riprendi ora" })).toBeInTheDocument();
@@ -420,7 +423,7 @@ describe("SearchPage", () => {
   it("sends the earlier plan and messages so a follow-up edits the search", async () => {
     await renderPage();
     await sendMessage("pro loco in Lombardia");
-    await screen.findByRole("button", { name: /Sì, procedi/ });
+    await screen.findByRole("button", { name: /Avvia ricerca/ });
     await sendMessage("anche in Veneto");
     await waitFor(() =>
       expect(invoke.mock.calls.filter(([command]) => command === "plan_lead_request")).toHaveLength(
@@ -435,6 +438,38 @@ describe("SearchPage", () => {
         previous: { category: "Associazioni", subcategory: "CAI", regione: "Lombardia" },
       },
     });
+  });
+
+  it("answers naturally and adds subcategories on a follow-up", async () => {
+    let call = 0;
+    invoke.mockImplementation((command: string) => {
+      if (command === "plan_lead_request") {
+        call += 1;
+        return Promise.resolve({
+          category: "Istruzione",
+          subcategory: "Istituto comprensivo",
+          subcategories:
+            call === 1
+              ? ["Istituto comprensivo", "Secondaria di secondo grado"]
+              : ["Istituto comprensivo", "Secondaria di secondo grado", "Infanzia", "Primaria"],
+          regione: "Lombardia",
+          source_ids: [],
+          web_query: "istituti comprensivi Lombardia",
+          note: null,
+        });
+      }
+      return defaultInvoke(command);
+    });
+    await renderPage();
+    await sendMessage("insegnanti di cyberbullismo nel nord italia");
+    expect(
+      await screen.findByText(/Non posso filtrare direttamente le insegnanti/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Vuoi includere anche infanzia e primaria/i)).toBeInTheDocument();
+    await sendMessage("sì voglio anche infanzia e primarie");
+    expect(await screen.findByText(/Aggiunte anche Infanzia e Primaria/)).toBeInTheDocument();
+    expect(screen.getByText(/Infanzia, Primaria · Lombardia/)).toBeInTheDocument();
+    expect(screen.getByText(/Vuoi includere anche secondaria di primo grado/i)).toBeInTheDocument();
   });
 
   it("searches the web when no known site exists", async () => {
@@ -472,8 +507,9 @@ describe("SearchPage", () => {
     });
     await renderPage();
     await sendMessage("pro loco in Lombardia");
-    expect(await screen.findByText(/^ricerca web/)).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: /Sì, procedi/ }));
+    expect(await screen.findByText(/Posso cercare CAI in Lombardia/)).toBeInTheDocument();
+    expect(screen.getByText(/Ricerca web/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Avvia ricerca/ }));
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(
         "discover_by_search",
@@ -498,8 +534,8 @@ describe("SearchPage", () => {
     await userEvent.click(within(manual).getByRole("button", { name: "Regione" }));
     await userEvent.click(await screen.findByRole("option", { name: /^Lombardia/ }));
     await userEvent.click(within(manual).getByRole("button", { name: "Cerca" }));
-    expect(await screen.findByRole("button", { name: /Sì, procedi/ })).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: /Sì, procedi/ }));
+    expect(await screen.findByRole("button", { name: /Avvia ricerca/ })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Avvia ricerca/ }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("explore_seeds", expect.anything()));
   });
 
@@ -515,7 +551,7 @@ describe("SearchPage", () => {
     });
     await renderPage();
     await sendMessage("pro loco in Lombardia");
-    await userEvent.click(await screen.findByRole("button", { name: /Sì, procedi/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Avvia ricerca/ }));
     expect(await screen.findByText("Cerco i contatti")).toBeInTheDocument();
     act(() => {
       listeners.get("lead-crawl-progress")?.({
@@ -532,7 +568,7 @@ describe("SearchPage", () => {
         },
       });
     });
-    expect(await screen.findByText(/1 di 3 siti, 4 lead · example.test/)).toBeInTheDocument();
+    expect(await screen.findByText(/1 di 3 siti, 4 contatti · example.test/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Ferma esplorazione" }));
     expect(invoke).toHaveBeenCalledWith("cancel_lead_crawl");
     act(() => resolveRun(run));
@@ -567,14 +603,8 @@ describe("SearchPage", () => {
       }),
     );
     expect(toastSuccess).toHaveBeenCalledWith(
-      "Lead aggiunti al database: 2 nuovi, 0 aggiornati, 1 in blacklist, 1 in attesa di verifica",
+      "Contatti aggiunti al database: 2 nuovi, 0 aggiornati, 1 negli esclusi, 1 in attesa di verifica",
     );
     expect(onContactsChanged).toHaveBeenCalled();
-  });
-
-  it("formats extraction methods in words", () => {
-    expect(formatMethod("contextdev+ia")).toBe("Sito web (context.dev) + IA");
-    expect(formatMethod("open_data")).toBe("Dati aperti");
-    expect(formatMethod(null)).toBe("—");
   });
 });

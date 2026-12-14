@@ -165,6 +165,7 @@ export type LeadFilters = {
   category: FieldFilter;
   subcategory: FieldFilter;
   regione: FieldFilter;
+  macroarea: FieldFilter;
   provincia: FieldFilter;
   method: FieldFilter;
   pec: FieldFilter;
@@ -175,6 +176,7 @@ export type LeadFilterOptions = {
   category: FilterOption[];
   subcategory: FilterOption[];
   regione: FilterOption[];
+  macroarea: FilterOption[];
   provincia: FilterOption[];
   method: FilterOption[];
   pec: FilterOption[];
@@ -343,6 +345,7 @@ export type CrawlProgress = {
 export type LeadPlan = {
   category: string | null;
   subcategory: string | null;
+  subcategories?: string[];
   regione: string | null;
   source_ids: string[];
   web_query: string;
@@ -700,15 +703,7 @@ export type ReviewList = {
   reviews: Review[];
   total: number;
 };
-export type Page =
-  | "contacts"
-  | "ai"
-  | "email"
-  | "blacklist"
-  | "search"
-  | "sources"
-  | "setup"
-  | "settings";
+export type Page = "contacts" | "search" | "email" | "excluded" | "settings" | "setup";
 
 export type EmailSelection = { include: string[]; exclude: string[] };
 

@@ -2173,19 +2173,21 @@ fn macroarea_facets_and_automatic_derivation_from_regione() {
         .map(|opt| (opt.value, opt.count))
         .collect();
 
-    assert_eq!(facet_map.get("Nord-Ovest"), Some(&1));
-    assert_eq!(facet_map.get("Nord-Est"), Some(&1));
+    assert_eq!(facet_map.get("Nord"), Some(&2));
     assert_eq!(facet_map.get("Centro"), Some(&1));
     assert_eq!(facet_map.get("Sud"), Some(&1));
     assert_eq!(facet_map.get("Isole"), Some(&1));
-    assert_eq!(facet_map.len(), 5);
+    assert_eq!(facet_map.len(), 4);
 
     let mut filters = ListFilters::default();
-    filters.macroarea.include.push("Nord-Ovest".to_owned());
+    filters.macroarea.include.push("Nord".to_owned());
     let list = load_contacts(&db, &filters, 10, 0).expect("load contacts");
-    assert_eq!(list.total, 1);
-    assert_eq!(list.contacts[0].email, "to@example.test");
-    assert_eq!(list.contacts[0].macroarea.as_deref(), Some("Nord-Ovest"));
+    assert_eq!(list.total, 2);
+    assert!(
+        list.contacts
+            .iter()
+            .all(|contact| contact.macroarea.as_deref() == Some("Nord"))
+    );
 }
 
 fn seed_lead_contact(db: &Connection, id: &str, email: &str) -> ContactRecord {
@@ -2629,7 +2631,7 @@ fn discovery_pages() -> Vec<FetchedPage> {
 
 #[test]
 fn search_discovery_migration_creates_tables_fresh_and_upgrades_from_v46() {
-    assert_eq!(LATEST_SCHEMA_VERSION, 84);
+    assert_eq!(LATEST_SCHEMA_VERSION, 86);
 
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
@@ -3410,16 +3412,10 @@ fn macroarea_follows_regione_on_every_write() {
             .unwrap();
         macroareas(&db)[0].2.clone()
     };
-    assert_eq!(set_region(Some("Lombardia")).as_deref(), Some("Nord-Ovest"));
+    assert_eq!(set_region(Some("Lombardia")).as_deref(), Some("Nord"));
     assert_eq!(set_region(Some("Lazio")).as_deref(), Some("Centro"));
-    assert_eq!(
-        set_region(Some(" Emilia-Romagna")).as_deref(),
-        Some("Nord-Est")
-    );
-    assert_eq!(
-        set_region(Some("Valle d'Aosta")).as_deref(),
-        Some("Nord-Ovest")
-    );
+    assert_eq!(set_region(Some(" Emilia-Romagna")).as_deref(), Some("Nord"));
+    assert_eq!(set_region(Some("Valle d'Aosta")).as_deref(), Some("Nord"));
     assert_eq!(set_region(Some("Lazio | Umbria")), None);
     assert_eq!(set_region(None), None);
     set_region(Some("Sicilia"));
@@ -3482,7 +3478,7 @@ fn macroarea_migration_upgrades_from_v48_and_fixes_stored_values() {
 
     let rows = macroareas(&db);
     let got: Vec<Option<&str>> = rows.iter().map(|row| row.2.as_deref()).collect();
-    assert_eq!(got, [Some("Nord-Ovest"), Some("Centro"), None, None]);
+    assert_eq!(got, [Some("Nord"), Some("Centro"), None, None]);
     assert_eq!(rows[2].1.as_deref(), Some("Lazio | Umbria"));
     assert_fts_intact(&db);
     migrate_database(&mut db, None, false).unwrap();
@@ -4534,7 +4530,7 @@ fn mcp_server_searches_read_only_and_lists_filter_options() {
         &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     )
     .unwrap();
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 18);
     let notification = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
     assert!(crate::mcp::handle(&db, &notification).is_none());
 
@@ -4582,7 +4578,10 @@ fn mcp_server_queues_tasks_and_edits_blacklist_and_contacts() {
     assert!(!error, "{task}");
     assert_eq!(task["status"], "queued");
     assert_eq!(task["kind"], "contact_search");
-    assert_eq!(task["created_by"], "mcp");
+    assert!(
+        task.get("created_by").is_none(),
+        "internal fields stay hidden"
+    );
     assert_eq!(task["label"], "Cerca contatti: pro loco in Lombardia");
     let id = task["id"].as_str().unwrap().to_owned();
     assert!(call("start_contact_search", serde_json::json!({"request": "  "})).0);
@@ -4594,10 +4593,22 @@ fn mcp_server_queues_tasks_and_edits_blacklist_and_contacts() {
         serde_json::json!({"reclassify_all": true}),
     );
     assert!(!error);
-    assert_eq!(enrich["reclassify_all"], true);
+    assert!(enrich.get("reclassify_all").is_none());
     assert_eq!(enrich["label"], "Riclassifica tutto il database");
+    let (error, imported) = call(
+        "import_contacts",
+        serde_json::json!({"paths": ["/tmp/contatti.csv"], "category": "Scuole"}),
+    );
+    assert!(!error, "{imported}");
+    assert_eq!(imported["kind"], "import_contacts");
+    assert_eq!(imported["label"], "Importa 1 file o cartella");
+    assert!(
+        imported.get("request").is_none(),
+        "paths stay out of task output"
+    );
+    assert!(call("import_contacts", serde_json::json!({"paths": []})).0);
     let (_, list) = call("list_tasks", serde_json::json!({}));
-    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list.as_array().unwrap().len(), 3);
     assert!(!call("cancel_task", serde_json::json!({"id": enrich["id"]})).0);
     assert!(call("cancel_task", serde_json::json!({"id": enrich["id"]})).0);
 
@@ -4628,12 +4639,32 @@ fn mcp_server_queues_tasks_and_edits_blacklist_and_contacts() {
 
     let mut other = test_contact();
     other.id = new_contact_id();
-    other.email = "segreteria@prolocoesempio.it".to_owned();
+    other.email = "proloco@prolocoesempio.it".to_owned();
     other.email_domain = "prolocoesempio.it".to_owned();
+    other.email_local_part = "proloco".to_owned();
     insert_contact_record(&db, &other).unwrap();
+    let export_dir = std::env::temp_dir().join(format!("mcp-export-{}", new_contact_id()));
+    std::fs::create_dir_all(&export_dir).unwrap();
+    let export_path = export_dir.join("contatti.csv");
+    let (error, exported) = call(
+        "export_contacts",
+        serde_json::json!({
+            "path": export_path.to_str().unwrap(),
+            "query": "prolocoesempio",
+            "emails_only": true
+        }),
+    );
+    assert!(!error, "{exported}");
+    assert_eq!(exported["rows_written"], 1);
+    assert_eq!(exported["emails_only"], true);
+    assert!(export_path.exists());
+    let csv = std::fs::read_to_string(&export_path).unwrap();
+    assert!(csv.contains(&other.email));
+    std::fs::remove_dir_all(&export_dir).ok();
+
     let (_, overview) = call("get_overview", serde_json::json!({}));
     assert_eq!(overview["contacts"], 1);
-    assert_eq!(overview["tasks_queued"], 1);
+    assert_eq!(overview["tasks_queued"], 2);
 
     let (_, deleted) = call(
         "delete_contacts",
@@ -4642,6 +4673,55 @@ fn mcp_server_queues_tasks_and_edits_blacklist_and_contacts() {
     assert_eq!(deleted["deleted"], 1);
     let (_, empty) = call("get_overview", serde_json::json!({}));
     assert_eq!(empty["contacts"], 0);
+}
+
+#[test]
+fn mcp_deletes_whole_category_and_subcategory() {
+    let db = migrated_db();
+    let call = |name: &str, arguments: serde_json::Value| {
+        let message = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        });
+        let reply = crate::mcp::handle(&db, &message).unwrap();
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let error = reply["result"]["isError"].as_bool().unwrap();
+        (
+            error,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+        )
+    };
+    for (index, subcategory) in ["Primaria", "Primaria", "Infanzia"].iter().enumerate() {
+        let mut contact = test_contact();
+        contact.id = new_contact_id();
+        contact.email = format!("scuola-{index}@example.test");
+        contact.email_local_part = format!("scuola-{index}");
+        contact.email_domain = "example.test".to_owned();
+        contact.category = "Istruzione".to_owned();
+        contact.subcategory = Some((*subcategory).to_owned());
+        insert_contact_record(&db, &contact).unwrap();
+    }
+    let (error, dry) = call(
+        "delete_contacts_by_filter",
+        serde_json::json!({"category": "istruzione", "subcategory": "primaria", "dry_run": true}),
+    );
+    assert!(!error, "{dry}");
+    assert_eq!(dry["matched"], 2);
+    assert_eq!(dry["deleted"], 0);
+    let (error, deleted) = call(
+        "delete_contacts_by_filter",
+        serde_json::json!({"category": "Istruzione", "subcategory": "Primaria"}),
+    );
+    assert!(!error, "{deleted}");
+    assert_eq!(deleted["matched"], 2);
+    assert_eq!(deleted["deleted"], 2);
+    let remaining: i64 = db
+        .query_row("SELECT COUNT(*) FROM contacts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, 1);
 }
 
 #[test]

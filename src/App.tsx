@@ -31,23 +31,17 @@ import { resolveWindowChrome, usesMacOverlayTitlebar } from "./lib/windowChrome"
 import { cn } from "./lib/utils";
 import type { ExportReport, Page, PausedSearch } from "./types";
 
-const AiPage = lazy(async () => ({
-  default: (await import("./pages/AiPage")).AiPage,
+const SearchPage = lazy(async () => ({
+  default: (await import("./pages/SearchPage")).SearchPage,
 }));
 const BlacklistPage = lazy(async () => ({
   default: (await import("./pages/BlacklistPage")).BlacklistPage,
-}));
-const SearchPage = lazy(async () => ({
-  default: (await import("./pages/SearchPage")).SearchPage,
 }));
 const EmailPage = lazy(async () => ({
   default: (await import("./pages/EmailPage")).EmailPage,
 }));
 const SetupPage = lazy(async () => ({
   default: (await import("./pages/SetupPage")).SetupPage,
-}));
-const SourcesPage = lazy(async () => ({
-  default: (await import("./pages/SourcesPage")).SourcesPage,
 }));
 const SettingsPage = lazy(async () => ({
   default: (await import("./pages/SettingsPage")).SettingsPage,
@@ -59,11 +53,9 @@ type NavItem = { page: Page; label: string; icon: IconName };
 
 const NAV_ITEMS: NavItem[] = [
   { page: "contacts", label: "Contatti", icon: "contacts" },
-  { page: "search", label: "Cerca contatti", icon: "search" },
-  { page: "email", label: "Invio Email", icon: "mail" },
-  { page: "ai", label: "Classificazione IA", icon: "ai" },
-  { page: "sources", label: "Fonti", icon: "folder" },
-  { page: "blacklist", label: "Blacklist", icon: "blacklist" },
+  { page: "search", label: "Cerca", icon: "search" },
+  { page: "email", label: "Email", icon: "mail" },
+  { page: "excluded", label: "Esclusi", icon: "blacklist" },
 ];
 
 const SETTINGS_ITEM: NavItem = { page: "settings", label: "Impostazioni", icon: "settings" };
@@ -130,24 +122,21 @@ function WindowChrome({ overlay }: { overlay: boolean }) {
 
 function SidebarBrand({ overlay }: { overlay: boolean }) {
   return (
-    <div className={cn("brand", overlay && "brand-overlay")}>
-      <span className="brand-mark" aria-hidden="true">
-        <img src="/brand-mark.svg" alt="" className="brand-logo" draggable={false} />
-      </span>
-      <div className="sidebar-copy group-data-[collapsible=icon]:hidden">
-        <strong>Database Contatti</strong>
-      </div>
+    <div
+      className={cn("brand", overlay && "brand-overlay", "group-data-[collapsible=icon]:hidden")}
+    >
+      <strong>Database Contatti</strong>
     </div>
   );
 }
 
 function SidebarStatus({
   contacts,
-  blacklist,
+  reviewCount,
   activity,
 }: {
   contacts: number;
-  blacklist: number;
+  reviewCount: number;
   activity: string | null;
 }) {
   return (
@@ -171,8 +160,8 @@ function SidebarStatus({
           <dd>{contacts.toLocaleString("it-IT")}</dd>
         </div>
         <div>
-          <dt>Blacklist</dt>
-          <dd>{blacklist.toLocaleString("it-IT")}</dd>
+          <dt>Da completare</dt>
+          <dd>{reviewCount.toLocaleString("it-IT")}</dd>
         </div>
       </dl>
     </div>
@@ -195,6 +184,7 @@ function InsetChrome() {
 
 export default function App() {
   const [activePage, setActivePage] = useState<Page>("contacts");
+  const [contactsView, setContactsView] = useState<"rubrica" | "completa">("rubrica");
 
   const [pausedSearch, setPausedSearch] = useState<PausedSearch | null>(null);
   const [loadedPages, setLoadedPages] = useState<Set<DeferredPage>>(() => new Set());
@@ -259,17 +249,21 @@ export default function App() {
       updateSummary(data.database_total, data.blacklist_count, data.pending_review_count);
     } catch {}
   }, [updateSummary]);
-  const activatePage = useCallback((page: Page) => {
-    if (page !== "contacts") {
-      setLoadedPages((previous) => {
-        if (previous.has(page)) return previous;
-        const next = new Set(previous);
-        next.add(page);
-        return next;
-      });
-    }
-    setActivePage(page);
-  }, []);
+  const activatePage = useCallback(
+    (page: Page) => {
+      if (page !== "contacts") {
+        setLoadedPages((previous) => {
+          if (previous.has(page)) return previous;
+          const next = new Set(previous);
+          next.add(page);
+          return next;
+        });
+      }
+      if (page === "contacts" && activePage !== "contacts") setContactsView("rubrica");
+      setActivePage(page);
+    },
+    [activePage],
+  );
 
   return (
     <TooltipProvider>
@@ -292,7 +286,13 @@ export default function App() {
                     key={item.page}
                     item={item}
                     active={activePage === item.page}
-                    badge={item.page === "ai" ? reviewCount : 0}
+                    badge={
+                      item.page === "contacts"
+                        ? reviewCount
+                        : item.page === "excluded"
+                          ? blacklistCount
+                          : 0
+                    }
                     onSelect={activatePage}
                   />
                 ))}
@@ -310,11 +310,7 @@ export default function App() {
             </SidebarGroup>
           </SidebarContent>
           <SidebarFooter>
-            <SidebarStatus
-              contacts={databaseTotal}
-              blacklist={blacklistCount}
-              activity={activity}
-            />
+            <SidebarStatus contacts={databaseTotal} reviewCount={reviewCount} activity={activity} />
           </SidebarFooter>
         </Sidebar>
         <SidebarInset>
@@ -322,26 +318,18 @@ export default function App() {
           <div className="workspace">
             <ContactsPage
               active={activePage === "contacts"}
+              view={contactsView}
+              onViewChange={setContactsView}
               refreshKey={databaseRefreshKey}
               busy={busy}
               setBusy={setBusy}
               onSummary={updateSummary}
               onExport={updateExport}
+              onContactsChanged={reloadContacts}
+              onReviewCount={updateReviewCount}
+              onOpenSearch={() => activatePage("search")}
             />
-            {loadedPages.has("ai") && (
-              <Suspense
-                fallback={
-                  activePage === "ai" ? <PageLoading name="della classificazione IA" /> : null
-                }
-              >
-                <AiPage
-                  active={activePage === "ai"}
-                  onContactsChanged={reloadContacts}
-                  onReviewCount={updateReviewCount}
-                  sharedDatabaseTotal={databaseTotal}
-                />
-              </Suspense>
-            )}
+
             {loadedPages.has("email") && (
               <Suspense
                 fallback={activePage === "email" ? <PageLoading name="delle email" /> : null}
@@ -349,14 +337,12 @@ export default function App() {
                 <EmailPage active={activePage === "email"} onContactsChanged={reloadContacts} />
               </Suspense>
             )}
-            {loadedPages.has("blacklist") && (
+            {loadedPages.has("excluded") && (
               <Suspense
-                fallback={
-                  activePage === "blacklist" ? <PageLoading name="della blacklist" /> : null
-                }
+                fallback={activePage === "excluded" ? <PageLoading name="degli esclusi" /> : null}
               >
                 <BlacklistPage
-                  active={activePage === "blacklist"}
+                  active={activePage === "excluded"}
                   busy={busy}
                   setBusy={setBusy}
                   count={blacklistCount}
@@ -379,13 +365,6 @@ export default function App() {
                 />
               </Suspense>
             )}
-            {loadedPages.has("sources") && (
-              <Suspense
-                fallback={activePage === "sources" ? <PageLoading name="delle fonti" /> : null}
-              >
-                <SourcesPage active={activePage === "sources"} />
-              </Suspense>
-            )}
             {loadedPages.has("setup") && (
               <Suspense
                 fallback={activePage === "setup" ? <PageLoading name="del primo avvio" /> : null}
@@ -403,10 +382,7 @@ export default function App() {
                   active={activePage === "settings"}
                   busy={busy}
                   setBusy={setBusy}
-                  databaseTotal={databaseTotal}
-                  blacklistCount={blacklistCount}
                   onSummary={updateSummary}
-                  onDatabaseCleared={reloadContacts}
                   onDatabaseRestored={handleDatabaseRestored}
                   onBlacklistCount={updateBlacklistCount}
                   onOpenSetup={() => activatePage("setup")}

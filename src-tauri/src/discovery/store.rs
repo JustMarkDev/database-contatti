@@ -344,6 +344,7 @@ pub(crate) struct LeadFilters {
     pub(crate) category: FieldFilter,
     pub(crate) subcategory: FieldFilter,
     pub(crate) regione: FieldFilter,
+    pub(crate) macroarea: FieldFilter,
     pub(crate) provincia: FieldFilter,
     pub(crate) method: FieldFilter,
     pub(crate) pec: FieldFilter,
@@ -450,6 +451,15 @@ pub(crate) fn lead_filter_where(filters: &LeadFilters) -> (String, Vec<Value>) {
         &filters.subcategory,
     );
     push_in(&mut clauses, &mut values, "l.regione", &filters.regione);
+    push_in(
+        &mut clauses,
+        &mut values,
+        &format!(
+            "({})",
+            crate::schema::macroarea_sql().replace("regione", "l.regione")
+        ),
+        &filters.macroarea,
+    );
     push_in(&mut clauses, &mut values, "l.provincia", &filters.provincia);
     push_in(&mut clauses, &mut values, "l.method", &filters.method);
     push_flag(
@@ -586,6 +596,7 @@ pub(crate) struct LeadFilterOptions {
     pub(crate) category: Vec<crate::FilterOption>,
     pub(crate) subcategory: Vec<crate::FilterOption>,
     pub(crate) regione: Vec<crate::FilterOption>,
+    pub(crate) macroarea: Vec<crate::FilterOption>,
     pub(crate) provincia: Vec<crate::FilterOption>,
     pub(crate) method: Vec<crate::FilterOption>,
     pub(crate) pec: Vec<crate::FilterOption>,
@@ -633,6 +644,10 @@ pub(crate) fn lead_filter_options(
         category: facet("l.category")?,
         subcategory: facet("l.subcategory")?,
         regione: facet("l.regione")?,
+        macroarea: facet(&format!(
+            "({})",
+            crate::schema::macroarea_sql().replace("regione", "l.regione")
+        ))?,
         provincia: facet("l.provincia")?,
         method: facet("l.method")?,
         pec: facet("CASE WHEN l.is_pec=1 THEN 'pec' ELSE 'standard' END")?,

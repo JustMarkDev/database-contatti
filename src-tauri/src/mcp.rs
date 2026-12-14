@@ -25,6 +25,25 @@ const MAILING_FIELDS: [&str; 17] = [
     "is_pec",
     "quality_score",
 ];
+const FOUND_FIELDS: [&str; 17] = [
+    "id",
+    "email",
+    "organization",
+    "person_name",
+    "role",
+    "department",
+    "category",
+    "subcategory",
+    "address",
+    "postal_code",
+    "comune",
+    "provincia",
+    "regione",
+    "paese",
+    "website",
+    "is_pec",
+    "stato",
+];
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const APP_IDENTIFIER: &str = "com.mark.database-contatti";
 
@@ -159,9 +178,55 @@ fn tools() -> Value {
             "annotations": {"readOnlyHint": false, "destructiveHint": false}
         },
         {
+            "name": "import_contacts",
+            "description": "Queue an import of contact files (.xlsx, .csv, .txt and similar) or folders \
+                containing them. The desktop app imports in the background while it is open, like the \
+                app's Aggiungi contatti button. Returns a task: poll get_task. Optional category is \
+                added to every imported contact.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Absolute paths of files or folders on this computer"
+                    },
+                    "category": {"type": "string", "description": "Optional extra category"}
+                },
+                "required": ["paths"]
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}
+        },
+        {
+            "name": "export_contacts",
+            "description": "Write the matching contacts to a CSV file on this computer. Uses the same \
+                filters as search_contacts. By default writes only email addresses; set emails_only=false \
+                to write every deliverable contact field. Returns the path and row count.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Absolute destination path (.csv)"},
+                    "query": {"type": "string"},
+                    "category": filter("category"),
+                    "subcategory": filter("subcategory"),
+                    "contact_kind": filter("contact_kind"),
+                    "paese": filter("paese"),
+                    "macroarea": filter("macroarea"),
+                    "regione": filter("regione"),
+                    "provincia": filter("provincia"),
+                    "comune": filter("comune"),
+                    "min_score": {"type": "integer"},
+                    "emails_only": {"type": "boolean", "description": "Default true"},
+                    "include_untrusted": {"type": "boolean", "description": "Include contacts whose classification still needs review. Default false"}
+                },
+                "required": ["path"]
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true}
+        },
+        {
             "name": "get_task",
-            "description": "Status of a task started with start_contact_search or start_ai_enrichment: \
-                queued, running, done or failed, with the result summary or error.",
+            "description": "Status of a task started with start_contact_search, start_ai_enrichment or \
+                import_contacts: queued, running, done or failed, with the result summary or error.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}},
@@ -275,6 +340,22 @@ fn tools() -> Value {
                 "required": ["ids"]
             },
             "annotations": {"readOnlyHint": false, "destructiveHint": true}
+        },
+        {
+            "name": "delete_contacts_by_filter",
+            "description": "Permanently delete every contact in a category and, optionally, a \
+                subcategory. Use dry_run=true first to see the count without deleting. Their source \
+                records are kept as quarantined. Cannot be undone.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string"},
+                    "subcategory": {"type": "string"},
+                    "dry_run": {"type": "boolean", "description": "Count only, delete nothing. Default false"}
+                },
+                "required": ["category"]
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": true}
         }
     ])
 }
@@ -318,7 +399,7 @@ fn call_tool(db: &Connection, name: &str, args: &Value) -> Result<Value, String>
             Ok(Value::Array(values))
         }
         "get_overview" => overview(db),
-        "start_contact_search" => to_value(crate::agent_tasks::queue_task(
+        "start_contact_search" => lean_task(crate::agent_tasks::queue_task(
             db,
             crate::agent_tasks::KIND_CONTACT_SEARCH,
             required(args, "request")?,
@@ -326,7 +407,7 @@ fn call_tool(db: &Connection, name: &str, args: &Value) -> Result<Value, String>
             "mcp",
             now(),
         )?),
-        "start_ai_enrichment" => to_value(crate::agent_tasks::queue_task(
+        "start_ai_enrichment" => lean_task(crate::agent_tasks::queue_task(
             db,
             crate::agent_tasks::KIND_AI_ENRICHMENT,
             "",
@@ -334,11 +415,59 @@ fn call_tool(db: &Connection, name: &str, args: &Value) -> Result<Value, String>
             "mcp",
             now(),
         )?),
-        "get_task" => to_value(crate::agent_tasks::get_task(db, required(args, "id")?)?),
-        "list_tasks" => to_value(crate::agent_tasks::list_tasks(
-            db,
-            arg_usize(args, "limit", 20).min(200),
-        )?),
+        "import_contacts" => {
+            let paths = string_list(args, "paths", 200)?;
+            let category = args["category"].as_str().unwrap_or("").trim().to_owned();
+            if paths.is_empty() {
+                return Err("Nessun file o cartella da importare".to_owned());
+            }
+            let request = json!({"paths": paths, "category": category}).to_string();
+            lean_task(crate::agent_tasks::queue_task(
+                db,
+                crate::agent_tasks::KIND_IMPORT_CONTACTS,
+                &request,
+                false,
+                "mcp",
+                now(),
+            )?)
+        }
+        "export_contacts" => {
+            let filters: ListFilters = serde_json::from_value(args.clone())
+                .map_err(|error| format!("Argomenti non validi: {error}"))?;
+            let target = PathBuf::from(required(args, "path")?);
+            let emails_only = args["emails_only"].as_bool().unwrap_or(true);
+            let include_untrusted = args["include_untrusted"].as_bool().unwrap_or(false);
+            let rows_written = if emails_only {
+                crate::imports::export_contact_emails_to_path_with_options(
+                    db,
+                    &filters,
+                    &target,
+                    include_untrusted,
+                )?
+            } else {
+                crate::imports::export_contacts_to_path_with_options(
+                    db,
+                    &filters,
+                    &target,
+                    include_untrusted,
+                )?
+            };
+            Ok(json!({
+                "path": target.display().to_string(),
+                "rows_written": rows_written,
+                "emails_only": emails_only
+            }))
+        }
+        "get_task" => lean_task(crate::agent_tasks::get_task(db, required(args, "id")?)?),
+        "list_tasks" => {
+            let tasks = crate::agent_tasks::list_tasks(db, arg_usize(args, "limit", 20).min(200))?;
+            Ok(Value::Array(
+                tasks
+                    .into_iter()
+                    .map(lean_task)
+                    .collect::<Result<Vec<_>, _>>()?,
+            ))
+        }
         "cancel_task" => {
             crate::agent_tasks::cancel_task(db, required(args, "id")?)?;
             Ok(json!({"cancelled": true}))
@@ -348,12 +477,16 @@ fn call_tool(db: &Connection, name: &str, args: &Value) -> Result<Value, String>
             runs.truncate(arg_usize(args, "limit", 20).min(500));
             to_value(runs)
         }
-        "list_found_contacts" => to_value(crate::discovery::list_sandbox_leads(
-            db,
-            &run_filter(required(args, "run_id")?),
-            arg_usize(args, "limit", DEFAULT_LIMIT).min(MAX_LIMIT),
-            arg_usize(args, "offset", 0),
-        )?),
+        "list_found_contacts" => {
+            let mut value = to_value(crate::discovery::list_sandbox_leads(
+                db,
+                &run_filter(required(args, "run_id")?),
+                arg_usize(args, "limit", DEFAULT_LIMIT).min(MAX_LIMIT),
+                arg_usize(args, "offset", 0),
+            )?)?;
+            retain_fields(&mut value, "leads", &FOUND_FIELDS);
+            Ok(value)
+        }
         "add_found_contacts" => to_value(crate::discovery::promote_leads_inner(
             db,
             &run_filter(required(args, "run_id")?),
@@ -378,6 +511,56 @@ fn call_tool(db: &Connection, name: &str, args: &Value) -> Result<Value, String>
             }
             Ok(json!({"requested": ids.len(), "deleted": deleted}))
         }
+        "delete_contacts_by_filter" => {
+            let category = required(args, "category")?.trim().to_owned();
+            if category.is_empty() {
+                return Err("Indica la categoria da cancellare".to_owned());
+            }
+            let subcategory = args["subcategory"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+            let mut statement = db
+                .prepare(
+                    "SELECT id FROM contacts
+                     WHERE lower(coalesce(category,''))=lower(?1)
+                       AND (?2 IS NULL OR lower(coalesce(subcategory,''))=lower(?2))
+                     ORDER BY id",
+                )
+                .map_err(|error| error.to_string())?;
+            let ids = statement
+                .query_map(params![category, subcategory], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            let matched = ids.len();
+            if dry_run {
+                return Ok(json!({
+                    "category": category,
+                    "subcategory": subcategory,
+                    "matched": matched,
+                    "deleted": 0,
+                    "dry_run": true
+                }));
+            }
+            let mut deleted = 0;
+            for id in &ids {
+                if crate::imports::delete_contact_by_id(db, id)? {
+                    deleted += 1;
+                }
+            }
+            Ok(json!({
+                "category": category,
+                "subcategory": subcategory,
+                "matched": matched,
+                "deleted": deleted,
+                "dry_run": false
+            }))
+        }
         _ => Err(format!("Strumento sconosciuto: {name}")),
     }
 }
@@ -398,6 +581,28 @@ fn run_filter(run_id: &str) -> crate::discovery::LeadFilters {
 
 fn to_value(value: impl serde::Serialize) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+fn lean_task(task: crate::agent_tasks::Task) -> Result<Value, String> {
+    let mut value = to_value(task)?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("request");
+        fields.remove("reclassify_all");
+        fields.remove("created_by");
+    }
+    Ok(value)
+}
+
+fn retain_fields(value: &mut Value, key: &str, keep: &[&str]) {
+    if let Some(items) = value[key].as_array_mut() {
+        for item in items {
+            if let Some(map) = item.as_object_mut() {
+                map.retain(|field, value| {
+                    keep.contains(&field.as_str()) && !value.is_null() && value != ""
+                });
+            }
+        }
+    }
 }
 
 fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -487,7 +692,7 @@ fn search_blacklist(db: &Connection, args: &Value) -> Result<Value, String> {
         .map_err(|error| error.to_string())?;
     let mut statement = db
         .prepare(
-            "SELECT normalized_email,source_file,imported_at,note FROM blacklist
+            "SELECT normalized_email,imported_at,note FROM blacklist
              WHERE normalized_email LIKE ?1 ESCAPE '\\'
              ORDER BY normalized_email LIMIT ?2 OFFSET ?3",
         )
@@ -496,9 +701,8 @@ fn search_blacklist(db: &Connection, args: &Value) -> Result<Value, String> {
         .query_map(params![pattern, limit as i64, offset as i64], |row| {
             Ok(json!({
                 "email": row.get::<_, String>(0)?,
-                "source": row.get::<_, Option<String>>(1)?,
-                "added_at": row.get::<_, Option<String>>(2)?,
-                "note": row.get::<_, Option<String>>(3)?,
+                "added_at": row.get::<_, Option<String>>(1)?,
+                "note": row.get::<_, Option<String>>(2)?,
             }))
         })
         .map_err(|error| error.to_string())?
@@ -515,10 +719,12 @@ pub(crate) fn handle(db: &Connection, message: &Value) -> Option<Value> {
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "database-contatti", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "Database Contatti: Italian institutional email contacts. Read with search_contacts. \
-                Start a contact search with start_contact_search and poll get_task; the desktop app runs \
-                it while open. Review results with list_search_runs and list_found_contacts, then \
-                add_found_contacts to import them. Scheduling is up to the client."
+            "instructions": "Database Contatti: Italian institutional email contacts. Read with search_contacts; \
+                results are already limited to the fields needed to write. Export with export_contacts. \
+                Start a contact search with start_contact_search or an import with import_contacts, then \
+                poll get_task; the desktop app runs tasks while it is open. Review search results with \
+                list_search_runs and list_found_contacts, then add_found_contacts. Scheduling is up to \
+                the client."
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),

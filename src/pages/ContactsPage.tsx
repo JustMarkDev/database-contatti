@@ -1,17 +1,15 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "../components/ui/toast";
-import { confirmDialog, confirmDialogWithCheckbox } from "../components/ui/confirm-dialog";
 import {
-  deleteContact,
   controlImport,
   exportContactEmailsCsv,
-  exportContactsCsv,
   getFilterOptions,
   importContactPaths,
   listContacts,
   refreshDashboard,
 } from "../api/contacts";
 import { MultiFilter } from "../components/MultiFilter";
+import { PageTabs } from "../components/PageTabs";
 import { Icon } from "../components/Icon";
 import { ScrollIndicators, useScrollActivity } from "../components/ScrollIndicators";
 import { Badge } from "../components/ui/badge";
@@ -20,7 +18,6 @@ import { Card } from "../components/ui/card";
 import { Input } from "../components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "../components/ui/popover";
 import { Progress } from "../components/ui/progress";
-import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import {
   Table,
   TableBody,
@@ -30,13 +27,8 @@ import {
   TableRow,
 } from "../components/ui/table";
 import { contactCategories, emptyFilterOptions, emptyFilters } from "../features/filters";
-import {
-  formatClassification,
-  formatContactKind,
-  isUntrustedClassification,
-} from "../features/contactFormat";
+import { formatContactKind } from "../features/contactFormat";
 import { ContactDetailsSheet } from "../components/ContactDetailsSheet";
-import { cn } from "../lib/utils";
 import { platform } from "../platform";
 import type {
   Contact,
@@ -47,59 +39,41 @@ import type {
   ImportProgress,
 } from "../types";
 
+const AiPage = lazy(async () => ({
+  default: (await import("./AiPage")).AiPage,
+}));
+
+type ContactsView = "rubrica" | "completa";
+
 type Props = {
   active: boolean;
+  view: ContactsView;
+  onViewChange: (view: ContactsView) => void;
   refreshKey: number;
   busy: boolean;
   setBusy: (value: string | false) => void;
   onSummary: (total: number, blacklist: number, reviewCount: number) => void;
   onExport: (report: ExportReport) => void;
+  onContactsChanged: () => void;
+  onReviewCount: (value: number) => void;
+  onOpenSearch: () => void;
 };
 
-export const CONTACT_COLUMNS = [
-  "email",
-  "ente",
-  "categoria",
-  "sottocategoria",
-  "comune",
-  "provincia",
-  "regione",
-  "pec",
-  "fonti",
-  "punteggio",
-  "classificazione",
-] as const;
+export const CONTACT_COLUMNS = ["contatto", "categoria", "macroarea", "zona"] as const;
 
 const SORT_COLUMNS: Record<string, { key: string; first: "asc" | "desc" }> = {
-  email: { key: "email", first: "asc" },
-  ente: { key: "organization", first: "asc" },
-  categoria: { key: "category", first: "asc" },
-  sottocategoria: { key: "subcategory", first: "asc" },
-  comune: { key: "comune", first: "asc" },
-  provincia: { key: "provincia", first: "asc" },
-  regione: { key: "regione", first: "asc" },
-  pec: { key: "pec", first: "desc" },
-  fonti: { key: "sources", first: "desc" },
-  punteggio: { key: "score", first: "desc" },
-  classificazione: { key: "classification", first: "asc" },
+  contatto: { key: "email", first: "asc" },
+  categoria: { key: "subcategory", first: "asc" },
+  zona: { key: "regione", first: "asc" },
 };
 
 const COLUMN_WIDTHS: Record<(typeof CONTACT_COLUMNS)[number], number> = {
-  email: 280,
-  ente: 240,
-  categoria: 170,
-  sottocategoria: 180,
-  comune: 150,
-  provincia: 120,
-  regione: 140,
-  pec: 80,
-  fonti: 80,
-  punteggio: 100,
-  classificazione: 180,
+  contatto: 380,
+  categoria: 250,
+  macroarea: 150,
+  zona: 220,
 };
-const ACTIONS_WIDTH = 100;
-const TABLE_WIDTH =
-  Object.values(COLUMN_WIDTHS).reduce((sum, width) => sum + width, 0) + ACTIONS_WIDTH;
+const TABLE_WIDTH = Object.values(COLUMN_WIDTHS).reduce((sum, width) => sum + width, 0);
 
 export function nextSort(current: ContactSort | null, label: string): ContactSort | null {
   const { key, first } = SORT_COLUMNS[label];
@@ -109,9 +83,22 @@ export function nextSort(current: ContactSort | null, label: string): ContactSor
   return null;
 }
 
-export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onExport }: Props) {
+export function ContactsPage({
+  active,
+  view,
+  onViewChange,
+  refreshKey,
+  busy,
+  setBusy,
+  onSummary,
+  onExport,
+  onContactsChanged,
+  onReviewCount,
+  onOpenSearch,
+}: Props) {
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [total, setTotal] = useState(0);
+  const [databaseTotal, setDatabaseTotal] = useState(0);
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(false);
   const [dataLoaded, setDataLoaded] = useState(false);
@@ -122,6 +109,8 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
   const [importPaused, setImportPaused] = useState(false);
   const [pauseToggleBusy, setPauseToggleBusy] = useState(false);
   const [importMenuOpen, setImportMenuOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [reviewTotal, setReviewTotal] = useState(0);
   const generation = useRef(0);
   const mounted = useRef(true);
   const importQueue = useRef<string[][]>([]);
@@ -186,6 +175,8 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
         setDataLoaded(true);
         lastLoadedFilters.current = filters;
         lastLoadedRefreshKey.current = refreshKey;
+        setReviewTotal(result.pending_review_count);
+        setDatabaseTotal(result.database_total);
         onSummary(result.database_total, result.blacklist_count, result.pending_review_count);
         if (!withFacets) {
           void getFilterOptions()
@@ -204,26 +195,14 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
     },
     [filters, onSummary, refreshKey],
   );
-  const refreshRef = useRef(refresh);
-  refreshRef.current = refresh;
+  const handleReviewCount = useCallback(
+    (value: number) => {
+      setReviewTotal(value);
+      onReviewCount(value);
+    },
+    [onReviewCount],
+  );
   const [selected, setSelected] = useState<Contact | null>(null);
-  const removeContact = useCallback(async (contact: Contact) => {
-    const confirmed = await confirmDialog({
-      title: "Cancellare il contatto?",
-      description: `${contact.email} esce da Contatti ed export. Le righe sorgente restano in quarantena e non tornano con la rivalidazione DNS.`,
-      actionLabel: "Cancella contatto",
-      variant: "destructive",
-    });
-    if (!confirmed) return;
-    try {
-      await deleteContact(contact.id);
-      toast.success("Contatto rimosso", { description: contact.email });
-    } catch (error) {
-      toast.error(String(error));
-      return;
-    }
-    await refreshRef.current("preserve");
-  }, []);
   useEffect(() => {
     if (!active) return;
     if (!hasLoaded.current) {
@@ -387,40 +366,13 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
     setQueuedBatches(importQueue.current.length);
     void drainImportQueue();
   }
-  async function exportAll() {
-    try {
-      const choice = await confirmDialogWithCheckbox({
-        title: "Esportare tutti i campi?",
-        description:
-          "Per impostazione predefinita sono esclusi i contatti la cui classificazione ha evidenze insufficienti, è in conflitto o presenta una lacuna tassonomica.",
-        checkboxLabel: "Includi anche classificazioni da verificare",
-        actionLabel: "Scegli destinazione",
-      });
-      if (!choice.confirmed) return;
-      const path = await platform.saveFile({
-        defaultPath: `contatti-${new Date().toISOString().slice(0, 10)}.csv`,
-        filters: [{ name: "CSV", extensions: ["csv"] }],
-      });
-      if (path) onExport(await exportContactsCsv(filters, path, choice.checked));
-    } catch (error) {
-      toast.error(String(error));
-    }
-  }
   async function exportEmails() {
     try {
-      const choice = await confirmDialogWithCheckbox({
-        title: "Esportare gli indirizzi email?",
-        description:
-          "Per impostazione predefinita sono esclusi i contatti la cui classificazione ha evidenze insufficienti, è in conflitto o presenta una lacuna tassonomica.",
-        checkboxLabel: "Includi anche classificazioni da verificare",
-        actionLabel: "Scegli destinazione",
-      });
-      if (!choice.confirmed) return;
       const path = await platform.saveFile({
         defaultPath: `email-contatti-${new Date().toISOString().slice(0, 10)}.csv`,
         filters: [{ name: "CSV", extensions: ["csv"] }],
       });
-      if (path) onExport(await exportContactEmailsCsv(filters, path, choice.checked));
+      if (path) onExport(await exportContactEmailsCsv(filters, path, true));
     } catch (error) {
       toast.error(String(error));
     }
@@ -465,6 +417,22 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
     const legacy = options.category.filter((option) => !contactCategories.includes(option.value));
     return [...canonical, ...legacy];
   }, [options.category]);
+  const activeFilters =
+    [
+      filters.category,
+      filters.subcategory,
+      filters.contact_kind,
+      filters.paese,
+      filters.macroarea,
+      filters.regione,
+      filters.provincia,
+      filters.pec,
+    ].filter((field) => field.include.length > 0 || field.exclude.length > 0).length +
+    (filters.min_score ? 1 : 0);
+  const resetFilters = () => {
+    setSearchText("");
+    setFilters({ ...emptyFilters(), sort: filters.sort });
+  };
   if (!active) return null;
   return (
     <section className="content-island" aria-label="Contatti">
@@ -472,16 +440,20 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
         <header className="topbar">
           <div>
             <h1>Contatti</h1>
-            <p className="topbar-description">Indirizzi importati, deduplicati e classificati.</p>
+            <p className="topbar-description">
+              {view === "rubrica"
+                ? "La tua rubrica. Importa, cerca e tieni in ordine i contatti."
+                : "L'app completa categoria e località in background. Tu approvi solo i casi incerti."}
+            </p>
           </div>
           <div className="header-metrics">
             <Popover open={importMenuOpen} onOpenChange={setImportMenuOpen}>
               <PopoverTrigger render={<Button />}>
-                <Icon name="upload" size={16} className="size-4" />
-                Importa contatti
+                <Icon name="plus" size={16} className="size-4" />
+                Aggiungi contatti
               </PopoverTrigger>
-              <PopoverContent className="w-52 p-1" align="end">
-                <div className="flex flex-col" role="menu" aria-label="Tipo di importazione">
+              <PopoverContent className="w-56 p-1" align="end">
+                <div className="flex flex-col" role="menu" aria-label="Come aggiungere contatti">
                   <Button
                     variant="ghost"
                     className="justify-start text-foreground"
@@ -492,7 +464,7 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
                     }}
                   >
                     <Icon name="file" size={16} className="size-4 text-faint" />
-                    Seleziona file
+                    Importa da file
                   </Button>
                   <Button
                     variant="ghost"
@@ -504,7 +476,19 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
                     }}
                   >
                     <Icon name="folder" size={16} className="size-4 text-faint" />
-                    Seleziona cartelle
+                    Importa da cartella
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    className="justify-start text-foreground"
+                    role="menuitem"
+                    onClick={() => {
+                      setImportMenuOpen(false);
+                      onOpenSearch();
+                    }}
+                  >
+                    <Icon name="search" size={16} className="size-4 text-faint" />
+                    Cerca nuovi contatti
                   </Button>
                 </div>
               </PopoverContent>
@@ -512,252 +496,289 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
           </div>
         </header>
       </div>
-      {progress &&
-        (() => {
-          const currentBatchProcessed = progress.processed_files;
-          const currentBatchTotal = progress.total_files;
-          const displayProcessed = completedBatchesFiles.current + currentBatchProcessed;
-          const displayTotal = Math.max(1, completedBatchesFiles.current + currentBatchTotal);
-          const progressPercent = Math.min(
-            100,
-            Math.max(0, (displayProcessed / displayTotal) * 100),
-          );
-          return (
-            <div className="island-section">
-              <Card className="import-progress" role="status">
-                <strong>{importPaused ? "Importazione in pausa" : "Importazione in corso"}</strong>
-                <span>
-                  {progress.phase === "finalizing"
-                    ? "Aggiornamento conteggi e indici…"
-                    : `${displayProcessed} di ${displayTotal} file`}
-                  {queuedBatches > 0 ? ` (+${queuedBatches} in coda)` : ""}
-                </span>
-                <Progress value={progressPercent} className="col-span-full w-full" />
-                <div className="import-progress-actions">
-                  <Button
-                    variant="outline"
-                    size="icon"
-                    aria-label={
-                      importPaused ? "Riprendi importazione" : "Metti in pausa importazione"
-                    }
-                    title={importPaused ? "Riprendi importazione" : "Metti in pausa importazione"}
-                    onClick={() => void toggleImportPause()}
-                    disabled={pauseToggleBusy}
-                  >
-                    <Icon name={importPaused ? "play" : "pause"} />
-                    <span className="sr-only">{importPaused ? "Riprendi" : "Metti in pausa"}</span>
-                  </Button>
-                  <Button
-                    variant="destructive"
-                    size="icon"
-                    aria-label="Ferma importazione"
-                    title="Ferma importazione"
-                    onClick={() => void cancelImport()}
-                  >
-                    <Icon name="stop" />
-                    <span className="sr-only">Ferma importazione</span>
-                  </Button>
-                </div>
-              </Card>
-            </div>
-          );
-        })()}
-      <div className="island-section">
-        <div className="filter-bar-row">
-          <div className="search-field" role="search">
-            <Icon name="search" size={16} className="search-field-icon" />
-            <Input
-              className="search-wide pl-9"
-              value={searchText}
-              onChange={(e) => onSearchChange(e.currentTarget.value)}
-              placeholder="Cerca email, file, categoria, località…"
-            />
-          </div>
-          <div className="actions-row">
-            <Tooltip>
-              <TooltipTrigger
-                render={<Button variant="outline" disabled={!total} onClick={exportEmails} />}
-              >
-                <Icon name="download" size={16} className="size-4 text-faint" />
-                Esporta email
-              </TooltipTrigger>
-              <TooltipContent>Solo gli indirizzi filtrati.</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger
-                render={<Button variant="outline" disabled={!total} onClick={exportAll} />}
-              >
-                <Icon name="download" size={16} className="size-4 text-faint" />
-                Esporta tutto
-              </TooltipTrigger>
-              <TooltipContent>Tutti i campi dei contatti filtrati.</TooltipContent>
-            </Tooltip>
-            <Button
-              variant="ghost"
-              onClick={() => {
-                setSearchText("");
-                setFilters({ ...emptyFilters(), sort: filters.sort });
-              }}
-            >
-              Azzera filtri
-            </Button>
-          </div>
-        </div>
-        <div className="advanced-filters-grid">
-          <MultiFilter
-            label="Categoria"
-            options={categoryOptions}
-            value={filters.category}
-            onChange={(category) => setFilters({ ...filters, category })}
+      <PageTabs
+        label="Sezioni dei contatti"
+        value={view}
+        onChange={onViewChange}
+        tabs={[
+          { value: "rubrica", label: "Rubrica", count: databaseTotal || undefined },
+          { value: "completa", label: "Completa i dati", count: reviewTotal || undefined },
+        ]}
+      />
+      {view === "completa" ? (
+        <Suspense fallback={<div className="page-loading">Caricamento…</div>}>
+          <AiPage
+            active
+            embedded
+            onContactsChanged={onContactsChanged}
+            onReviewCount={handleReviewCount}
+            sharedDatabaseTotal={databaseTotal}
           />
-          <MultiFilter
-            label="Sottocategoria"
-            options={options.subcategory}
-            value={filters.subcategory}
-            onChange={(subcategory) => setFilters({ ...filters, subcategory })}
-          />
-          <MultiFilter
-            label="Tipo contatto"
-            options={options.contact_kind}
-            value={filters.contact_kind}
-            onChange={(contact_kind) => setFilters({ ...filters, contact_kind })}
-            formatValue={formatContactKind}
-          />
-          <MultiFilter
-            label="Paese"
-            options={options.paese}
-            value={filters.paese}
-            onChange={(paese) => setFilters({ ...filters, paese })}
-          />
-          <MultiFilter
-            label="Macroarea"
-            options={options.macroarea}
-            value={filters.macroarea}
-            onChange={(macroarea) => setFilters({ ...filters, macroarea })}
-          />
-          <MultiFilter
-            label="Regione"
-            options={options.regione}
-            value={filters.regione}
-            onChange={(regione) => setFilters({ ...filters, regione })}
-          />
-          <MultiFilter
-            label="Provincia"
-            options={options.provincia}
-            value={filters.provincia}
-            onChange={(provincia) => setFilters({ ...filters, provincia })}
-          />
-          <MultiFilter
-            label="PEC"
-            options={options.pec}
-            value={filters.pec}
-            onChange={(pec) => setFilters({ ...filters, pec })}
-            formatValue={(value) => (value === "pec" ? "PEC" : "Mail ordinaria (standard)")}
-          />
-          <div className="score-filter-row">
-            <label htmlFor="contact-score-threshold">Punteggio minimo</label>
-            <input
-              id="contact-score-threshold"
-              type="range"
-              min={0}
-              max={100}
-              step={5}
-              value={filters.min_score ?? 0}
-              onChange={(event) => {
-                const value = Number(event.currentTarget.value);
-                setFilters({ ...filters, min_score: value === 0 ? null : value });
-              }}
-            />
-            <output aria-hidden="true">{filters.min_score ?? 0}</output>
-          </div>
-        </div>
-      </div>
-      <div className="island-section island-section-flush">
-        <div className="contacts-table-shell">
-          <div ref={scroll.ref} className="contacts-table-wrap" onScroll={scroll.onScroll}>
-            <Table className="contacts-table contacts-table-fixed" style={{ width: TABLE_WIDTH }}>
-              <colgroup>
-                {CONTACT_COLUMNS.map((h) => (
-                  <col key={h} style={{ width: COLUMN_WIDTHS[h] }} />
-                ))}
-                <col style={{ width: ACTIONS_WIDTH }} />
-              </colgroup>
-              <TableHeader>
-                <TableRow>
-                  {CONTACT_COLUMNS.map((h) => {
-                    const active =
-                      filters.sort?.column === SORT_COLUMNS[h].key ? filters.sort : null;
-                    return (
-                      <TableHead
-                        key={h}
-                        aria-sort={
-                          active
-                            ? active.direction === "asc"
-                              ? "ascending"
-                              : "descending"
-                            : "none"
+        </Suspense>
+      ) : (
+        <>
+          {progress &&
+            (() => {
+              const currentBatchProcessed = progress.processed_files;
+              const currentBatchTotal = progress.total_files;
+              const displayProcessed = completedBatchesFiles.current + currentBatchProcessed;
+              const displayTotal = Math.max(1, completedBatchesFiles.current + currentBatchTotal);
+              const progressPercent = Math.min(
+                100,
+                Math.max(0, (displayProcessed / displayTotal) * 100),
+              );
+              return (
+                <div className="island-section">
+                  <Card className="import-progress" role="status">
+                    <strong>
+                      {importPaused ? "Importazione in pausa" : "Importazione in corso"}
+                    </strong>
+                    <span>
+                      {progress.phase === "finalizing"
+                        ? "Aggiornamento conteggi e indici…"
+                        : `${displayProcessed} di ${displayTotal} file`}
+                      {queuedBatches > 0 ? ` (+${queuedBatches} in coda)` : ""}
+                    </span>
+                    <Progress value={progressPercent} className="col-span-full w-full" />
+                    <div className="import-progress-actions">
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        aria-label={
+                          importPaused ? "Riprendi importazione" : "Metti in pausa importazione"
                         }
+                        title={
+                          importPaused ? "Riprendi importazione" : "Metti in pausa importazione"
+                        }
+                        onClick={() => void toggleImportPause()}
+                        disabled={pauseToggleBusy}
                       >
-                        <button
-                          type="button"
-                          className="sort-header"
-                          data-direction={active?.direction}
-                          onClick={() =>
-                            setFilters({ ...filters, sort: nextSort(filters.sort, h) })
-                          }
-                        >
-                          {h}
-                        </button>
-                      </TableHead>
-                    );
-                  })}
-                  <TableHead className="col-actions">azioni</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {contacts.map((c) => (
-                  <ContactRow
-                    key={c.id}
-                    contact={c}
-                    onOpen={setSelected}
-                    onDelete={removeContact}
+                        <Icon name={importPaused ? "play" : "pause"} />
+                        <span className="sr-only">
+                          {importPaused ? "Riprendi" : "Metti in pausa"}
+                        </span>
+                      </Button>
+                      <Button
+                        variant="destructive"
+                        size="icon"
+                        aria-label="Ferma importazione"
+                        title="Ferma importazione"
+                        onClick={() => void cancelImport()}
+                      >
+                        <Icon name="stop" />
+                        <span className="sr-only">Ferma importazione</span>
+                      </Button>
+                    </div>
+                  </Card>
+                </div>
+              );
+            })()}
+          <div className="island-section">
+            <div className="filter-bar-row">
+              <div className="search-field" role="search">
+                <Icon name="search" size={16} className="search-field-icon" />
+                <Input
+                  className="search-wide pl-9"
+                  value={searchText}
+                  onChange={(e) => onSearchChange(e.currentTarget.value)}
+                  placeholder="Cerca per email, ente, categoria o località…"
+                  aria-label="Cerca nei contatti"
+                />
+              </div>
+              <div className="actions-row">
+                <Button
+                  variant="outline"
+                  onClick={() => setFiltersOpen((value) => !value)}
+                  aria-expanded={filtersOpen}
+                >
+                  <Icon name="filter" size={16} className="size-4 text-faint" />
+                  Filtri{activeFilters > 0 ? ` (${activeFilters})` : ""}
+                </Button>
+                <Button variant="outline" disabled={!total} onClick={() => void exportEmails()}>
+                  <Icon name="download" size={16} className="size-4 text-faint" />
+                  Esporta email
+                </Button>
+                {(activeFilters > 0 || searchText) && (
+                  <Button variant="ghost" onClick={resetFilters}>
+                    Azzera
+                  </Button>
+                )}
+              </div>
+            </div>
+            <div className="advanced-filters-grid">
+              <MultiFilter
+                label="Sottocategoria"
+                options={options.subcategory}
+                value={filters.subcategory}
+                onChange={(subcategory) => setFilters({ ...filters, subcategory })}
+              />
+              <MultiFilter
+                label="Macroarea"
+                options={options.macroarea}
+                value={filters.macroarea}
+                onChange={(macroarea) => setFilters({ ...filters, macroarea })}
+              />
+              <MultiFilter
+                label="Regione"
+                options={options.regione}
+                value={filters.regione}
+                onChange={(regione) => setFilters({ ...filters, regione })}
+              />
+              <MultiFilter
+                label="PEC"
+                options={options.pec}
+                value={filters.pec}
+                onChange={(pec) => setFilters({ ...filters, pec })}
+                formatValue={(value) => (value === "pec" ? "PEC" : "Email ordinaria")}
+              />
+            </div>
+            {filtersOpen && (
+              <div className="advanced-filters-grid advanced-filters-extra">
+                <MultiFilter
+                  label="Categoria"
+                  options={categoryOptions}
+                  value={filters.category}
+                  onChange={(category) => setFilters({ ...filters, category })}
+                />
+                <MultiFilter
+                  label="Tipo contatto"
+                  options={options.contact_kind}
+                  value={filters.contact_kind}
+                  onChange={(contact_kind) => setFilters({ ...filters, contact_kind })}
+                  formatValue={formatContactKind}
+                />
+                <MultiFilter
+                  label="Paese"
+                  options={options.paese}
+                  value={filters.paese}
+                  onChange={(paese) => setFilters({ ...filters, paese })}
+                />
+                <MultiFilter
+                  label="Provincia"
+                  options={options.provincia}
+                  value={filters.provincia}
+                  onChange={(provincia) => setFilters({ ...filters, provincia })}
+                />
+                <div className="score-filter-row">
+                  <label htmlFor="contact-score-threshold">Punteggio minimo</label>
+                  <input
+                    id="contact-score-threshold"
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={filters.min_score ?? 0}
+                    onChange={(event) => {
+                      const value = Number(event.currentTarget.value);
+                      setFilters({ ...filters, min_score: value === 0 ? null : value });
+                    }}
                   />
-                ))}
-              </TableBody>
-            </Table>
+                  <output aria-hidden="true">{filters.min_score ?? 0}</output>
+                </div>
+              </div>
+            )}
           </div>
-          <ScrollIndicators activity={scroll} />
-        </div>
-        {loading && (
-          <p className="table-status" role="status">
-            Caricamento contatti…
-          </p>
-        )}
-        {dataLoaded && !loading && contacts.length === 0 && (
-          <p className="table-empty-state">Nessun contatto corrisponde ai filtri.</p>
-        )}
-        <div className="table-toolbar">
-          <span aria-live="polite">
-            {total
-              ? `${offset + 1}–${Math.min(offset + contacts.length, total)} di ${total.toLocaleString("it-IT")}`
-              : "Nessun risultato"}
-          </span>
-          <div className="actions-row">
-            <Button variant="outline" onClick={previousPage} disabled={loading || !offset}>
-              <Icon name="collapse" size={16} className="size-4" />
-              Precedente
-            </Button>
-            <Button
-              variant="outline"
-              onClick={() => setOffset((v) => v + 100)}
-              disabled={loading || offset + contacts.length >= total}
-            >
-              Successiva
-              <Icon name="expand" size={16} className="size-4" />
-            </Button>
+          <div className="island-section island-section-flush">
+            <div className="contacts-table-shell">
+              <div ref={scroll.ref} className="contacts-table-wrap" onScroll={scroll.onScroll}>
+                <Table
+                  className="contacts-table contacts-table-fixed"
+                  style={{ width: "100%", minWidth: TABLE_WIDTH }}
+                >
+                  <colgroup>
+                    {CONTACT_COLUMNS.map((h) => (
+                      <col key={h} style={{ width: COLUMN_WIDTHS[h] }} />
+                    ))}
+                  </colgroup>
+                  <TableHeader>
+                    <TableRow>
+                      {CONTACT_COLUMNS.map((h) => {
+                        const sortable = SORT_COLUMNS[h];
+                        const active =
+                          sortable && filters.sort?.column === sortable.key ? filters.sort : null;
+                        const label =
+                          h === "contatto"
+                            ? "Contatto"
+                            : h === "categoria"
+                              ? "Sottocategoria"
+                              : h === "macroarea"
+                                ? "Macroarea"
+                                : "Regione";
+                        return (
+                          <TableHead
+                            key={h}
+                            aria-sort={
+                              active
+                                ? active.direction === "asc"
+                                  ? "ascending"
+                                  : "descending"
+                                : undefined
+                            }
+                          >
+                            {sortable ? (
+                              <button
+                                type="button"
+                                className="sort-header"
+                                data-direction={active?.direction}
+                                onClick={() =>
+                                  setFilters({ ...filters, sort: nextSort(filters.sort, h) })
+                                }
+                              >
+                                {label}
+                              </button>
+                            ) : (
+                              label
+                            )}
+                          </TableHead>
+                        );
+                      })}
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {contacts.map((c) => (
+                      <ContactRow key={c.id} contact={c} onOpen={setSelected} />
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+              <ScrollIndicators activity={scroll} />
+            </div>
+            {loading && (
+              <p className="table-status" role="status">
+                Caricamento contatti…
+              </p>
+            )}
+            {dataLoaded && !loading && contacts.length === 0 && (
+              <p className="table-empty-state">
+                {activeFilters > 0 || searchText
+                  ? "Nessun contatto corrisponde ai filtri."
+                  : "Nessun contatto. Aggiungi un file o cerca nuovi contatti."}
+              </p>
+            )}
+            <div className="table-toolbar">
+              <span aria-live="polite">
+                {total
+                  ? `${offset + 1}–${Math.min(offset + contacts.length, total)} di ${total.toLocaleString("it-IT")}`
+                  : "Nessun risultato"}
+              </span>
+              <div className="actions-row">
+                <Button variant="outline" onClick={previousPage} disabled={loading || !offset}>
+                  <Icon name="collapse" size={16} className="size-4" />
+                  Precedente
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => setOffset((v) => v + 100)}
+                  disabled={loading || offset + contacts.length >= total}
+                >
+                  Successiva
+                  <Icon name="expand" size={16} className="size-4" />
+                </Button>
+              </div>
+            </div>
           </div>
-        </div>
-      </div>
+        </>
+      )}
       <ContactDetailsSheet contact={selected} onClose={() => setSelected(null)} />
     </section>
   );
@@ -766,54 +787,46 @@ export function ContactsPage({ active, refreshKey, busy, setBusy, onSummary, onE
 const ContactRow = memo(function ContactRow({
   contact: c,
   onOpen,
-  onDelete,
 }: {
   contact: Contact;
   onOpen: (contact: Contact) => void;
-  onDelete: (contact: Contact) => void;
 }) {
+  const organization = [c.organization_name ?? c.denomination, c.person_name]
+    .filter(Boolean)
+    .join(" · ");
+  const area = c.regione ?? c.comune ?? c.provincia ?? "—";
+  const areaDetail = [c.comune, c.provincia].filter(Boolean).join(" · ");
   return (
-    <TableRow>
-      <TableCell className="cell-primary" title={c.email}>
-        {c.email}
-      </TableCell>
-      <TableCell title={c.organization_name ?? c.denomination ?? undefined}>
-        {c.organization_name ?? c.denomination ?? "—"}
-      </TableCell>
-      <TableCell title={c.category}>{c.category}</TableCell>
-      <TableCell title={c.subcategory ?? undefined}>{c.subcategory ?? "—"}</TableCell>
-      <TableCell title={c.comune ?? undefined}>{c.comune ?? "—"}</TableCell>
-      <TableCell title={c.provincia ?? undefined}>{c.provincia ?? "—"}</TableCell>
-      <TableCell title={c.regione ?? undefined}>{c.regione ?? "—"}</TableCell>
-      <TableCell>{c.is_pec ? <Badge>PEC</Badge> : "—"}</TableCell>
-      <TableCell className="cell-num">{c.independent_source_count}</TableCell>
-      <TableCell className="cell-num">{c.quality_score ?? "—"}</TableCell>
-      <TableCell>
-        <span className={cn(isUntrustedClassification(c.classification_state) && "cell-warn")}>
-          {formatClassification(c.classification_method, c.classification_state)}
-        </span>
-      </TableCell>
-      <TableCell className="col-actions">
-        <div className="row-actions">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label="Dettagli"
-            title="Dettagli"
-            onClick={() => onOpen(c)}
-          >
-            <Icon name="view" size={16} className="size-4" />
-          </Button>
-          <Button
-            variant="destructive"
-            size="icon-sm"
-            aria-label="Cancella"
-            title="Cancella"
-            onClick={() => onDelete(c)}
-          >
-            <Icon name="delete" size={16} className="size-4" />
-          </Button>
+    <TableRow
+      className="contact-row"
+      tabIndex={0}
+      onClick={() => onOpen(c)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onOpen(c);
+        }
+      }}
+    >
+      <TableCell className="contact-cell">
+        <div className="contact-line">
+          <span className="cell-primary" title={c.email}>
+            {c.email}
+          </span>
+          {c.is_pec && <Badge>PEC</Badge>}
         </div>
+        <span className="cell-sub">{organization || "—"}</span>
+      </TableCell>
+      <TableCell className="contact-cell">
+        <span className="cell-primary">{c.subcategory ?? c.category}</span>
+        <span className="cell-sub">{c.subcategory ? c.category : "—"}</span>
+      </TableCell>
+      <TableCell className="contact-cell">
+        <span className="cell-primary">{c.macroarea ?? "—"}</span>
+      </TableCell>
+      <TableCell className="contact-cell">
+        <span className="cell-primary">{area}</span>
+        <span className="cell-sub">{areaDetail || "—"}</span>
       </TableCell>
     </TableRow>
   );

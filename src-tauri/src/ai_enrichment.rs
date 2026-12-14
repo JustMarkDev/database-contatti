@@ -580,10 +580,10 @@ pub(crate) fn macroarea_from_regione(regione: &str) -> Option<&'static str> {
     let norm_key = crate::gazetteer::norm(regione);
     match norm_key.as_str() {
         "liguria" | "lombardia" | "piemonte" | "valle d aosta" | "valle daosta" | "vda" => {
-            Some("Nord-Ovest")
+            Some("Nord")
         }
         "emilia romagna" | "friuli venezia giulia" | "trentino alto adige" | "veneto" | "fvg" => {
-            Some("Nord-Est")
+            Some("Nord")
         }
         "lazio" | "marche" | "toscana" | "umbria" => Some("Centro"),
         "abruzzo" | "abruzzi" | "basilicata" | "calabria" | "campania" | "molise" | "puglia" => {
@@ -600,8 +600,17 @@ pub(crate) fn normalize_extracted_macroarea(value: &str) -> Option<String> {
     }
     let norm_key = crate::gazetteer::norm(value);
     match norm_key.as_str() {
-        "nord ovest" | "nordovest" | "nord west" | "north west" => Some("Nord-Ovest".to_owned()),
-        "nord est" | "nordest" | "nord east" | "north east" => Some("Nord-Est".to_owned()),
+        "nord"
+        | "nord italia"
+        | "italia settentrionale"
+        | "nord ovest"
+        | "nordovest"
+        | "nord west"
+        | "north west"
+        | "nord est"
+        | "nordest"
+        | "nord east"
+        | "north east" => Some("Nord".to_owned()),
         "centro" | "center" | "central" | "italia centrale" => Some("Centro".to_owned()),
         "sud" | "south" | "meridione" | "italia meridionale" => Some("Sud".to_owned()),
         "isole" | "islands" | "insulare" | "italia insulare" => Some("Isole".to_owned()),

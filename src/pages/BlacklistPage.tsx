@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "../components/ui/toast";
 import {
   addBlacklistEntry,
-  exportBlacklistCsv,
   exportBlacklistEmailsCsv,
   importBlacklistPaths,
   listBlacklist,
@@ -13,7 +12,6 @@ import { Button } from "../components/ui/button";
 import { Card, CardContent, CardHeader } from "../components/ui/card";
 import { Input } from "../components/ui/input";
 import { Icon } from "../components/Icon";
-import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import {
   Table,
   TableBody,
@@ -95,10 +93,10 @@ export function BlacklistPage({
   async function importFiles() {
     const selected = await platform.openFiles({
       multiple: true,
-      filters: [{ name: "Blacklist", extensions: ["csv", "txt"] }],
+      filters: [{ name: "Esclusi", extensions: ["csv", "txt"] }],
     });
     if (!selected) return;
-    setBusy("Importazione blacklist in corso");
+    setBusy("Importazione esclusi in corso");
     try {
       const next = await importBlacklistPaths(Array.isArray(selected) ? selected : [selected]);
       setOffset(0);
@@ -108,12 +106,12 @@ export function BlacklistPage({
       const skippedFiles = next.skipped_files ?? [];
       if (skippedFiles.length > 0) {
         toast.info(
-          `${skippedFiles.length.toLocaleString("it-IT")} file già importati in blacklist: saltati`,
+          `${skippedFiles.length.toLocaleString("it-IT")} file già importati negli esclusi: saltati`,
           { description: skippedFiles.join("\n") },
         );
       }
       toast.success(
-        `Importazione completata: ${next.inserted.toLocaleString("it-IT")} indirizzi validi e unici aggiunti alla blacklist.`,
+        `Importazione completata: ${next.inserted.toLocaleString("it-IT")} indirizzi validi e unici aggiunti agli esclusi.`,
         {
           description: `${next.duplicates.toLocaleString("it-IT")} duplicati e ${next.invalid.toLocaleString("it-IT")} indirizzi non validi ignorati.`,
         },
@@ -140,9 +138,9 @@ export function BlacklistPage({
       if (inserted) {
         onCount(count + 1);
         onContactsChanged();
-        toast.success("Indirizzo aggiunto alla blacklist", { description: clean });
+        toast.success("Indirizzo aggiunto agli esclusi", { description: clean });
       } else {
-        toast.info("Indirizzo già presente nella blacklist", { description: clean });
+        toast.info("Indirizzo già presente negli esclusi", { description: clean });
       }
       const current = ++generation.current;
       setOffset(0);
@@ -163,21 +161,10 @@ export function BlacklistPage({
       setAdding(false);
     }
   }
-  async function exportAll() {
-    try {
-      const path = await platform.saveFile({
-        defaultPath: `blacklist-${new Date().toISOString().slice(0, 10)}.csv`,
-        filters: [{ name: "CSV", extensions: ["csv"] }],
-      });
-      if (path) onExport(await exportBlacklistCsv(query, path));
-    } catch (error) {
-      toast.error(String(error));
-    }
-  }
   async function exportEmails() {
     try {
       const path = await platform.saveFile({
-        defaultPath: `email-blacklist-${new Date().toISOString().slice(0, 10)}.csv`,
+        defaultPath: `email-esclusi-${new Date().toISOString().slice(0, 10)}.csv`,
         filters: [{ name: "CSV", extensions: ["csv"] }],
       });
       if (path) onExport(await exportBlacklistEmailsCsv(query, path));
@@ -191,7 +178,7 @@ export function BlacklistPage({
       await removeBlacklistEntry(email);
       setOffset(0);
       onCount(Math.max(0, count - 1));
-      toast.success("Indirizzo rimosso dalla blacklist", { description: email });
+      toast.success("Indirizzo riammesso", { description: email });
     } catch (error) {
       toast.error(String(error));
     } finally {
@@ -200,48 +187,32 @@ export function BlacklistPage({
   }
   if (!active) return null;
   return (
-    <section className="content-island" aria-label="Blacklist">
+    <section className="content-island" aria-label="Esclusi">
       <div className="island-section island-section-header">
         <header className="topbar">
           <div>
-            <h1>Blacklist</h1>
+            <h1>Esclusi</h1>
             <p className="topbar-description">
-              Mai contattati: esclusi da Contatti e dagli export.
+              Indirizzi che non vanno mai contattati. Restano fuori da Contatti e dagli export.
             </p>
           </div>
           <div className="header-metrics">
-            <Button onClick={importFiles} disabled={busy}>
-              <Icon name="upload" size={16} className="size-4" />
-              Importa blacklist
+            <Button variant="outline" onClick={importFiles} disabled={busy}>
+              <Icon name="upload" size={16} className="size-4 text-faint" />
+              Importa elenco
+            </Button>
+            <Button variant="outline" onClick={() => void exportEmails()} disabled={!count}>
+              <Icon name="download" size={16} className="size-4 text-faint" />
+              Esporta email
             </Button>
           </div>
         </header>
       </div>
-      <Card className="island-section blacklist-panel">
+      <Card className="island-section blacklist-panel" aria-label="Indirizzi esclusi">
         <CardHeader className="section-heading section-heading-row">
           <h2 aria-live="polite">
             Indirizzi esclusi <span className="text-faint">{count.toLocaleString("it-IT")}</span>
           </h2>
-          <div className="actions-row">
-            <Tooltip>
-              <TooltipTrigger
-                render={<Button variant="outline" onClick={exportEmails} disabled={!count} />}
-              >
-                <Icon name="download" size={16} className="size-4 text-faint" />
-                Esporta email
-              </TooltipTrigger>
-              <TooltipContent>Esporta solo gli indirizzi filtrati.</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger
-                render={<Button variant="outline" onClick={exportAll} disabled={!count} />}
-              >
-                <Icon name="download" size={16} className="size-4 text-faint" />
-                Esporta tutto
-              </TooltipTrigger>
-              <TooltipContent>Esporta indirizzi, date e note filtrati.</TooltipContent>
-            </Tooltip>
-          </div>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
           <div className="blacklist-toolbar">
@@ -273,18 +244,14 @@ export function BlacklistPage({
               <Table className="contacts-table blacklist-table">
                 <TableHeader>
                   <TableRow>
-                    <TableHead>email</TableHead>
-                    <TableHead>data importazione</TableHead>
-                    <TableHead>nota</TableHead>
-                    <TableHead className="col-actions">azioni</TableHead>
+                    <TableHead>Email</TableHead>
+                    <TableHead className="col-actions">Azioni</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {entries.map((entry) => (
                     <TableRow key={entry.email}>
                       <TableCell className="cell-primary">{entry.email}</TableCell>
-                      <TableCell>{new Date(entry.imported_at).toLocaleString("it-IT")}</TableCell>
-                      <TableCell>{entry.note ?? "—"}</TableCell>
                       <TableCell className="col-actions">
                         <Button
                           variant="destructive"
@@ -292,7 +259,7 @@ export function BlacklistPage({
                           onClick={() => void remove(entry.email)}
                           disabled={removing !== null || busy}
                         >
-                          {removing === entry.email ? "Rimozione…" : "Rimuovi"}
+                          {removing === entry.email ? "Rimozione…" : "Riammetti"}
                         </Button>
                       </TableCell>
                     </TableRow>
@@ -304,11 +271,15 @@ export function BlacklistPage({
           </div>
           {loading && (
             <p className="table-status" role="status">
-              Caricamento blacklist…
+              Caricamento esclusi…
             </p>
           )}
           {hasLoaded && !loading && !entries.length && (
-            <p className="table-empty-state">Nessuna voce corrisponde alla ricerca.</p>
+            <p className="table-empty-state">
+              {query.trim()
+                ? "Nessuna voce corrisponde alla ricerca."
+                : "Nessun indirizzo escluso."}
+            </p>
           )}
           <div className="table-toolbar">
             <span>
