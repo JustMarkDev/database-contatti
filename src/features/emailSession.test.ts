@@ -1,12 +1,13 @@
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/vitest";
-import { expect } from "vite-plus/test";
+import { expect, it } from "vite-plus/test";
 import {
   AUDIENCE_KEYS,
   emptyAudience,
   hasAnyFilter,
   isAudience,
   looksPasted,
+  parseAudience,
   planRequest,
 } from "./emailSession";
 
@@ -56,9 +57,22 @@ propTest(
     gen.bool(),
     (key: (typeof AUDIENCE_KEYS)[number], side: "include" | "exclude", filled: boolean) => {
       const audience = emptyAudience();
-      if (filled) audience[key][side] = ["Lazio"];
+      if (filled) audience.groups[0][key][side] = ["Lazio"];
       expect(isAudience(audience)).toBe(true);
       expect(hasAnyFilter(audience)).toBe(filled);
     },
   ),
 );
+
+it("migrates a saved flat audience into one group", () => {
+  const legacy = {
+    category: { include: ["Parrocchie"], exclude: [] },
+    subcategory: { include: [], exclude: [] },
+    macroarea: { include: [], exclude: ["Isole"] },
+    regione: { include: [], exclude: [] },
+    includeUnknownArea: false,
+  };
+  expect(parseAudience(legacy)).toEqual({
+    groups: [{ ...legacy, excludeUnknownArea: false }],
+  });
+});

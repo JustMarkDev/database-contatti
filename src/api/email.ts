@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { aiChoice } from "../features/opencodePrefs";
 import type {
+  AudienceChange,
   AudiencePreview,
   CampaignAudience,
   CampaignPlan,
@@ -11,6 +12,7 @@ import type {
   EmailContent,
   EmailDocument,
   EmailImage,
+  EmailPacing,
   EmailSetup,
   LoadedDraft,
   Revision,
@@ -30,23 +32,35 @@ export const previewCampaignAudience = (audience: CampaignAudience) =>
   invoke<AudiencePreview>("preview_campaign_audience", { audience });
 export const planEmailCampaign = (request: string, message: string | null = null) =>
   invoke<CampaignPlan>("plan_email_campaign", { request, message, ...aiChoice() });
+export const changeEmailAudience = (input: {
+  audience: CampaignAudience;
+  summary: string;
+  instruction: string;
+}) => invoke<AudienceChange>("change_email_audience", { input, ...aiChoice() });
 export const reviseEmailCampaign = (input: {
+  campaignId: string | null;
   subject: string;
   previewText: string;
   html: string;
   images: { src: string; name: string }[];
   instruction: string;
   problems: string[];
+  audience?: string;
   polish?: boolean;
 }) => invoke<Revision>("revise_email_campaign", { input, ...aiChoice() });
 export const saveEmailDraft = (draft: EmailContent & { id: string | null }) =>
   invoke<DraftState>("save_email_draft", { draft });
+export const formatEmailHtml = (html: string) => invoke<string>("format_email_html", { html });
 export const loadEmailDraft = (campaignId: string) =>
   invoke<LoadedDraft>("load_email_draft", { campaignId });
 export const reviewEmailDraft = (campaignId: string) =>
   invoke<DraftReview>("review_email_draft", { campaignId });
-export const previewEmailClients = (campaignId: string, dark: boolean) =>
-  invoke<ClientPreview[]>("preview_email_clients", { campaignId, dark });
+export const previewEmailClient = (
+  campaignId: string,
+  client: string,
+  device: "desktop" | "mobile",
+  theme: "light" | "dark",
+) => invoke<ClientPreview>("preview_email_client", { campaignId, client, device, theme });
 export const extractEmailDocument = (path: string) =>
   invoke<EmailDocument>("extract_email_document", { path });
 export const uploadEmailImage = (path: string) =>
@@ -60,8 +74,12 @@ export const discardEmailDraft = (campaignId: string) =>
   invoke("discard_email_draft", { campaignId });
 export const sendEmailCampaignTest = (campaignId: string, to: string) =>
   invoke("send_email_campaign_test", { campaignId, to });
-export const launchEmailCampaign = (campaignId: string) =>
-  invoke<CampaignSummary>("launch_email_campaign", { campaignId });
+export const launchEmailCampaign = (campaignId: string, pacing: EmailPacing) =>
+  invoke<CampaignSummary>("launch_email_campaign", { campaignId, pacing });
+export const setEmailCampaignPacing = (
+  campaignId: string,
+  update: { perDay?: number | null; rateShare?: number | null; autoPause?: boolean },
+) => invoke<CampaignSummary>("set_email_campaign_pacing", { campaignId, update });
 export const controlEmailCampaign = (campaignId: string, action: "pause" | "resume" | "cancel") =>
   invoke<CampaignSummary>("control_email_campaign", { campaignId, action });
 export const listEmailCampaigns = () => invoke<CampaignSummary[]>("list_email_campaigns");

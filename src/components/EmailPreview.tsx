@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { previewEmailClients } from "../api/email";
+import { useEffect, useMemo, useState } from "react";
+import { previewEmailClient } from "../api/email";
 import type { ClientPreview, ContentCheck, DraftReview } from "../types";
 
 export function gradeTone(grade: string | null | undefined) {
@@ -42,91 +42,186 @@ function Stamp({
   );
 }
 
-function useClientPreviews(
+type Device = "desktop" | "mobile";
+type Theme = "light" | "dark";
+
+type PreviewDevice = { id: Device; label: string; client: string; themes: Theme[] };
+type PreviewFamily = {
+  id: string;
+  label: string;
+  devices: PreviewDevice[];
+};
+
+const PREVIEW_FAMILIES: PreviewFamily[] = [
+  {
+    id: "gmail",
+    label: "Gmail",
+    devices: [
+      { id: "desktop", label: "Computer", client: "gmail-web", themes: ["light"] },
+      { id: "mobile", label: "Telefono", client: "gmail-android", themes: ["light", "dark"] },
+    ],
+  },
+  {
+    id: "apple",
+    label: "Apple Mail",
+    devices: [
+      { id: "desktop", label: "Computer", client: "apple-mail-macos", themes: ["light", "dark"] },
+      { id: "mobile", label: "Telefono", client: "apple-mail-ios", themes: ["light", "dark"] },
+    ],
+  },
+  {
+    id: "outlook",
+    label: "Outlook",
+    devices: [
+      { id: "desktop", label: "Computer", client: "outlook-web", themes: ["light", "dark"] },
+      { id: "mobile", label: "Telefono", client: "outlook-web", themes: ["light", "dark"] },
+    ],
+  },
+  {
+    id: "yahoo",
+    label: "Yahoo",
+    devices: [
+      { id: "desktop", label: "Computer", client: "yahoo-web", themes: ["light", "dark"] },
+      { id: "mobile", label: "Telefono", client: "yahoo-web", themes: ["light", "dark"] },
+    ],
+  },
+  {
+    id: "samsung",
+    label: "Samsung",
+    devices: [
+      { id: "mobile", label: "Telefono", client: "samsung-email", themes: ["light", "dark"] },
+    ],
+  },
+];
+
+function useClientPreview(
   draftId: string | null,
   review: DraftReview | null,
-  dark: boolean,
-  enabled: boolean,
+  client: string,
+  device: Device,
+  theme: Theme,
 ) {
+  const key = draftId && review ? `${draftId}:${client}:${device}:${theme}:${review.html}` : "";
   const [state, setState] = useState<{
     key: string;
-    previews: ClientPreview[] | null;
+    preview: ClientPreview | null;
     failed: boolean;
-  }>({ key: "", previews: null, failed: false });
-  const key =
-    enabled && draftId && review ? `${draftId}:${dark}:${review.html.length}:${review.text}` : "";
+  }>({ key: "", preview: null, failed: false });
   useEffect(() => {
     if (!draftId || !key) return;
     let current = true;
-    previewEmailClients(draftId, dark).then(
-      (previews) => current && setState({ key, previews, failed: false }),
-      () => current && setState({ key, previews: null, failed: true }),
+    previewEmailClient(draftId, client, device, theme).then(
+      (preview) => current && setState({ key, preview, failed: false }),
+      () => current && setState({ key, preview: null, failed: true }),
     );
     return () => {
       current = false;
     };
-  }, [draftId, dark, key]);
-  return state.key === key ? state : { key, previews: null, failed: false };
+  }, [draftId, client, device, theme, key]);
+  return state.key === key ? state : { key, preview: null, failed: false };
 }
-
-const DARK_CLIENT = { computer: "apple-mail-macos", phone: "gmail-android" };
 
 export function EmailPreview({
   draftId,
-  senderName,
-  subject,
-  previewText,
   review,
   busy,
   error,
-  onClientHints,
+  overlay,
 }: {
   draftId: string | null;
-  senderName: string;
-  subject: string;
-  previewText: string;
   review: DraftReview | null;
   busy: boolean;
   error: string | null;
-  onClientHints: (hints: string[]) => void;
+  overlay?: string | null;
 }) {
-  const [phone, setPhone] = useState(false);
-  const [dark, setDark] = useState(false);
-  const light = useClientPreviews(draftId, review, false, true);
-  const night = useClientPreviews(draftId, review, true, dark);
-  const lightPreviews = light.previews;
+  const [familyId, setFamilyId] = useState("gmail");
+  const [device, setDevice] = useState<Device>("desktop");
+  const [theme, setTheme] = useState<Theme>("light");
+  const family =
+    PREVIEW_FAMILIES.find((candidate) => candidate.id === familyId) ?? PREVIEW_FAMILIES[0];
+  const availableDevice = useMemo(
+    () => family.devices.find((candidate) => candidate.id === device) ?? family.devices[0],
+    [family, device],
+  );
+  const activeTheme = availableDevice.themes.includes(theme) ? theme : "light";
   useEffect(() => {
-    onClientHints(lightPreviews ? lightPreviews.flatMap((preview) => preview.hints) : []);
-  }, [lightPreviews, onClientHints]);
-  const darkView = dark
-    ? (night.previews?.find(
-        (preview) => preview.client === (phone ? DARK_CLIENT.phone : DARK_CLIENT.computer),
-      ) ?? null)
-    : null;
-  const html = dark ? (darkView?.html ?? "") : (review?.html ?? "");
-  const initial = (senderName.trim()[0] ?? "?").toUpperCase();
-  const empty =
-    dark && night.failed
-      ? "Anteprima scura non disponibile."
-      : busy || dark
+    if (!family.devices.some((candidate) => candidate.id === device)) {
+      setDevice(family.devices[0].id);
+    }
+    if (!availableDevice.themes.includes(theme)) setTheme("light");
+  }, [family, device, theme, availableDevice]);
+  const shown = useClientPreview(
+    draftId,
+    review,
+    availableDevice.client,
+    availableDevice.id,
+    activeTheme,
+  );
+  const html = shown.preview?.html ?? "";
+  const empty = shown.failed
+    ? "Anteprima non disponibile per questo programma."
+    : shown.preview && !shown.preview.html
+      ? "Questo programma non ha un'anteprima grafica."
+      : busy || !shown.preview
         ? "Preparo l'anteprima…"
         : (error ?? "Preparo l'anteprima…");
   return (
     <div className="email-preview">
-      <div className="email-inbox-row" aria-label="Come appare nella casella">
-        <span className="email-inbox-avatar" aria-hidden>
-          {initial}
-        </span>
-        <div className="email-inbox-text">
-          <div className="email-inbox-top">
-            <strong>{senderName || "Mittente da scegliere"}</strong>
-            <span>adesso</span>
-          </div>
-          <span className="email-inbox-subject">{subject || "Senza oggetto"}</span>
-          <span className="email-inbox-snippet">{previewText}</span>
+      <div className="email-preview-controls" role="group" aria-label="Anteprima per programma">
+        <div className="email-segment" role="radiogroup" aria-label="Programma">
+          {PREVIEW_FAMILIES.map((candidate) => (
+            <button
+              key={candidate.id}
+              type="button"
+              role="radio"
+              aria-checked={candidate.id === family.id}
+              title={candidate.label}
+              onClick={() => setFamilyId(candidate.id)}
+            >
+              {candidate.label}
+            </button>
+          ))}
         </div>
+        <div className="email-segment" role="radiogroup" aria-label="Schermo">
+          {family.devices.map((candidate) => (
+            <button
+              key={candidate.id}
+              type="button"
+              role="radio"
+              aria-checked={candidate.id === availableDevice.id}
+              onClick={() => setDevice(candidate.id)}
+            >
+              {candidate.label}
+            </button>
+          ))}
+        </div>
+        {availableDevice.themes.length > 1 && (
+          <div className="email-segment" role="radiogroup" aria-label="Tema">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={activeTheme === "light"}
+              onClick={() => setTheme("light")}
+            >
+              Chiaro
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={activeTheme === "dark"}
+              onClick={() => setTheme("dark")}
+            >
+              Scuro
+            </button>
+          </div>
+        )}
       </div>
-      <div className="email-desk" data-mobile={phone} data-dark={dark}>
+      <div
+        className="email-desk"
+        data-mobile={availableDevice.id === "mobile"}
+        data-dark={activeTheme === "dark"}
+        aria-busy={Boolean(overlay)}
+      >
         <div className="email-sheet">
           {html ? (
             <iframe
@@ -140,58 +235,13 @@ export function EmailPreview({
           )}
         </div>
         <Stamp check={review?.check ?? null} busy={busy} failed={Boolean(error)} />
-      </div>
-      <div className="email-view-bar">
-        <div className="email-segment" role="radiogroup" aria-label="Schermo">
-          <button type="button" role="radio" aria-checked={!phone} onClick={() => setPhone(false)}>
-            Computer
-          </button>
-          <button type="button" role="radio" aria-checked={phone} onClick={() => setPhone(true)}>
-            Telefono
-          </button>
-        </div>
-        <div className="email-segment" role="radiogroup" aria-label="Tema">
-          <button type="button" role="radio" aria-checked={!dark} onClick={() => setDark(false)}>
-            Chiaro
-          </button>
-          <button type="button" role="radio" aria-checked={dark} onClick={() => setDark(true)}>
-            Scuro
-          </button>
-        </div>
+        {overlay && (
+          <div className="email-busy-overlay" role="status" aria-live="polite">
+            <span className="email-spinner" aria-hidden />
+            <strong>{overlay === "Miglioro l'email…" ? "Miglioramento…" : overlay}</strong>
+          </div>
+        )}
       </div>
     </div>
-  );
-}
-
-export function CheckDetails({ check }: { check: ContentCheck }) {
-  return (
-    <details className="email-notes">
-      <summary>Perché questo voto</summary>
-      <ul className="email-bars">
-        {check.categories.map((category) => (
-          <li key={category.id}>
-            <span>{category.label}</span>
-            <span className="email-bar" aria-hidden>
-              <span
-                style={{ width: `${category.score}%` }}
-                data-tone={category.score >= 85 ? "good" : category.score >= 60 ? "warn" : "bad"}
-              />
-            </span>
-            <strong>{category.score}</strong>
-          </li>
-        ))}
-      </ul>
-      <ul className="email-findings">
-        {check.findings.map((finding) => (
-          <li key={finding.ruleId} data-severity={finding.severity}>
-            <span className="email-finding-head">
-              <strong>{finding.title}</strong>
-              <span className="email-finding-tag">{finding.area}</span>
-            </span>
-            <span>{finding.fix}</span>
-          </li>
-        ))}
-      </ul>
-    </details>
   );
 }

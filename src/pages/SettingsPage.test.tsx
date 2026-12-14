@@ -39,6 +39,22 @@ vi.mock("../api/search", () => ({
   setContextdevApiKey: vi.fn(),
   setContextdevSettings: vi.fn(),
 }));
+vi.mock("../api/email", () => ({
+  getEmailSetup: vi.fn(() =>
+    Promise.resolve({
+      keyConfigured: true,
+      keyFromEnv: false,
+      workspaceName: "Prova",
+      postalAddress: "Via Roma 1, Milano",
+      domains: [{ name: "sergioprocopio.it", ready: true, sending: "verified", dmarc: null }],
+      sender: { name: "Sergio Procopio", email: "info@sergioprocopio.it" },
+      ready: true,
+      problem: null,
+    }),
+  ),
+  setNightmailApiKey: vi.fn(),
+  saveEmailProfile: vi.fn(),
+}));
 
 afterEach(cleanup);
 
@@ -65,5 +81,22 @@ describe("SettingsPage", () => {
     );
     expect(screen.queryByRole("tab", { name: "Automazioni" })).not.toBeInTheDocument();
     expect(screen.getByLabelText("Versione applicazione 1.2.3")).toBeInTheDocument();
+  });
+
+  it("shows Nightmail and the default sender in settings", async () => {
+    render(
+      <SettingsPage
+        active
+        busy={false}
+        setBusy={vi.fn()}
+        onSummary={vi.fn()}
+        onBlacklistCount={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByRole("group", { name: "Nightmail" })).toBeVisible();
+    expect(await screen.findByLabelText("Email mittente")).toHaveValue("info@sergioprocopio.it");
+    expect(screen.getByRole("button", { name: "Salva mittente" })).toBeVisible();
+    expect(screen.getByText(/risposte tornano allo stesso indirizzo/)).toBeVisible();
   });
 });

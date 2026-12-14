@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { detectOpencode, detectSubq, getSubqApiKey, setSubqApiKey } from "../api/ai";
 import { getMcpCommand, syncAutomationPrefs } from "../api/agentTasks";
+import { getEmailSetup, saveEmailProfile, setNightmailApiKey } from "../api/email";
 import { exportDatabaseBackup, importDatabaseBackup } from "../api/backup";
 import { refreshDashboard } from "../api/contacts";
 import {
@@ -56,6 +57,7 @@ import type {
   ContextDevUsageHistory,
   OpenCodeStatus,
   ApiKeyView,
+  EmailSetup,
   SubqStatus,
 } from "../types";
 
@@ -207,6 +209,9 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
   const [subq, setSubq] = useState<SubqStatus | null>(null);
   const [subqKey, setSubqKey] = useState<ApiKeyView | null>(null);
   const [contextdevKey, setContextdevKey] = useState<ApiKeyView | null>(null);
+  const [emailSetup, setEmailSetup] = useState<EmailSetup | null>(null);
+  const [senderName, setSenderName] = useState("");
+  const [senderEmail, setSenderEmail] = useState("");
   const [loading, setLoading] = useState(true);
   const [prefs, setPrefs] = useState<OpenCodePrefs>(loadOpenCodePrefs);
   const [mcpCommand, setMcpCommand] = useState<string | null>(null);
@@ -224,6 +229,14 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
       detectSubq().then(setSubq, () => setSubq(null)),
       getSubqApiKey().then(setSubqKey, () => setSubqKey(null)),
       getContextdevApiKey().then(setContextdevKey, () => setContextdevKey(null)),
+      getEmailSetup().then(
+        (setup) => {
+          setEmailSetup(setup);
+          setSenderName(setup.sender?.name ?? "");
+          setSenderEmail(setup.sender?.email ?? "");
+        },
+        () => setEmailSetup(null),
+      ),
       getMcpCommand().then(
         (command) => setMcpCommand(typeof command === "string" ? command : null),
         () => setMcpCommand(null),
@@ -256,6 +269,31 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
     } catch (error) {
       toast.error(String(error));
       return false;
+    }
+  }
+
+  async function saveNightmailKey(value: string) {
+    try {
+      const setup = await setNightmailApiKey(value);
+      setEmailSetup(setup);
+      setSenderName(setup.sender?.name ?? "");
+      setSenderEmail(setup.sender?.email ?? "");
+      toast.success(value ? "Nightmail collegato." : "Nightmail scollegato.");
+      return true;
+    } catch (error) {
+      toast.error(String(error));
+      return false;
+    }
+  }
+
+  async function saveSenderIdentity() {
+    if (!senderName.trim() || !senderEmail.trim()) return;
+    try {
+      const setup = await saveEmailProfile({ senderName, senderEmail });
+      setEmailSetup(setup);
+      toast.success("Mittente salvato.");
+    } catch (error) {
+      toast.error(String(error));
     }
   }
 
@@ -410,6 +448,69 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
           removable={Boolean(contextdevKey?.configured && !contextdevKey.from_env)}
           onSave={saveContextdevKey}
         />
+      </ServiceRow>
+      <ServiceRow
+        name="Nightmail"
+        role="Invio email e mittente predefinito"
+        status={
+          emailSetup
+            ? emailSetup.keyConfigured
+              ? emailSetup.ready
+                ? { label: "Collegato", ok: true }
+                : { label: "Da completare", ok: false }
+              : { label: "Non collegato", ok: false }
+            : null
+        }
+      >
+        <ApiKeyForm
+          label="Chiave Nightmail"
+          configured={Boolean(emailSetup?.keyConfigured)}
+          removable={Boolean(emailSetup?.keyConfigured && !emailSetup?.keyFromEnv)}
+          onSave={saveNightmailKey}
+        />
+        {emailSetup?.keyConfigured && (
+          <form
+            className="key-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void saveSenderIdentity();
+            }}
+          >
+            <Input
+              aria-label="Nome mittente"
+              value={senderName}
+              placeholder="Nome"
+              onChange={(event) => setSenderName(event.target.value)}
+            />
+            <Input
+              aria-label="Email mittente"
+              type="email"
+              value={senderEmail}
+              placeholder="email@dominio.it"
+              onChange={(event) => setSenderEmail(event.target.value)}
+            />
+            <Button
+              type="submit"
+              variant="outline"
+              disabled={!senderName.trim() || !senderEmail.trim()}
+            >
+              Salva mittente
+            </Button>
+          </form>
+        )}
+        {emailSetup?.problem && <p className="settings-note">{emailSetup.problem}</p>}
+        {emailSetup?.sender && (
+          <p className="settings-note">
+            Le email partono da {emailSetup.sender.email} e le risposte tornano allo stesso
+            indirizzo. Disiscrizioni, segnalazioni spam e bounce permanenti finiscono
+            automaticamente negli esclusi.
+          </p>
+        )}
+        {emailSetup && emailSetup.domains.length > 0 && (
+          <p className="settings-note">
+            Domini: {emailSetup.domains.map((domain) => domain.name).join(", ")}
+          </p>
+        )}
       </ServiceRow>
       {mcpCommand && (
         <ServiceRow

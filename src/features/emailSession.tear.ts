@@ -57,11 +57,10 @@ type Snap = { recalled: Record<Id, SavedAudience | null>; session: string | null
 type State = { remembered: Record<string, SavedAudience>; session: string | null };
 
 function audienceFor(region: string): CampaignAudience {
-  return {
-    ...emptyAudience(),
-    category: { include: ["Parrocchie"], exclude: [] },
-    regione: { include: [region], exclude: [] },
-  };
+  const audience = emptyAudience();
+  audience.groups[0].category = { include: ["Parrocchie"], exclude: [] };
+  audience.groups[0].regione = { include: [region], exclude: [] };
+  return audience;
 }
 
 function sessionFor(draftId: string | null): EmailSession {

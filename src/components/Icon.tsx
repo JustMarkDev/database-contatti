@@ -42,7 +42,8 @@ export type IconName =
   | "file"
   | "folder"
   | "filter"
-  | "plus";
+  | "plus"
+  | "back";
 
 const icons: Record<IconName, IconSvgElement> = {
   contacts: UserMultipleIcon,
@@ -65,6 +66,7 @@ const icons: Record<IconName, IconSvgElement> = {
   folder: FolderOpenIcon,
   filter: FilterIcon,
   plus: PlusSignIcon,
+  back: ArrowLeft01Icon,
 };
 
 export function Icon({
