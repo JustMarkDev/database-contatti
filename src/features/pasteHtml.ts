@@ -140,3 +140,12 @@ export function needsRichMessage(text: string, html: string) {
     (html.match(/<p>/g)?.length ?? 0) > 2
   );
 }
+
+export function plainTextToHtml(text: string): string {
+  return text
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean)
+    .map((paragraph) => `<p>${escapeText(paragraph).replace(/\n/g, "<br>")}</p>`)
+    .join("");
+}

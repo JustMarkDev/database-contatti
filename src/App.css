@@ -2234,6 +2234,23 @@
   flex-direction: column;
   gap: 14px;
 }
+.email-source {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.email-source-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.email-source-hint {
+  color: var(--faint);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
 .email-start-message {
   min-height: 7.5rem;
   max-height: 26rem;
@@ -2314,8 +2331,8 @@
   margin-left: auto;
 }
 .email-strip-row {
-  padding-top: 0;
-  padding-bottom: 0;
+  padding-top: 8px;
+  padding-bottom: 22px;
 }
 .email-block {
   display: flex;

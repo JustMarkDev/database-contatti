@@ -9,6 +9,7 @@ import type {
   DraftReview,
   DraftState,
   EmailContent,
+  EmailDocument,
   EmailImage,
   EmailSetup,
   LoadedDraft,
@@ -46,6 +47,8 @@ export const reviewEmailDraft = (campaignId: string) =>
   invoke<DraftReview>("review_email_draft", { campaignId });
 export const previewEmailClients = (campaignId: string, dark: boolean) =>
   invoke<ClientPreview[]>("preview_email_clients", { campaignId, dark });
+export const extractEmailDocument = (path: string) =>
+  invoke<EmailDocument>("extract_email_document", { path });
 export const uploadEmailImage = (path: string) =>
   invoke<EmailImage>("upload_email_image", { path });
 export const fetchEmailImage = (url: string) => invoke<string>("fetch_email_image", { url });

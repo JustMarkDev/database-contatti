@@ -123,6 +123,35 @@ async function prepare() {
 }
 
 describe("EmailPage", () => {
+  it("carica una proposta HTML e la usa come sorgente", async () => {
+    backend();
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    vi.mocked(open).mockResolvedValue("proposta.html" as never);
+    const original = invoke.getMockImplementation();
+    let sentMessage: string | null = null;
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "extract_email_document") {
+        return {
+          name: "proposta.html",
+          kind: "html",
+          content: "<h1>Proposta</h1><p>Testo della proposta</p>",
+        };
+      }
+      if (command === "plan_email_campaign") {
+        sentMessage = typeof args?.message === "string" ? args.message : "";
+        return plan;
+      }
+      return original?.(command, args);
+    });
+    render(<EmailPage active onContactsChanged={vi.fn()} />);
+    await userEvent.type(await screen.findByLabelText("A chi la mandi"), "parrocchie");
+    await userEvent.click(await screen.findByRole("button", { name: "Carica proposta" }));
+    expect(await screen.findByText("Proposta")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Prepara l'email" }));
+    await waitFor(() => expect(sentMessage).toContain("Testo della proposta"));
+    expect(sentMessage).not.toContain("Destinatari:");
+  });
+
   beforeEach(() => {
     invoke.mockReset();
     localStorage.clear();

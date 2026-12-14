@@ -802,6 +802,12 @@ export type LoadedDraft = EmailContent & { revision: number | null };
 
 export type EmailImage = { attachmentId: string; src: string; name: string };
 
+export type EmailDocument = {
+  name: string;
+  kind: "html" | "text";
+  content: string;
+};
+
 export type Revision = { subject: string; previewText: string; html: string; changes: string[] };
 
 export type CheckFinding = {
