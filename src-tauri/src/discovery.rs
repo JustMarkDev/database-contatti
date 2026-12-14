@@ -1266,8 +1266,16 @@ pub(crate) async fn crawl_host(
         state.crawl.retry_later = true;
         return state.crawl;
     }
-    let mut home = if is_pdf_url(&seed) {
-        settings.context.scrape_markdown(&seed).await
+    let pdf_seed = is_pdf_url(&seed);
+    let mut home = if pdf_seed {
+        match crate::pdf_text::read_pdf_text(&seed).await {
+            Ok(content) => Ok(crate::contextdev::ScrapedPage {
+                final_url: seed.clone(),
+                content,
+                credits: 0,
+            }),
+            Err(message) => Err(crate::contextdev::ContextError::Failed(message)),
+        }
     } else {
         settings.context.scrape_html(&seed).await
     };
@@ -1314,6 +1322,7 @@ pub(crate) async fn crawl_host(
     let mut ranked = rank_candidates(&state.host, &state.visited, &anchors, &[], category);
     let mapped = if settings.stopped()
         || skip_map
+        || pdf_seed
         || (!directory && !settings.map_always && ranked.iter().any(|(_, _, score)| *score > 0))
     {
         Vec::new()

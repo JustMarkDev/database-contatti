@@ -1004,6 +1004,7 @@ impl ContextDev {
         self.scrape(url, false).await
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn scrape_markdown(&self, url: &str) -> Result<ScrapedPage, ContextError> {
         self.scrape(url, true).await
     }

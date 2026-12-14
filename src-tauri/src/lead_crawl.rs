@@ -8,7 +8,7 @@ use crate::lead_ai::LeadAi;
 use crate::lead_directories::{DIRECTORIES, Geography, LeadDirectory};
 use crate::{SearchRunSummary, open_db};
 use futures::StreamExt;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -147,7 +147,9 @@ pub(crate) struct SeedRow {
 }
 
 pub(crate) fn normalize_seed_url(value: &str) -> Option<String> {
-    let value = value.trim().trim_end_matches(['/', '.', ',', ';']);
+    let value = value.trim();
+    let value = value.split('#').next().unwrap_or("").trim();
+    let value = value.trim_end_matches(['/', '.', ',', ';']);
     if value.is_empty() || value.contains(' ') || value.contains('@') {
         return None;
     }
@@ -160,9 +162,27 @@ pub(crate) fn normalize_seed_url(value: &str) -> Option<String> {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, ""),
     };
-    let host = host.to_ascii_lowercase();
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
     (host.contains('.') && !host.starts_with('.') && !host.ends_with('.'))
         .then(|| format!("https://{host}{path}"))
+}
+
+pub(crate) fn seed_host_key(host: &str) -> Option<String> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || !host.contains('.')
+        || host.chars().any(|ch| matches!(ch, ' ' | '/' | ':' | '@'))
+    {
+        return None;
+    }
+    Some(host.to_owned())
+}
+
+pub(crate) fn seed_url_host_key(url: &str) -> Option<String> {
+    url_host(url).as_deref().and_then(seed_host_key)
 }
 
 pub(crate) fn insert_seeds(
@@ -181,17 +201,42 @@ pub(crate) fn insert_seeds_with_status(
     status: &str,
     now: &str,
 ) -> Result<usize, String> {
-    let mut statement = db
+    let mut priorities: HashMap<(String, String, String), i64> = HashMap::new();
+    let mut find_host = db
+        .prepare("SELECT id FROM search_seeds WHERE host_key=?1 LIMIT 1")
+        .map_err(|error| error.to_string())?;
+    let mut insert_seed = db
         .prepare(
             "INSERT OR IGNORE INTO search_seeds(
-                id,list_name,url,host,name,category,subcategory,comune,provincia,regione,
-                address,postal_code,official_code,status,created_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?15,?14)",
+                id,list_name,url,host,host_key,name,category,subcategory,comune,provincia,regione,
+                address,postal_code,official_code,status,created_at,priority
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut insert_origin = db
+        .prepare(
+            "INSERT OR IGNORE INTO search_seed_origins(seed_id,list_name,created_at)
+             VALUES(?1,?2,?3)",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut fill_metadata = db
+        .prepare(
+            "UPDATE search_seeds SET priority=CASE WHEN category IS NULL AND ?2 IS NOT NULL THEN ?11 ELSE priority END,
+                status=CASE WHEN status='failed' AND ?12 IN ('pending','verifica') THEN ?12 ELSE status END,
+                error=CASE WHEN status='failed' AND ?12 IN ('pending','verifica') THEN NULL ELSE error END,
+                crawled_at=CASE WHEN status='failed' AND ?12 IN ('pending','verifica') THEN NULL ELSE crawled_at END,
+                category=coalesce(category,?2), subcategory=coalesce(subcategory,?3),
+                name=coalesce(name,?4), comune=coalesce(comune,?5), provincia=coalesce(provincia,?6),
+                regione=coalesce(regione,?7), address=coalesce(address,?8),
+                postal_code=coalesce(postal_code,?9), official_code=coalesce(official_code,?10)
+             WHERE id=?1",
         )
         .map_err(|error| error.to_string())?;
     let mut inserted = 0;
     for seed in seeds {
         let url = seed.url.as_deref().and_then(normalize_seed_url);
+        let host = url.as_deref().and_then(url_host);
+        let host_key = host.as_deref().and_then(seed_host_key);
         let name = seed
             .name
             .as_deref()
@@ -201,12 +246,43 @@ pub(crate) fn insert_seeds_with_status(
             continue;
         }
         let context = &seed.context;
-        inserted += statement
+        let priority = scope_priority(db, context, &mut priorities)?;
+        if let Some(host_key) = host_key.as_deref() {
+            let existing: Option<String> = find_host
+                .query_row([host_key], |row| row.get(0))
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if let Some(existing) = existing {
+                fill_metadata
+                    .execute(params![
+                        existing,
+                        context.category,
+                        context.subcategory,
+                        name,
+                        context.comune,
+                        context.provincia,
+                        context.regione,
+                        context.address,
+                        context.postal_code,
+                        context.official_code,
+                        priority,
+                        status,
+                    ])
+                    .map_err(|error| error.to_string())?;
+                inserted += insert_origin
+                    .execute(params![existing, list_name, now])
+                    .map_err(|error| error.to_string())?;
+                continue;
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let created = insert_seed
             .execute(params![
-                uuid::Uuid::new_v4().to_string(),
+                id,
                 list_name,
                 url,
-                url.as_deref().and_then(url_host),
+                host,
+                host_key,
                 name,
                 context.category,
                 context.subcategory,
@@ -216,12 +292,452 @@ pub(crate) fn insert_seeds_with_status(
                 context.address,
                 context.postal_code,
                 context.official_code,
-                now,
                 status,
+                now,
+                priority,
             ])
             .map_err(|error| error.to_string())?;
+        if created > 0 {
+            inserted += insert_origin
+                .execute(params![id, list_name, now])
+                .map_err(|error| error.to_string())?;
+        }
     }
     Ok(inserted)
+}
+
+pub(crate) fn merge_seed_into(
+    db: &Connection,
+    source_id: &str,
+    target_id: &str,
+) -> Result<(), String> {
+    db.execute(
+        "INSERT OR IGNORE INTO search_seed_origins(seed_id,list_name,created_at)
+         SELECT ?2, list_name, created_at FROM search_seed_origins WHERE seed_id=?1",
+        params![source_id, target_id],
+    )
+    .map_err(|error| error.to_string())?;
+    db.execute(
+        "UPDATE search_seeds SET
+            priority=CASE WHEN category IS NULL
+                AND (SELECT category FROM search_seeds WHERE id=?1) IS NOT NULL
+                THEN (SELECT priority FROM search_seeds WHERE id=?1) ELSE priority END,
+            category=coalesce(category,(SELECT category FROM search_seeds WHERE id=?1)),
+            subcategory=coalesce(subcategory,(SELECT subcategory FROM search_seeds WHERE id=?1)),
+            name=coalesce(name,(SELECT name FROM search_seeds WHERE id=?1)),
+            comune=coalesce(comune,(SELECT comune FROM search_seeds WHERE id=?1)),
+            provincia=coalesce(provincia,(SELECT provincia FROM search_seeds WHERE id=?1)),
+            regione=coalesce(regione,(SELECT regione FROM search_seeds WHERE id=?1)),
+            address=coalesce(address,(SELECT address FROM search_seeds WHERE id=?1)),
+            postal_code=coalesce(postal_code,(SELECT postal_code FROM search_seeds WHERE id=?1)),
+            official_code=coalesce(official_code,(SELECT official_code FROM search_seeds WHERE id=?1)),
+            lead_count=max(lead_count,coalesce((SELECT lead_count FROM search_seeds WHERE id=?1),0)),
+            credits_used=credits_used+coalesce((SELECT credits_used FROM search_seeds WHERE id=?1),0)
+         WHERE id=?2",
+        params![source_id, target_id],
+    )
+    .map_err(|error| error.to_string())?;
+    db.execute("DELETE FROM search_seeds WHERE id=?1", params![source_id])
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn scope_priority(
+    db: &Connection,
+    context: &LeadContext,
+    cache: &mut HashMap<(String, String, String), i64>,
+) -> Result<i64, String> {
+    let Some(category) = context
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(0);
+    };
+    let key = (
+        category.to_owned(),
+        context.subcategory.clone().unwrap_or_default(),
+        context.regione.clone().unwrap_or_default(),
+    );
+    if let Some(score) = cache.get(&key) {
+        return Ok(*score);
+    }
+    let contacts: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM contacts
+             WHERE category=?1 AND (?2='' OR coalesce(subcategory,'')=?2)
+               AND (?3='' OR coalesce(regione,'')=?3)",
+            params![key.0, key.1, key.2],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let leads: i64 = db
+        .query_row(
+            "SELECT COUNT(DISTINCT email_comparison_key) FROM search_leads
+             WHERE category=?1 AND (?2='' OR coalesce(subcategory,'')=?2)
+               AND (?3='' OR coalesce(regione,'')=?3)",
+            params![key.0, key.1, key.2],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let score = 100_000 - (contacts + leads).min(99_999);
+    cache.insert(key, score);
+    Ok(score)
+}
+
+pub(crate) fn migrate_search_seed_origins(db: &Connection) -> Result<(), String> {
+    if !crate::schema::has_table(db, "search_seeds")? {
+        return Ok(());
+    }
+    let columns = crate::schema::table_columns(db, "search_seeds")?;
+    if !columns.iter().any(|column| column == "host_key") {
+        db.execute("ALTER TABLE search_seeds ADD COLUMN host_key TEXT", [])
+            .map_err(|error| error.to_string())?;
+    }
+    if !columns.iter().any(|column| column == "priority") {
+        db.execute(
+            "ALTER TABLE search_seeds ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS search_seed_origins (
+            seed_id TEXT NOT NULL REFERENCES search_seeds(id) ON DELETE CASCADE,
+            list_name TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(seed_id, list_name)
+         );
+         CREATE INDEX IF NOT EXISTS idx_search_seed_origins_list
+            ON search_seed_origins(list_name);",
+    )
+    .map_err(|error| error.to_string())?;
+    type LegacySeed = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        i64,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<LegacySeed> = {
+        let mut statement = db
+            .prepare(
+                "SELECT id,list_name,host,url,status,lead_count,credits_used,created_at,max_pages,
+                        crawled_at,error
+                 FROM search_seeds ORDER BY created_at, rowid",
+            )
+            .map_err(|error| error.to_string())?;
+        let mapped = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut host_keys: Vec<Option<String>> = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let host = row
+            .2
+            .clone()
+            .or_else(|| row.3.as_deref().and_then(url_host));
+        let key = host.as_deref().and_then(seed_host_key);
+        if let Some(key) = key.as_deref() {
+            groups.entry(key.to_owned()).or_default().push(index);
+        }
+        host_keys.push(key);
+    }
+    let mut set_seed = db
+        .prepare(
+            "UPDATE search_seeds SET host_key=?2, host=?3, url=?4, status=?5, lead_count=?6,
+                credits_used=?7, max_pages=?8, crawled_at=?9, error=?10 WHERE id=?1",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut fill_from_duplicate = db
+        .prepare(
+            "UPDATE search_seeds SET
+                category=coalesce(category,(SELECT category FROM search_seeds WHERE id=?2)),
+                subcategory=coalesce(subcategory,(SELECT subcategory FROM search_seeds WHERE id=?2)),
+                name=coalesce(name,(SELECT name FROM search_seeds WHERE id=?2)),
+                comune=coalesce(comune,(SELECT comune FROM search_seeds WHERE id=?2)),
+                provincia=coalesce(provincia,(SELECT provincia FROM search_seeds WHERE id=?2)),
+                regione=coalesce(regione,(SELECT regione FROM search_seeds WHERE id=?2)),
+                address=coalesce(address,(SELECT address FROM search_seeds WHERE id=?2)),
+                postal_code=coalesce(postal_code,(SELECT postal_code FROM search_seeds WHERE id=?2)),
+                official_code=coalesce(official_code,(SELECT official_code FROM search_seeds WHERE id=?2)),
+                url=coalesce(url,(SELECT url FROM search_seeds WHERE id=?2)),
+                host=coalesce(host,(SELECT host FROM search_seeds WHERE id=?2))
+             WHERE id=?1",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut insert_origin = db
+        .prepare(
+            "INSERT OR IGNORE INTO search_seed_origins(seed_id,list_name,created_at)
+             VALUES(?1,?2,?3)",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut delete_seed = db
+        .prepare("DELETE FROM search_seeds WHERE id=?1")
+        .map_err(|error| error.to_string())?;
+    let status_rank = |status: &str| match status {
+        "crawled" => 0,
+        "verifica" => 1,
+        "pending" => 2,
+        "failed" => 3,
+        _ => 4,
+    };
+    for (key, indices) in groups {
+        let mut indices = indices;
+        indices.sort_by(|left, right| {
+            let (a, b) = (&rows[*left], &rows[*right]);
+            status_rank(&a.4)
+                .cmp(&status_rank(&b.4))
+                .then_with(|| a.7.cmp(&b.7))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let canonical = indices[0];
+        let row = &rows[canonical];
+        let lead_count = indices
+            .iter()
+            .map(|index| rows[*index].5)
+            .max()
+            .unwrap_or(row.5);
+        let credits: i64 = indices.iter().map(|index| rows[*index].6).sum();
+        let max_pages = indices
+            .iter()
+            .map(|index| rows[*index].8)
+            .max()
+            .unwrap_or(row.8);
+        let crawled_at = indices
+            .iter()
+            .filter_map(|index| rows[*index].9.clone())
+            .max()
+            .or_else(|| row.9.clone());
+        let normalized_url = row
+            .3
+            .as_deref()
+            .and_then(normalize_seed_url)
+            .or_else(|| row.3.clone());
+        let normalized_host = normalized_url
+            .as_deref()
+            .and_then(url_host)
+            .or_else(|| row.2.clone());
+        set_seed
+            .execute(params![
+                &row.0,
+                &key,
+                &normalized_host,
+                &normalized_url,
+                &row.4,
+                lead_count,
+                credits,
+                max_pages,
+                &crawled_at,
+                row.10.as_deref(),
+            ])
+            .map_err(|error| error.to_string())?;
+        for index in &indices {
+            let origin = &rows[*index];
+            if *index != canonical {
+                fill_from_duplicate
+                    .execute(params![&row.0, &origin.0])
+                    .map_err(|error| error.to_string())?;
+            }
+            insert_origin
+                .execute(params![&row.0, &origin.1, &origin.7])
+                .map_err(|error| error.to_string())?;
+            if *index != canonical {
+                delete_seed
+                    .execute(params![&origin.0])
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    for (index, row) in rows.iter().enumerate() {
+        if host_keys[index].is_none() {
+            insert_origin
+                .execute(params![&row.0, &row.1, &row.7])
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    db.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_search_seeds_host_key
+            ON search_seeds(host_key) WHERE host_key IS NOT NULL;",
+    )
+    .map_err(|error| error.to_string())?;
+    refresh_seed_priorities(db)
+}
+
+pub(crate) fn refresh_seed_priorities(db: &Connection) -> Result<(), String> {
+    if !crate::schema::has_table(db, "search_seeds")? {
+        return Ok(());
+    }
+    #[derive(Default)]
+    struct Totals {
+        exact: HashMap<(String, String, String), i64>,
+        by_category_region: HashMap<(String, String), i64>,
+        by_category_subcategory: HashMap<(String, String), i64>,
+        by_category: HashMap<String, i64>,
+    }
+    impl Totals {
+        fn add(&mut self, category: &str, subcategory: &str, regione: &str, count: i64) {
+            *self
+                .exact
+                .entry((
+                    category.to_owned(),
+                    subcategory.to_owned(),
+                    regione.to_owned(),
+                ))
+                .or_default() += count;
+            *self
+                .by_category_region
+                .entry((category.to_owned(), regione.to_owned()))
+                .or_default() += count;
+            *self
+                .by_category_subcategory
+                .entry((category.to_owned(), subcategory.to_owned()))
+                .or_default() += count;
+            *self.by_category.entry(category.to_owned()).or_default() += count;
+        }
+
+        fn get(&self, category: &str, subcategory: &str, regione: &str) -> i64 {
+            match (subcategory.is_empty(), regione.is_empty()) {
+                (false, false) => self
+                    .exact
+                    .get(&(
+                        category.to_owned(),
+                        subcategory.to_owned(),
+                        regione.to_owned(),
+                    ))
+                    .copied()
+                    .unwrap_or(0),
+                (false, true) => self
+                    .by_category_subcategory
+                    .get(&(category.to_owned(), subcategory.to_owned()))
+                    .copied()
+                    .unwrap_or(0),
+                (true, false) => self
+                    .by_category_region
+                    .get(&(category.to_owned(), regione.to_owned()))
+                    .copied()
+                    .unwrap_or(0),
+                (true, true) => self.by_category.get(category).copied().unwrap_or(0),
+            }
+        }
+    }
+    let mut contacts = Totals::default();
+    {
+        let mut statement = db
+            .prepare(
+                "SELECT category, coalesce(subcategory,''), coalesce(regione,''), COUNT(*)
+                 FROM contacts
+                 WHERE category IS NOT NULL AND trim(category)<>''
+                 GROUP BY 1,2,3",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let (category, subcategory, regione, count) = row.map_err(|error| error.to_string())?;
+            contacts.add(&category, &subcategory, &regione, count);
+        }
+    }
+    let mut leads = Totals::default();
+    {
+        let mut statement = db
+            .prepare(
+                "SELECT category, coalesce(subcategory,''), coalesce(regione,''),
+                        COUNT(DISTINCT email_comparison_key)
+                 FROM search_leads
+                 WHERE category IS NOT NULL AND trim(category)<>''
+                 GROUP BY 1,2,3",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let (category, subcategory, regione, count) = row.map_err(|error| error.to_string())?;
+            leads.add(&category, &subcategory, &regione, count);
+        }
+    }
+    let seeds: Vec<(String, Option<String>, String, String)> = {
+        let mut statement = db
+            .prepare(
+                "SELECT id, category, coalesce(subcategory,''), coalesce(regione,'')
+                 FROM search_seeds",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    let mut update = db
+        .prepare("UPDATE search_seeds SET priority=?2 WHERE id=?1")
+        .map_err(|error| error.to_string())?;
+    for (id, category, subcategory, regione) in seeds {
+        let priority = match category
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            None => 0,
+            Some(category) => {
+                let covered = contacts.get(category, &subcategory, &regione)
+                    + leads.get(category, &subcategory, &regione);
+                100_000 - covered.min(99_999)
+            }
+        };
+        update
+            .execute(params![id, priority])
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -233,28 +749,68 @@ pub(crate) struct SeedListView {
     pub(crate) failed: i64,
     pub(crate) without_site: i64,
     pub(crate) to_verify: i64,
+    pub(crate) priority: i64,
     pub(crate) category: Option<String>,
     pub(crate) subcategory: Option<String>,
 }
 
 pub(crate) fn prune_unreachable_seeds(db: &Connection) -> Result<usize, String> {
-    db.execute("DELETE FROM search_seeds WHERE status='failed'", [])
-        .map_err(|error| error.to_string())
+    let removed = db
+        .execute("DELETE FROM search_seeds WHERE status='failed'", [])
+        .map_err(|error| error.to_string())?;
+    db.execute(
+        "DELETE FROM search_seed_origins WHERE seed_id NOT IN (SELECT id FROM search_seeds)",
+        [],
+    )
+    .map_err(|error| error.to_string())?;
+    db.execute(
+        "DELETE FROM search_seeds WHERE NOT EXISTS (
+            SELECT 1 FROM search_seed_origins o WHERE o.seed_id=search_seeds.id
+         )",
+        [],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(removed)
 }
 
 pub(crate) fn seed_lists(db: &Connection) -> Result<Vec<SeedListView>, String> {
     let mut statement = db
         .prepare(
-            "SELECT list_name, COUNT(*),
-                    SUM(status='pending' AND url IS NOT NULL), SUM(status='crawled'),
-                    SUM(status='failed'), SUM(url IS NULL AND status='pending'),
-                    SUM(status='verifica'), MAX(category), MAX(subcategory)
-             FROM search_seeds GROUP BY list_name ORDER BY max(created_at) DESC",
+            "SELECT o.list_name,
+                    COUNT(DISTINCT s.id),
+                    COUNT(DISTINCT CASE WHEN s.url IS NOT NULL AND s.status='pending' THEN s.id END),
+                    COUNT(DISTINCT CASE WHEN s.status='crawled' THEN s.id END),
+                    COUNT(DISTINCT CASE WHEN s.status='failed' THEN s.id END),
+                    COUNT(DISTINCT CASE WHEN s.url IS NULL AND s.status='pending' THEN s.id END),
+                    COUNT(DISTINCT CASE WHEN s.status='verifica' THEN s.id END),
+                    COALESCE(MAX(s.priority),0),
+                    MAX(s.category), COUNT(DISTINCT s.category),
+                    COUNT(DISTINCT coalesce(s.category,'')),
+                    SUM(CASE WHEN s.category IS NULL THEN 1 ELSE 0 END),
+                    MAX(s.subcategory), COUNT(DISTINCT s.subcategory),
+                    COUNT(DISTINCT coalesce(s.subcategory,'')),
+                    SUM(CASE WHEN s.subcategory IS NULL THEN 1 ELSE 0 END)
+             FROM search_seed_origins o
+             JOIN search_seeds s ON s.id=o.seed_id
+             GROUP BY o.list_name
+             ORDER BY COALESCE(MAX(s.priority),0) DESC, MAX(o.created_at) DESC",
         )
         .map_err(|error| error.to_string())?;
 
     statement
         .query_map([], |row| {
+            let category_max: Option<String> = row.get(8)?;
+            let category_distinct: i64 = row.get(9)?;
+            let category_nullable: i64 = row.get(11)?;
+            let category = (category_distinct == 1 && category_nullable == 0)
+                .then_some(category_max)
+                .flatten();
+            let subcategory_max: Option<String> = row.get(12)?;
+            let subcategory_distinct: i64 = row.get(13)?;
+            let subcategory_nullable: i64 = row.get(15)?;
+            let subcategory = (subcategory_distinct == 1 && subcategory_nullable == 0)
+                .then_some(subcategory_max)
+                .flatten();
             Ok(SeedListView {
                 list_name: row.get(0)?,
                 total: row.get(1)?,
@@ -263,8 +819,9 @@ pub(crate) fn seed_lists(db: &Connection) -> Result<Vec<SeedListView>, String> {
                 failed: row.get(4)?,
                 without_site: row.get(5)?,
                 to_verify: row.get(6)?,
-                category: row.get(7)?,
-                subcategory: row.get(8)?,
+                priority: row.get(7)?,
+                category,
+                subcategory,
             })
         })
         .map_err(|error| error.to_string())?
@@ -620,10 +1177,11 @@ pub(crate) fn coverage_report_for(db: &Connection) -> Result<Vec<CoverageRow>, S
 
     let mut statement = db
         .prepare(
-            "SELECT category, subcategory, COUNT(DISTINCT host),
-                    COUNT(DISTINCT CASE WHEN status='pending' THEN host END),
-                    COUNT(DISTINCT list_name)
-             FROM search_seeds WHERE category IS NOT NULL GROUP BY category, subcategory",
+            "SELECT s.category, s.subcategory, COUNT(DISTINCT s.host),
+                    COUNT(DISTINCT CASE WHEN s.status='pending' THEN s.host END),
+                    COUNT(DISTINCT o.list_name)
+             FROM search_seeds s LEFT JOIN search_seed_origins o ON o.seed_id=s.id
+             WHERE s.category IS NOT NULL GROUP BY s.category, s.subcategory",
         )
         .map_err(|error| error.to_string())?;
     for row in statement
@@ -750,59 +1308,167 @@ pub(crate) fn contact_seeds(
     regione: Option<&str>,
     limit: usize,
 ) -> Result<Vec<SeedRow>, String> {
-    let mut statement = db
-        .prepare(
-            "SELECT lower(email_domain||email_tld) AS domain, max(website), max(category),
-                    max(subcategory), max(organization_name), max(comune), max(provincia),
-                    max(regione), COUNT(*) AS n
-             FROM contacts
-             WHERE is_exportable=1 AND is_pec=0 AND coalesce(email_domain,'')<>''
-               AND (?1 IS NULL OR category=?1) AND (?2 IS NULL OR subcategory=?2)
-               AND (?3 IS NULL OR regione=?3)
-             GROUP BY domain HAVING COUNT(DISTINCT coalesce(comune,'')) <= 3
-             ORDER BY n DESC LIMIT ?4",
-        )
-        .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map(
-            params![category, subcategory, regione, (limit * 4) as i64],
-            |row| {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    type ScopeKey = (String, String, String);
+    let mut coverage: HashMap<ScopeKey, i64> = HashMap::new();
+    {
+        let mut statement = db
+            .prepare(
+                "SELECT category, coalesce(subcategory,''), coalesce(regione,''), COUNT(*)
+                 FROM contacts
+                 WHERE is_exportable=1 AND category IS NOT NULL AND trim(category)<>''
+                   AND (?1 IS NULL OR category=?1) AND (?2 IS NULL OR subcategory=?2)
+                   AND (?3 IS NULL OR regione=?3)
+                 GROUP BY category, coalesce(subcategory,''), coalesce(regione,'')",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![category, subcategory, regione], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    LeadContext {
-                        category: row.get(2)?,
-                        subcategory: row.get(3)?,
-                        organization: row.get(4)?,
-                        comune: row.get(5)?,
-                        provincia: row.get(6)?,
-                        regione: row.get(7)?,
-                        ..LeadContext::default()
-                    },
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
                 ))
-            },
-        )
-        .map_err(|error| error.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?;
-    Ok(rows
-        .into_iter()
-        .filter(|(domain, _, _)| domain.contains('.') && !is_provider_domain(domain))
-        .take(limit)
-        .map(|(domain, website, context)| {
-            let site = website
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let (category, subcategory, regione, count) = row.map_err(|error| error.to_string())?;
+            *coverage
+                .entry((category, subcategory, regione))
+                .or_default() += count;
+        }
+    }
+    {
+        let mut statement = db
+            .prepare(
+                "SELECT category, coalesce(subcategory,''), coalesce(regione,''),
+                        COUNT(DISTINCT email_comparison_key)
+                 FROM search_leads
+                 WHERE category IS NOT NULL AND trim(category)<>''
+                   AND (?1 IS NULL OR category=?1) AND (?2 IS NULL OR subcategory=?2)
+                   AND (?3 IS NULL OR regione=?3)
+                 GROUP BY category, coalesce(subcategory,''), coalesce(regione,'')",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![category, subcategory, regione], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let (category, subcategory, regione, count) = row.map_err(|error| error.to_string())?;
+            *coverage
+                .entry((category, subcategory, regione))
+                .or_default() += count;
+        }
+    }
+    struct DomainRow {
+        scope: ScopeKey,
+        domain: String,
+        website: Option<String>,
+        organization: Option<String>,
+        comune: Option<String>,
+        provincia: Option<String>,
+    }
+    let mut by_scope: HashMap<ScopeKey, Vec<DomainRow>> = HashMap::new();
+    {
+        let mut statement = db
+            .prepare(
+                "SELECT category, coalesce(subcategory,''), coalesce(regione,''),
+                        lower(email_domain||email_tld) AS domain, max(website),
+                        max(organization_name), max(comune), max(provincia), COUNT(*) AS n
+                 FROM contacts
+                 WHERE is_exportable=1 AND is_pec=0 AND coalesce(email_domain,'')<>''
+                   AND category IS NOT NULL AND trim(category)<>''
+                   AND (?1 IS NULL OR category=?1) AND (?2 IS NULL OR subcategory=?2)
+                   AND (?3 IS NULL OR regione=?3)
+                 GROUP BY category, coalesce(subcategory,''), coalesce(regione,''), domain
+                 HAVING COUNT(DISTINCT coalesce(comune,'')) <= 3
+                 ORDER BY n DESC, domain",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![category, subcategory, regione], |row| {
+                Ok(DomainRow {
+                    scope: (row.get(0)?, row.get(1)?, row.get(2)?),
+                    domain: row.get(3)?,
+                    website: row.get(4)?,
+                    organization: row.get(5)?,
+                    comune: row.get(6)?,
+                    provincia: row.get(7)?,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let row = row.map_err(|error| error.to_string())?;
+            by_scope.entry(row.scope.clone()).or_default().push(row);
+        }
+    }
+    let mut scopes: Vec<(ScopeKey, Vec<DomainRow>)> = by_scope.into_iter().collect();
+    scopes.sort_by(|left, right| {
+        let left_score = coverage.get(&left.0).copied().unwrap_or(0);
+        let right_score = coverage.get(&right.0).copied().unwrap_or(0);
+        left_score
+            .cmp(&right_score)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    let mut seen_hosts: HashSet<String> = {
+        let mut statement = db
+            .prepare("SELECT host_key FROM search_seeds WHERE host_key IS NOT NULL")
+            .map_err(|error| error.to_string())?;
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    let mut seeds = Vec::new();
+    for ((scope_category, scope_subcategory, scope_regione), domains) in scopes {
+        for row in domains {
+            if seeds.len() >= limit {
+                return Ok(seeds);
+            }
+            if !row.domain.contains('.') || is_provider_domain(&row.domain) {
+                continue;
+            }
+            let site = row
+                .website
                 .as_deref()
                 .and_then(normalize_seed_url)
                 .filter(|url| {
-                    url_host(url).is_some_and(|host| registrable(&host) == registrable(&domain))
+                    url_host(url).is_some_and(|host| registrable(&host) == registrable(&row.domain))
                 });
-            SeedRow {
-                url: Some(site.unwrap_or_else(|| format!("https://{domain}"))),
-                name: context.organization.clone(),
-                context,
+            let url = site.unwrap_or_else(|| format!("https://{}", row.domain));
+            let Some(host_key) = seed_url_host_key(&url) else {
+                continue;
+            };
+            if !seen_hosts.insert(host_key) {
+                continue;
             }
-        })
-        .collect())
+            seeds.push(SeedRow {
+                url: Some(url),
+                name: row.organization.clone(),
+                context: LeadContext {
+                    category: Some(scope_category.clone()),
+                    subcategory: (!scope_subcategory.is_empty()).then(|| scope_subcategory.clone()),
+                    regione: (!scope_regione.is_empty()).then(|| scope_regione.clone()),
+                    organization: row.organization,
+                    comune: row.comune,
+                    provincia: row.provincia,
+                    ..LeadContext::default()
+                },
+            });
+        }
+    }
+    Ok(seeds)
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -825,14 +1491,21 @@ fn pending_seeds(
     let mut statement = db
         .prepare(
             "SELECT s.url, s.name, s.category, s.subcategory, s.comune, s.provincia, s.regione,
-                    s.address, s.postal_code, s.official_code, s.host
+                    s.address, s.postal_code, s.official_code, s.host_key
              FROM search_seeds s
-             WHERE s.url IS NOT NULL AND s.status='pending' AND (?1 IS NULL OR s.list_name=?1)
+             WHERE s.url IS NOT NULL AND s.status='pending'
+               AND (?1 IS NULL OR EXISTS (
+                   SELECT 1 FROM search_seed_origins o
+                   WHERE o.seed_id=s.id AND o.list_name=?1))
                AND (?4 IS NULL OR s.category=?4) AND (?5 IS NULL OR s.subcategory=?5)
                AND (?6 IS NULL OR s.regione=?6)
-               AND NOT EXISTS (SELECT 1 FROM search_seeds d WHERE d.host=s.host
-                               AND d.status<>'pending' AND d.crawled_at>?2)
-             ORDER BY s.created_at, s.rowid LIMIT ?3",
+               AND (s.host_key IS NULL OR NOT EXISTS (
+                   SELECT 1 FROM search_seeds d WHERE d.host_key=s.host_key
+                     AND d.id<>s.id AND d.status<>'pending' AND d.crawled_at>?2))
+             ORDER BY s.priority DESC,
+                      (s.lead_count + 1.0) / (s.credits_used + 1.0) DESC,
+                      s.created_at, s.rowid
+             LIMIT ?3",
         )
         .map_err(|error| error.to_string())?;
     let rows = statement
@@ -898,11 +1571,15 @@ fn reopen_shallow_hosts(
     db.execute(
         "UPDATE search_seeds SET status='pending', error=NULL
          WHERE status='crawled' AND max_pages>0 AND max_pages<?1
-           AND host IN (
-               SELECT host FROM search_seeds
-               WHERE status='crawled' AND max_pages>0 AND max_pages<?1 AND host IS NOT NULL
-                 AND (?2 IS NULL OR list_name=?2) AND (?3 IS NULL OR category=?3)
-                 AND (?4 IS NULL OR subcategory=?4) AND (?5 IS NULL OR regione=?5)
+           AND host_key IN (
+               SELECT s.host_key FROM search_seeds s
+               WHERE s.status='crawled' AND s.max_pages>0 AND s.max_pages<?1
+                 AND s.host_key IS NOT NULL
+                 AND (?2 IS NULL OR EXISTS (
+                     SELECT 1 FROM search_seed_origins o
+                     WHERE o.seed_id=s.id AND o.list_name=?2))
+                 AND (?3 IS NULL OR s.category=?3)
+                 AND (?4 IS NULL OR s.subcategory=?4) AND (?5 IS NULL OR s.regione=?5)
            )",
         params![
             max_pages,
@@ -1727,13 +2404,20 @@ pub(crate) async fn delete_seed_list(
     list_name: String,
 ) -> Result<(), String> {
     crate::database::blocking(move || {
-        open_db(&app)?
-            .execute(
-                "DELETE FROM search_seeds WHERE list_name=?1",
-                params![list_name],
-            )
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        let db = open_db(&app)?;
+        db.execute(
+            "DELETE FROM search_seed_origins WHERE list_name=?1",
+            params![list_name],
+        )
+        .map_err(|error| error.to_string())?;
+        db.execute(
+            "DELETE FROM search_seeds WHERE NOT EXISTS (
+                SELECT 1 FROM search_seed_origins o WHERE o.seed_id=search_seeds.id
+             )",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
     })
     .await
 }
@@ -1762,23 +2446,40 @@ pub(crate) async fn add_contact_seeds(
             regione.as_deref(),
             limit.clamp(1, 5_000),
         )?;
-        let scope = [
-            subcategory.as_deref(),
-            category.as_deref(),
-            regione.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(", ");
-        let list = if scope.is_empty() {
-            "Contatti: tutti".to_owned()
-        } else {
-            format!("Contatti: {scope}")
-        };
-        insert_seeds(&db, &list, &seeds, &chrono::Utc::now().to_rfc3339())
+        insert_contact_seed_lists(&db, seeds, &chrono::Utc::now().to_rfc3339())
     })
     .await
+}
+
+fn insert_contact_seed_lists(
+    db: &Connection,
+    seeds: Vec<SeedRow>,
+    now: &str,
+) -> Result<usize, String> {
+    let mut lists: BTreeMap<String, Vec<SeedRow>> = BTreeMap::new();
+    for seed in seeds {
+        let label = seed
+            .context
+            .subcategory
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                seed.context
+                    .category
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .unwrap_or("contatti");
+        lists
+            .entry(format!("Base: {label}"))
+            .or_default()
+            .push(seed);
+    }
+    let mut inserted = 0;
+    for (list_name, list_seeds) in lists {
+        inserted += insert_seeds(db, &list_name, &list_seeds, now)?;
+    }
+    Ok(inserted)
 }
 
 #[tauri::command]
@@ -2246,7 +2947,14 @@ fn directory_leads_from_csv(
     now: &str,
 ) -> Result<Vec<LeadAccumulator>, String> {
     const PLACEHOLDERS: [&str; 4] = ["no@avis.it", "no@mail.it", "no@email.it", "no.avis.it"];
+    let first_line = text.lines().next().unwrap_or("");
+    let delimiter = if first_line.matches(';').count() > first_line.matches(',').count() {
+        b';'
+    } else {
+        b','
+    };
     let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
         .flexible(true)
         .trim(csv::Trim::All)
         .from_reader(text.as_bytes());
@@ -2255,23 +2963,37 @@ fn directory_leads_from_csv(
         .map_err(|error| format!("Intestazioni dell'elenco non valide: {error}"))?
         .clone();
     let column = |names: &[&str]| {
-        names.iter().find_map(|name| {
-            headers
-                .iter()
-                .position(|header| header.trim().eq_ignore_ascii_case(name))
-        })
+        names
+            .iter()
+            .find_map(|name| {
+                headers
+                    .iter()
+                    .position(|header| header.trim().eq_ignore_ascii_case(name))
+            })
+            .or_else(|| {
+                names.iter().find_map(|name| {
+                    let prefix = name.to_ascii_lowercase();
+                    headers
+                        .iter()
+                        .position(|header| header.trim().to_ascii_lowercase().starts_with(&prefix))
+                })
+            })
     };
     let name_col = column(&["name", "nome", "denominazione"])
         .ok_or_else(|| "L'elenco non ha una colonna nome".to_owned())?;
     let address_col = column(&["Indirizzo", "address"]);
-    let city_col = column(&["Localita", "località", "comune"])
+    let city_col = column(&["Localita", "località", "città", "citta", "comune"])
         .ok_or_else(|| "L'elenco non ha una colonna località".to_owned())?;
-    let province_col = column(&["Provincia (sigla)", "provincia", "sigla"]);
+    let province_col = column(&["Provincia (sigla)", "provincia", "sigla", "prov"]);
     let cap_col = column(&["CAP", "cap"]);
     let country_col = column(&["Nazione", "paese", "country"]);
     let website_col = column(&["url", "sito", "website"]);
     let email_col = column(&["email", "e-mail", "mail"])
         .ok_or_else(|| "L'elenco non ha una colonna email".to_owned())?;
+    let pec_col = column(&["pec", "posta certificata"]);
+    let mail_columns = std::iter::once((email_col, false))
+        .chain(pec_col.map(|index| (index, true)))
+        .collect::<Vec<_>>();
     let mut leads = Vec::new();
     let mut seen = HashSet::new();
     for record in reader.records().flatten() {
@@ -2281,18 +3003,6 @@ fn directory_leads_from_csv(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
         };
-        let Some(raw_email) = get(Some(email_col)) else {
-            continue;
-        };
-        let email = crate::parsing::clean_email(raw_email);
-        let lower = email.to_ascii_lowercase();
-        if !crate::parsing::is_valid_email_syntax(&email) || PLACEHOLDERS.contains(&lower.as_str())
-        {
-            continue;
-        }
-        if !seen.insert(crate::parsing::email_comparison_key(&email)) {
-            continue;
-        }
         let city = get(Some(city_col)).unwrap_or("");
         let province = get(province_col).unwrap_or("");
         let (comune, provincia, regione) = geography.resolve(city, province, "");
@@ -2312,15 +3022,30 @@ fn directory_leads_from_csv(
             paese: Some(paese),
             ..LeadContext::default()
         };
-        leads.push(LeadAccumulator::from_source(
-            email.clone(),
-            crate::parsing::is_pec_email(&email),
-            data_url,
-            now,
-            None,
-            None,
-            context,
-        ));
+        for (mail_col, from_pec) in &mail_columns {
+            let Some(raw_email) = get(Some(*mail_col)) else {
+                continue;
+            };
+            let email = crate::parsing::clean_email(raw_email);
+            let lower = email.to_ascii_lowercase();
+            if !crate::parsing::is_valid_email_syntax(&email)
+                || PLACEHOLDERS.contains(&lower.as_str())
+            {
+                continue;
+            }
+            if !seen.insert(crate::parsing::email_comparison_key(&email)) {
+                continue;
+            }
+            leads.push(LeadAccumulator::from_source(
+                email.clone(),
+                *from_pec || crate::parsing::is_pec_email(&email),
+                data_url,
+                now,
+                None,
+                None,
+                context.clone(),
+            ));
+        }
     }
     Ok(leads)
 }
@@ -2338,10 +3063,12 @@ pub(crate) async fn find_seed_sites(
         let db = open_db(&read_app)?;
         let mut statement = db
             .prepare(
-                "SELECT id, name, coalesce(comune,'') FROM search_seeds
-                 WHERE url IS NULL AND status='pending' AND name IS NOT NULL
-                   AND (?1 IS NULL OR list_name=?1)
-                 ORDER BY created_at, rowid LIMIT ?2",
+                "SELECT s.id, s.name, coalesce(s.comune,'') FROM search_seeds s
+                 WHERE s.url IS NULL AND s.status='pending' AND s.name IS NOT NULL
+                   AND (?1 IS NULL OR EXISTS (
+                       SELECT 1 FROM search_seed_origins o
+                       WHERE o.seed_id=s.id AND o.list_name=?1))
+                 ORDER BY s.priority DESC, s.created_at, s.rowid LIMIT ?2",
             )
             .map_err(|error| error.to_string())?;
         statement
@@ -2561,7 +3288,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(find("Cultura", "Biblioteca").contacts, 1);
-        assert!(find("Cultura", "Biblioteca").catalog_lists >= 2);
+        assert!(find("Cultura", "Biblioteca").catalog_lists >= 1);
         assert_eq!(find("Istruzione", "Altro ente formativo").contacts, 1);
         assert!(find("Istruzione", "Altro ente formativo").generic);
         assert!(!find("Istruzione", "Primaria").generic);
@@ -2664,6 +3391,88 @@ mod tests {
     }
 
     #[test]
+    fn directory_csv_reads_semicolon_lists_and_pec() {
+        let db = crate::test_support::migrated_db();
+        let geography = Geography::load(&db).unwrap();
+        let csv = "\"Denominazione\";\"Natura giuridica\";\"Indirizzo sede legale\";\"Comune sede legale\";\"CAP sede legale\";\"Provincia sede legale\";\"Email\";\"PEC\";\"Sito web\"\n\
+            \"Associazione Esempio\";\"Associazione\";\"Via Roma\";\"Milano\";\"20133\";\"MI\";\"info@associazione.test\";\"associazione@pec.test\";\"www.associazione.test\"\n\
+            \"Solo PEC\";\"Associazione\";\"Via Roma\";\"Milano\";\"20133\";\"MI\";\"\";\"sola@pec.test\";\"\"";
+        let leads = directory_leads_from_csv(
+            csv,
+            "Associazioni",
+            "Associazione generica",
+            "https://dati.comune.milano.it/associazioni.csv",
+            &geography,
+            "2026-12-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(leads.len(), 3, "{leads:?}");
+        let email = leads
+            .iter()
+            .find(|lead| lead.email() == "info@associazione.test")
+            .unwrap();
+        assert!(!email.is_pec());
+        assert_eq!(email.context.comune.as_deref(), Some("Milano"));
+        assert_eq!(email.context.provincia.as_deref(), Some("Milano"));
+        assert_eq!(email.context.regione.as_deref(), Some("Lombardia"));
+        assert_eq!(
+            email.context.organization.as_deref(),
+            Some("Associazione Esempio")
+        );
+        assert_eq!(
+            email.context.website.as_deref(),
+            Some("www.associazione.test")
+        );
+        assert!(
+            leads
+                .iter()
+                .find(|lead| lead.email() == "associazione@pec.test")
+                .unwrap()
+                .is_pec()
+        );
+        assert!(
+            leads
+                .iter()
+                .find(|lead| lead.email() == "sola@pec.test")
+                .unwrap()
+                .is_pec()
+        );
+    }
+
+    #[test]
+    fn directory_csv_reads_anpas_headers() {
+        let db = crate::test_support::migrated_db();
+        let geography = Geography::load(&db).unwrap();
+        let csv = "ID Associazione,Indirizzo con città,Denominazione,Indirizzo,CAP,Città,Prov,Regione,Telefono,PEC,Email,URL\n\
+            1,\"PIAZZA ROMA, 1, Acqui Terme, AL\",PUBBLICA ASSISTENZA ESEMPIO,\"PIAZZA ROMA, 1\",15011,Acqui Terme,AL,Piemonte,0144/1,esempio@pec.test,esempio@email.test,";
+        let leads = directory_leads_from_csv(
+            csv,
+            "Associazioni",
+            "Volontariato / solidarietà",
+            "https://docs.google.com/spreadsheets/anpas.csv",
+            &geography,
+            "2026-12-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(leads.len(), 2, "{leads:?}");
+        let email = leads
+            .iter()
+            .find(|lead| lead.email() == "esempio@email.test")
+            .unwrap();
+        assert!(!email.is_pec());
+        assert_eq!(email.context.comune.as_deref(), Some("Acqui Terme"));
+        assert_eq!(email.context.provincia.as_deref(), Some("Alessandria"));
+        assert_eq!(email.context.regione.as_deref(), Some("Piemonte"));
+        assert!(
+            leads
+                .iter()
+                .find(|lead| lead.email() == "esempio@pec.test")
+                .unwrap()
+                .is_pec()
+        );
+    }
+
+    #[test]
     #[ignore = "manual check against the live AVIS CSV: set AVIS_CSV to its path"]
     fn live_avis_csv_parses_the_national_list() {
         let path = std::env::var("AVIS_CSV").expect("AVIS_CSV path");
@@ -2760,7 +3569,7 @@ mod tests {
         };
         assert_eq!(
             find(&subcategory_coverage(&db, None).unwrap()),
-            Some((2, 1, 1, 14))
+            Some((2, 1, 1, 7))
         );
         assert_eq!(
             find(&subcategory_coverage(&db, Some("Veneto")).unwrap()),
@@ -3429,5 +4238,424 @@ mod tests {
             "diocesi.example.test",
             "www.parrocchia.example.test"
         ));
+    }
+
+    #[test]
+    fn lead_crawl_seed_hosts_dedupe_globally_and_keep_list_origins() {
+        let db = crate::test_support::migrated_db();
+        let now = "2026-12-01T10:00:00Z";
+        assert_eq!(
+            insert_seeds(
+                &db,
+                "Lista A",
+                &[SeedRow {
+                    url: Some("https://www.doppio.example.test".to_owned()),
+                    name: Some("Ente A".to_owned()),
+                    context: LeadContext::default(),
+                }],
+                now,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            insert_seeds(
+                &db,
+                "Lista B",
+                &[SeedRow {
+                    url: Some("http://doppio.example.test/contatti#team".to_owned()),
+                    name: Some("Ente B".to_owned()),
+                    context: LeadContext {
+                        category: Some("Istruzione".to_owned()),
+                        subcategory: Some("Infanzia".to_owned()),
+                        regione: Some("Lombardia".to_owned()),
+                        ..LeadContext::default()
+                    },
+                }],
+                now,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            insert_seeds(
+                &db,
+                "Lista A",
+                &[SeedRow {
+                    url: Some("https://www.doppio.example.test/".to_owned()),
+                    name: None,
+                    context: LeadContext::default(),
+                }],
+                now,
+            )
+            .unwrap(),
+            0
+        );
+        let (id, host_key, category, subcategory, regione, priority): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        ) = db
+            .query_row(
+                "SELECT id, host_key, category, subcategory, regione, priority
+                 FROM search_seeds WHERE host_key='doppio.example.test'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(host_key.as_deref(), Some("doppio.example.test"));
+        assert_eq!(category.as_deref(), Some("Istruzione"));
+        assert_eq!(subcategory.as_deref(), Some("Infanzia"));
+        assert_eq!(regione.as_deref(), Some("Lombardia"));
+        assert!(priority > 0);
+        let origins: Vec<String> = db
+            .prepare(
+                "SELECT list_name FROM search_seed_origins WHERE seed_id=?1 ORDER BY list_name",
+            )
+            .unwrap()
+            .query_map([&id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(origins, ["Lista A", "Lista B"]);
+        let lists = seed_lists(&db).unwrap();
+        for name in ["Lista A", "Lista B"] {
+            let list = lists.iter().find(|list| list.list_name == name).unwrap();
+            assert_eq!(list.total, 1);
+            assert_eq!(list.pending, 1);
+            assert_eq!(list.category.as_deref(), Some("Istruzione"));
+            assert_eq!(list.subcategory.as_deref(), Some("Infanzia"));
+        }
+        for name in ["Lista A", "Lista B"] {
+            let pending = pending_seeds(
+                &db,
+                SeedFilter {
+                    list_name: Some(name),
+                    ..SeedFilter::default()
+                },
+                10,
+                now,
+            )
+            .unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(
+                pending[0].url.as_deref(),
+                Some("https://www.doppio.example.test")
+            );
+        }
+    }
+
+    #[test]
+    fn lead_crawl_migration_merges_duplicate_hosts_and_preserves_origins() {
+        let db = crate::test_support::migrated_db();
+        db.execute("DROP INDEX idx_search_seeds_host_key", [])
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO search_seeds(id,list_name,url,host,status,lead_count,credits_used,
+                created_at,max_pages,crawled_at)
+             VALUES('a','Lista A','https://www.sito.example.test','www.sito.example.test',
+                'pending',2,3,'2026-01-01T00:00:00Z',1,NULL);
+             INSERT INTO search_seeds(id,list_name,url,host,status,lead_count,credits_used,
+                created_at,max_pages,crawled_at)
+             VALUES('b','Lista B','https://sito.example.test/contatti','sito.example.test',
+                'crawled',5,4,'2026-01-03T00:00:00Z',4,'2026-01-02T00:00:00Z');
+             INSERT INTO search_seeds(id,list_name,url,host,status,lead_count,credits_used,
+                created_at,max_pages,crawled_at)
+             VALUES('c','Lista C','https://www.sito.example.test/chi-siamo','WWW.SITO.EXAMPLE.TEST',
+                'verifica',1,2,'2026-01-04T00:00:00Z',2,NULL);
+             INSERT INTO search_seeds(id,list_name,url,host,name,status,lead_count,credits_used,
+                created_at,max_pages,crawled_at)
+             VALUES('d','Lista Nomi',NULL,NULL,'Ente senza sito','pending',0,0,
+                '2026-01-05T00:00:00Z',3,NULL);",
+        )
+        .unwrap();
+        migrate_search_seed_origins(&db).unwrap();
+        let rows: Vec<(String, String, Option<String>, i64, i64, i64)> = db
+            .prepare(
+                "SELECT id, status, host_key, lead_count, credits_used, max_pages
+                 FROM search_seeds ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "b".to_owned(),
+                    "crawled".to_owned(),
+                    Some("sito.example.test".to_owned()),
+                    5,
+                    9,
+                    4
+                ),
+                ("d".to_owned(), "pending".to_owned(), None, 0, 0, 3),
+            ]
+        );
+        let origins: Vec<(String, String)> = db
+            .prepare(
+                "SELECT seed_id, list_name FROM search_seed_origins ORDER BY seed_id, list_name",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            origins,
+            [
+                ("b".to_owned(), "Lista A".to_owned()),
+                ("b".to_owned(), "Lista B".to_owned()),
+                ("b".to_owned(), "Lista C".to_owned()),
+                ("d".to_owned(), "Lista Nomi".to_owned()),
+            ]
+        );
+        let unique_index: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type='index' AND name='idx_search_seeds_host_key'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unique_index, 1);
+    }
+
+    #[test]
+    fn lead_crawl_pending_seeds_follow_priority_and_yield() {
+        let db = crate::test_support::migrated_db();
+        let now = "2026-12-01T10:00:00Z";
+        db.execute(
+            "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,
+                validation_notes,source_file,category,subcategory,contact_kind,paese,
+                classification_method,classification_confidence,classification_evidence,
+                needs_review,regione)
+             VALUES('c1','x@example.test','x','example.test','test','valid','[]','x',
+                'Ricca','X','non_determinato','Italia','source',1,'[]',0,'Lombardia')",
+            [],
+        )
+        .unwrap();
+        let seed = |url: &str, category: &str, subcategory: &str| SeedRow {
+            url: Some(url.to_owned()),
+            name: None,
+            context: LeadContext {
+                category: Some(category.to_owned()),
+                subcategory: Some(subcategory.to_owned()),
+                ..LeadContext::default()
+            },
+        };
+        insert_seeds(
+            &db,
+            "Ricca",
+            &[seed("https://ricca.example.test", "Ricca", "X")],
+            now,
+        )
+        .unwrap();
+        insert_seeds(
+            &db,
+            "Scarsa",
+            &[
+                seed("https://lenta.example.test", "Scarsa", "Y"),
+                seed("https://veloce.example.test", "Scarsa", "Y"),
+            ],
+            now,
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE search_seeds SET lead_count=1, credits_used=10
+             WHERE host_key='lenta.example.test'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE search_seeds SET lead_count=8, credits_used=2
+             WHERE host_key='veloce.example.test'",
+            [],
+        )
+        .unwrap();
+        let urls: Vec<String> = pending_seeds(&db, SeedFilter::default(), 10, now)
+            .unwrap()
+            .into_iter()
+            .filter_map(|seed| seed.url)
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://veloce.example.test",
+                "https://lenta.example.test",
+                "https://ricca.example.test",
+            ]
+        );
+    }
+
+    #[test]
+    fn lead_crawl_contact_seeds_rank_scarce_scopes_and_skip_queued_hosts() {
+        let db = crate::test_support::migrated_db();
+        let add = |email: &str, category: &str, subcategory: &str, organization: &str| {
+            let (local, domain, tld) = crate::parsing::email_parts(email);
+            db.execute(
+                "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,
+                    validation_notes,source_file,category,subcategory,paese,comune,regione,
+                    email_comparison_key,is_pec,organization_name)
+                 VALUES(?1,?2,?3,?4,?5,'valid','[]','test.csv',?6,?7,'Italia','Bergamo',
+                        'Lombardia',?2,0,?8)",
+                params![
+                    uuid::Uuid::new_v4().to_string(),
+                    email,
+                    local,
+                    domain,
+                    tld,
+                    category,
+                    subcategory,
+                    organization
+                ],
+            )
+            .unwrap();
+        };
+        add(
+            "info@scarso.example.test",
+            "Enti religiosi",
+            "Parrocchia",
+            "Parrocchia Scarso",
+        );
+        for index in 0..5 {
+            add(
+                &format!("info{index}@ricco.example.test"),
+                "Associazioni",
+                "AVIS",
+                "AVIS Ricco",
+            );
+        }
+        let urls = |limit: usize| -> Vec<String> {
+            contact_seeds(&db, None, None, None, limit)
+                .unwrap()
+                .into_iter()
+                .filter_map(|seed| seed.url)
+                .collect()
+        };
+        assert_eq!(urls(1), ["https://scarso.example.test"]);
+        assert_eq!(
+            urls(10),
+            ["https://scarso.example.test", "https://ricco.example.test"]
+        );
+        insert_seeds(
+            &db,
+            "Base: Parrocchia",
+            &[SeedRow {
+                url: Some("https://scarso.example.test".to_owned()),
+                name: None,
+                context: LeadContext::default(),
+            }],
+            "2026-12-01T10:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(urls(10), ["https://ricco.example.test"]);
+    }
+
+    #[test]
+    fn lead_crawl_contact_seed_lists_are_homogeneous() {
+        let db = crate::test_support::migrated_db();
+        let seed = |url: &str, subcategory: &str| SeedRow {
+            url: Some(url.to_owned()),
+            name: None,
+            context: LeadContext {
+                category: Some("Associazioni".to_owned()),
+                subcategory: Some(subcategory.to_owned()),
+                ..LeadContext::default()
+            },
+        };
+        let now = "2026-12-01T10:00:00Z";
+        assert_eq!(
+            insert_contact_seed_lists(
+                &db,
+                vec![
+                    seed("https://a.example.test", "AVIS"),
+                    seed("https://b.example.test", "AVIS"),
+                    seed("https://c.example.test", "CAI"),
+                ],
+                now,
+            )
+            .unwrap(),
+            3
+        );
+        let lists = seed_lists(&db).unwrap();
+        let avis = lists
+            .iter()
+            .find(|list| list.list_name == "Base: AVIS")
+            .unwrap();
+        assert_eq!((avis.total, avis.subcategory.as_deref()), (2, Some("AVIS")));
+        let cai = lists
+            .iter()
+            .find(|list| list.list_name == "Base: CAI")
+            .unwrap();
+        assert_eq!((cai.total, cai.subcategory.as_deref()), (1, Some("CAI")));
+    }
+
+    #[test]
+    fn lead_crawl_url_less_entities_have_a_separate_queue() {
+        let db = crate::test_support::migrated_db();
+        let now = "2026-12-01T10:00:00Z";
+        insert_seeds(
+            &db,
+            "Con sito",
+            &[SeedRow {
+                url: Some("https://sito.example.test".to_owned()),
+                ..SeedRow::default()
+            }],
+            now,
+        )
+        .unwrap();
+        insert_seeds(
+            &db,
+            "Senza sito",
+            &[SeedRow {
+                name: Some("Ente da cercare".to_owned()),
+                ..SeedRow::default()
+            }],
+            now,
+        )
+        .unwrap();
+        let lists = seed_lists(&db).unwrap();
+        let with_site = lists
+            .iter()
+            .find(|list| list.list_name == "Con sito")
+            .unwrap();
+        assert_eq!((with_site.pending, with_site.without_site), (1, 0));
+        let without_site = lists
+            .iter()
+            .find(|list| list.list_name == "Senza sito")
+            .unwrap();
+        assert_eq!((without_site.pending, without_site.without_site), (0, 1));
+        let totals = source_totals_for(&db).unwrap();
+        assert_eq!((totals.sites, totals.pending), (1, 1));
+        assert_eq!(
+            pending_seeds(&db, SeedFilter::default(), 10, now)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

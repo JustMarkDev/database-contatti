@@ -2924,12 +2924,33 @@
   margin-left: auto;
 }
 .email-code-editor {
+  width: 100%;
+  min-width: 0;
   overflow: auto;
   max-height: min(68vh, 720px);
   border: 1px solid var(--border-soft);
   border-radius: 8px;
   background: var(--field);
   color: var(--text);
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.email-code-editor::-webkit-scrollbar {
+  display: block;
+  width: 8px;
+  height: 8px;
+}
+.email-code-editor::-webkit-scrollbar-track {
+  background: transparent;
+}
+.email-code-editor::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+.email-code-surface {
+  width: max-content;
+  min-width: 100%;
+  overflow: visible !important;
 }
 .email-code-pre,
 .email-code-textarea {
@@ -2937,6 +2958,9 @@
   font-size: 12px !important;
   line-height: 1.6 !important;
   tab-size: 2;
+  white-space: pre !important;
+  word-break: normal !important;
+  overflow-wrap: normal !important;
 }
 .email-code-pre {
   background: transparent;

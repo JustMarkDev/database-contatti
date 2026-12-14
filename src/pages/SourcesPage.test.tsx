@@ -5,6 +5,7 @@ import type { LeadDirectory } from "../types";
 import { SourcesPage } from "./SourcesPage";
 
 const {
+  addContactSeeds,
   exploreDirectory,
   exploreSeeds,
   findSeedSites,
@@ -16,6 +17,7 @@ const {
   confirmDialog,
   toastSuccess,
 } = vi.hoisted(() => ({
+  addContactSeeds: vi.fn(),
   exploreDirectory: vi.fn(),
   exploreSeeds: vi.fn(),
   findSeedSites: vi.fn(),
@@ -29,6 +31,7 @@ const {
 }));
 
 vi.mock("../api/search", () => ({
+  addContactSeeds,
   exploreDirectory,
   exploreSeeds,
   findSeedSites,
@@ -92,6 +95,7 @@ beforeEach(() => {
       failed: 1,
       without_site: 3,
       to_verify: 0,
+      priority: 90000,
       category: "Associazioni",
       subcategory: "CAI",
     },
@@ -103,6 +107,7 @@ beforeEach(() => {
       failed: 0,
       without_site: 2,
       to_verify: 0,
+      priority: 99000,
       category: "Pubblica amministrazione",
       subcategory: "Comune",
     },
@@ -133,6 +138,7 @@ beforeEach(() => {
     errors: [],
   });
   findSeedSites.mockResolvedValue(3);
+  addContactSeeds.mockResolvedValue(4);
   confirmDialog.mockResolvedValue(true);
 });
 
@@ -170,6 +176,47 @@ describe("SourcesPage", () => {
     );
   });
 
+  it("offers direct contact import only for dataset lists", async () => {
+    await renderPage();
+    expect(
+      screen.getByRole("button", { name: "Aggiungi contatti da AVIS: tutte le sedi in Italia" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Aggiungi contatti da Caritas diocesane" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Fonte per l'assistente")).toBeVisible();
+    await userEvent.click(screen.getByLabelText("Mostra elenchi già usati"));
+    expect(
+      screen.queryByRole("button", { name: "Aggiungi contatti da CAI: sezioni e sottosezioni" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("sorts dataset lists first and then alphabetically", async () => {
+    listLeadDirectories.mockResolvedValue([
+      ...directories,
+      {
+        id: "dir-zeta",
+        name: "Zeta: elenco CSV",
+        publisher: "Zeta",
+        landing_url: "https://zeta.test/",
+        data_url: "https://zeta.test/lista.csv",
+        category: "Associazioni",
+        subcategory: "AVIS",
+        note: "Elenco diretto.",
+      },
+    ]);
+    const { container } = render(<SourcesPage active={true} />);
+    await screen.findByText("AVIS: tutte le sedi in Italia");
+    const titles = Array.from(container.querySelectorAll(".source-row strong")).map((node) =>
+      node.textContent?.trim(),
+    );
+    expect(titles).toEqual([
+      "AVIS: tutte le sedi in Italia",
+      "Zeta: elenco CSV",
+      "Caritas diocesane",
+    ]);
+  });
+
   it("filters the lists by text and category", async () => {
     await renderPage();
     await userEvent.type(screen.getByLabelText("Cerca un elenco"), "caritas");
@@ -181,10 +228,15 @@ describe("SourcesPage", () => {
     expect(screen.queryByText("Caritas diocesane")).not.toBeInTheDocument();
   });
 
-  it("reads the queued sites and finds missing sites", async () => {
+  it("reads the queued sites and finds missing sites in separate sections", async () => {
     await renderPage();
     await userEvent.click(screen.getByRole("tab", { name: /Siti in coda/ }));
-    expect(screen.getByText("Base: Comune")).toBeInTheDocument();
+    expect(screen.getAllByText("Base: Comune")).toHaveLength(2);
+    expect(screen.getByText("Enti senza sito da cercare · 2")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Leggi i siti in coda" }));
+    await waitFor(() =>
+      expect(exploreSeeds).toHaveBeenCalledWith(expect.objectContaining({ listName: null })),
+    );
     await userEvent.click(screen.getByRole("button", { name: "Leggi" }));
     await waitFor(() =>
       expect(exploreSeeds).toHaveBeenCalledWith(
@@ -193,6 +245,9 @@ describe("SourcesPage", () => {
     );
     await userEvent.click(screen.getByRole("button", { name: "Trova i siti" }));
     await waitFor(() => expect(findSeedSites).toHaveBeenCalledWith("Base: Comune", 200));
+    await userEvent.click(screen.getByRole("button", { name: "Aggiungi dai contatti" }));
+    await waitFor(() => expect(addContactSeeds).toHaveBeenCalledWith(null, null, null, 500));
+    expect(toastSuccess).toHaveBeenCalledWith("4 siti aggiunti alla coda");
   });
 
   it("has no coverage, manual site or discovery tool sections", async () => {

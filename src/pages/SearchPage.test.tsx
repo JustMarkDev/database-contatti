@@ -155,6 +155,7 @@ function defaultInvoke(command: string): Promise<unknown> {
           crawled: 0,
           failed: 0,
           without_site: 0,
+          priority: 0,
           to_verify: 0,
           category: "Associazioni",
           subcategory: "CAI",

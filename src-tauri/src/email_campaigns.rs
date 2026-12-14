@@ -2276,10 +2276,23 @@ static SELF_CLOSING_VOID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLoc
     regex::Regex::new(r"(?i)<(br|hr|img)\b([^>]*?)\s*/>").expect("regex")
 });
 
+fn oxfmt_email_config() -> Option<&'static std::path::Path> {
+    static CONFIG: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+        let path = std::env::temp_dir().join("database-contatti-oxfmt-email.json");
+        std::fs::write(&path, r#"{"printWidth":320}"#).ok()?;
+        Some(path)
+    });
+    CONFIG.as_deref()
+}
+
 pub(crate) fn format_html_with_oxfmt(html: &str) -> Option<String> {
     let binary = oxfmt_binary()?;
-    let mut child = Command::new(binary)
-        .arg("--stdin-filepath=email.html")
+    let mut command = Command::new(binary);
+    command.arg("--stdin-filepath=email.html");
+    if let Some(config) = oxfmt_email_config() {
+        command.arg("--config").arg(config);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4788,6 +4801,15 @@ mod tests {
         {
             assert!(formatted.contains('\n'));
             assert!(!formatted.contains("<br />"));
+        }
+        if let Some(formatted) = format_html_with_oxfmt(
+            r#"<section style="background-color:#eef2ff;padding:24px;border-radius:12px;border-color:#334455;border-style:solid;border-width:2px"><p>Testo</p></section>"#,
+        ) {
+            assert!(
+                formatted
+                    .lines()
+                    .any(|line| line.starts_with("<section style=") && line.ends_with('>'))
+            );
         }
     }
 

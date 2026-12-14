@@ -212,6 +212,7 @@ export type SeedListView = {
   failed: number;
   without_site: number;
   to_verify: number;
+  priority: number;
   category: string | null;
   subcategory: string | null;
 };

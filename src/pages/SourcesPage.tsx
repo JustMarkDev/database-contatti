@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
+  addContactSeeds,
   exploreDirectory,
   exploreSeeds,
   findSeedSites,
@@ -30,6 +31,7 @@ import type {
 
 const MANUAL_LIST = "Siti aggiunti";
 const MAX_SITES_TO_FIND = 200;
+const MAX_GAP_SEEDS = 500;
 
 type Props = {
   active: boolean;
@@ -157,19 +159,33 @@ export function SourcesPage({ active, embedded = false }: Props) {
     (left, right) => left.localeCompare(right),
   );
   const normalizedQuery = sourceQuery.trim().toLowerCase();
-  const filteredLists = availableLists.filter((entry) => {
-    if (sourceCategory && entry.category !== sourceCategory) return false;
-    if (!normalizedQuery) return true;
-    return [entry.name, entry.publisher, entry.category, entry.subcategory, entry.note]
-      .join(" ")
-      .toLowerCase()
-      .includes(normalizedQuery);
-  });
+  const filteredLists = availableLists
+    .filter((entry) => {
+      if (sourceCategory && entry.category !== sourceCategory) return false;
+      if (!normalizedQuery) return true;
+      return [entry.name, entry.publisher, entry.category, entry.subcategory, entry.note]
+        .join(" ")
+        .toLowerCase()
+        .includes(normalizedQuery);
+    })
+    .sort((left, right) => {
+      const direct = Number(Boolean(right.data_url)) - Number(Boolean(left.data_url));
+      return direct || left.name.localeCompare(right.name, "it");
+    });
   const catalogNames = new Set((directories ?? []).map((entry) => entry.name));
   const queuedSeedLists = seedLists
     .filter((row) => row.list_name !== MANUAL_LIST && !catalogNames.has(row.list_name))
-    .sort((left, right) => right.total - left.total);
-  const visibleQueued = showAllQueued ? queuedSeedLists : queuedSeedLists.slice(0, 8);
+    .sort(
+      (left, right) =>
+        right.priority - left.priority ||
+        right.total - left.total ||
+        left.list_name.localeCompare(right.list_name, "it"),
+    );
+  const siteQueues = queuedSeedLists.filter((row) => row.total > row.without_site);
+  const nameQueues = queuedSeedLists.filter((row) => row.without_site > 0);
+  const visibleSiteQueues = showAllQueued ? siteQueues : siteQueues.slice(0, 8);
+  const visibleNameQueues = showAllQueued ? nameQueues : nameQueues.slice(0, 8);
+  const withoutSiteTotal = nameQueues.reduce((sum, row) => sum + row.without_site, 0);
   const totalSites = totals?.sites ?? 0;
   const pendingSites = totals?.pending ?? 0;
 
@@ -229,6 +245,20 @@ export function SourcesPage({ active, embedded = false }: Props) {
         maxCredits,
       });
       return `${summary.lead_count.toLocaleString("it-IT")} indirizzi, ${summary.page_count.toLocaleString("it-IT")} pagine lette`;
+    });
+  }
+
+  async function addGapSeeds() {
+    const confirmed = await confirmDialog({
+      title: "Aggiungere siti dai contatti?",
+      description:
+        "L'app sceglie le categorie e le zone con meno copertura e mette in coda i siti non ancora presenti.",
+      actionLabel: "Aggiungi",
+    });
+    if (!confirmed) return;
+    void perform("Aggiungo siti dai contatti", async () => {
+      const added = await addContactSeeds(null, null, null, MAX_GAP_SEEDS);
+      return `${added.toLocaleString("it-IT")} siti aggiunti alla coda`;
     });
   }
 
@@ -340,15 +370,19 @@ export function SourcesPage({ active, embedded = false }: Props) {
                   description={entry.note}
                   meta={[wasUsed(entry) ? "Già usato" : "", coverageLabel(entry)]}
                   action={
-                    <Button
-                      type="button"
-                      size="sm"
-                      onClick={() => addContacts(entry)}
-                      disabled={busy !== null}
-                      aria-label={`Aggiungi contatti da ${entry.name}`}
-                    >
-                      Aggiungi contatti
-                    </Button>
+                    entry.data_url ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => addContacts(entry)}
+                        disabled={busy !== null}
+                        aria-label={`Aggiungi contatti da ${entry.name}`}
+                      >
+                        Aggiungi contatti
+                      </Button>
+                    ) : (
+                      <Badge variant="outline">Fonte per l'assistente</Badge>
+                    )
                   }
                 />
               ))
@@ -360,64 +394,62 @@ export function SourcesPage({ active, embedded = false }: Props) {
           <SectionCard
             title={`Siti in coda · ${pendingSites.toLocaleString("it-IT")} da leggere`}
             action={
-              <Button
-                type="button"
-                size="sm"
-                onClick={() => void readNewSites()}
-                disabled={busy !== null || pendingSites === 0}
-              >
-                Leggi i nuovi
-              </Button>
+              <div className="flex flex-wrap justify-end gap-1.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void addGapSeeds()}
+                  disabled={busy !== null}
+                >
+                  Aggiungi dai contatti
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void readNewSites()}
+                  disabled={busy !== null || pendingSites === 0}
+                >
+                  Leggi i siti in coda
+                </Button>
+              </div>
             }
           >
-            {queuedSeedLists.length === 0 ? (
+            {siteQueues.length === 0 ? (
               <p className="px-4 py-4 text-xs text-muted-foreground">
                 Nessun sito fuori dagli elenchi.
               </p>
             ) : (
               <>
-                {visibleQueued.map((list) => (
+                {visibleSiteQueues.map((list) => (
                   <SourceRow
                     key={list.list_name}
                     title={list.list_name}
                     meta={[
-                      `${list.total.toLocaleString("it-IT")} siti`,
+                      `${Math.max(0, list.total - list.without_site).toLocaleString("it-IT")} siti`,
                       `${list.pending.toLocaleString("it-IT")} da leggere`,
                       list.to_verify
                         ? `${list.to_verify.toLocaleString("it-IT")} da verificare`
                         : "",
                     ]}
                     action={
-                      <div className="flex flex-wrap justify-end gap-1.5">
-                        {list.without_site > 0 && (
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => void findSites(list)}
-                            disabled={busy !== null}
-                          >
-                            Trova i siti
-                          </Button>
-                        )}
-                        {list.pending > 0 ? (
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => void readSeedList(list)}
-                            disabled={busy !== null}
-                          >
-                            Leggi
-                          </Button>
-                        ) : (
-                          <Badge variant="outline">Letta</Badge>
-                        )}
-                      </div>
+                      list.pending > 0 ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void readSeedList(list)}
+                          disabled={busy !== null}
+                        >
+                          Leggi
+                        </Button>
+                      ) : (
+                        <Badge variant="outline">Letta</Badge>
+                      )
                     }
                   />
                 ))}
-                {queuedSeedLists.length > 8 && (
+                {siteQueues.length > 8 && (
                   <div className="px-4 py-3">
                     <Button
                       type="button"
@@ -427,7 +459,54 @@ export function SourcesPage({ active, embedded = false }: Props) {
                     >
                       {showAllQueued
                         ? "Mostra solo le prime"
-                        : `Mostra tutte (${queuedSeedLists.length})`}
+                        : `Mostra tutte (${siteQueues.length})`}
+                    </Button>
+                  </div>
+                )}
+              </>
+            )}
+          </SectionCard>
+
+          <SectionCard
+            title={`Enti senza sito da cercare · ${withoutSiteTotal.toLocaleString("it-IT")}`}
+          >
+            {nameQueues.length === 0 ? (
+              <p className="px-4 py-4 text-xs text-muted-foreground">Nessun ente da cercare.</p>
+            ) : (
+              <>
+                {visibleNameQueues.map((list) => (
+                  <SourceRow
+                    key={list.list_name}
+                    title={list.list_name}
+                    meta={[
+                      `${list.without_site.toLocaleString("it-IT")} da cercare`,
+                      list.category ?? "",
+                      list.subcategory ?? "",
+                    ]}
+                    action={
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void findSites(list)}
+                        disabled={busy !== null}
+                      >
+                        Trova i siti
+                      </Button>
+                    }
+                  />
+                ))}
+                {nameQueues.length > 8 && (
+                  <div className="px-4 py-3">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setShowAllQueued((value) => !value)}
+                    >
+                      {showAllQueued
+                        ? "Mostra solo i primi"
+                        : `Mostra tutti (${nameQueues.length})`}
                     </Button>
                   </div>
                 )}

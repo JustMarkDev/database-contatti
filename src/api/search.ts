@@ -145,6 +145,13 @@ export const setContextdevSettings = (settings: ContextDevSettings) =>
 export const findSeedSites = (listName: string | null, limit: number) =>
   invoke<number>("find_seed_sites", { listName, limit });
 
+export const addContactSeeds = (
+  category: string | null,
+  subcategory: string | null,
+  regione: string | null,
+  limit: number,
+) => invoke<number>("add_contact_seeds", { category, subcategory, regione, limit });
+
 export const addSeedUrls = (
   listName: string,
   urls: string[],

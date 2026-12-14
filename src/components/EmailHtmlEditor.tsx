@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import Editor from "react-simple-code-editor";
+import EditorModule from "react-simple-code-editor";
 import Prism from "prismjs";
 import "prismjs/components/prism-markup";
 import { formatEmailHtml } from "../api/email";
 import { Button } from "./ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
+
+const Editor =
+  (EditorModule as unknown as { default?: typeof EditorModule }).default ?? EditorModule;
 
 const HIGHLIGHT = (code: string) => Prism.highlight(code, Prism.languages.markup, "markup");
 
@@ -97,6 +100,7 @@ export function EmailHtmlEditor({
           highlight={HIGHLIGHT}
           padding={16}
           autoFocus
+          className="email-code-surface"
           textareaId="email-code-input"
           textareaClassName="email-code-textarea"
           preClassName="email-code-pre"

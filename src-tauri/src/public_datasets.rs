@@ -8,6 +8,7 @@ pub(crate) const MAX_DATASET_BYTES: usize = 96 * 1024 * 1024;
 
 const PA: &str = "Pubblica amministrazione";
 const ISTRUZIONE: &str = "Istruzione";
+const SANITA: &str = "Sanità";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -16,6 +17,7 @@ pub(crate) enum Dataset {
     MiurStatali,
     MiurParitarie,
     IccuBiblioteche,
+    Misericordie,
 }
 
 const INDICEPA_PAIRS: &[(&str, &str)] = &[
@@ -25,7 +27,12 @@ const INDICEPA_PAIRS: &[(&str, &str)] = &[
     (PA, "Provincia / Città metropolitana"),
     (PA, "Regione / Ente regionale"),
     (PA, "Ministero / Ente statale"),
+    (PA, "Altro ente pubblico"),
+    (PA, "Forze dell'ordine"),
     (ISTRUZIONE, "Università / alta formazione"),
+    (SANITA, "ASL / ASST / Distretto sanitario"),
+    (SANITA, "Ospedale / Azienda ospedaliera"),
+    (SANITA, "Altro ente sanitario"),
     (
         "Turismo e promozione territoriale",
         "Azienda di Promozione Turistica",
@@ -50,6 +57,7 @@ const MIUR_PARITARIE_PAIRS: &[(&str, &str)] = &[
 ];
 
 const ICCU_PAIRS: &[(&str, &str)] = &[("Cultura", "Biblioteca")];
+const MISERICORDIE_PAIRS: &[(&str, &str)] = &[("Associazioni", "Volontariato / solidarietà")];
 
 const MIUR_BASE: &str = "https://dati.istruzione.it/opendata/opendata/catalogo/elements1/";
 
@@ -60,6 +68,7 @@ impl Dataset {
             Self::MiurStatali => MIUR_STATALI_PAIRS,
             Self::MiurParitarie => MIUR_PARITARIE_PAIRS,
             Self::IccuBiblioteche => ICCU_PAIRS,
+            Self::Misericordie => MISERICORDIE_PAIRS,
         }
     }
 
@@ -67,7 +76,7 @@ impl Dataset {
         match self {
             Self::MiurStatali => Some("SCUANAGRAFESTAT"),
             Self::MiurParitarie => Some("SCUANAGRAFEPAR"),
-            Self::IndicePa | Self::IccuBiblioteche => None,
+            Self::IndicePa | Self::IccuBiblioteche | Self::Misericordie => None,
         }
     }
 }
@@ -108,6 +117,7 @@ pub(crate) fn leads_from_dataset(
         Dataset::MiurStatali => read_miur(bytes, geography, true, &mut sink)?,
         Dataset::MiurParitarie => read_miur(bytes, geography, false, &mut sink)?,
         Dataset::IccuBiblioteche => read_iccu(bytes, geography, &mut sink)?,
+        Dataset::Misericordie => read_misericordie(bytes, geography, &mut sink)?,
     }
     if sink.leads.is_empty() {
         return Err("L'elenco non contiene indirizzi email validi".to_owned());
@@ -236,8 +246,21 @@ pub(crate) fn indicepa_pair(tipologia: &str) -> Option<(&'static str, &'static s
     } else if value.starts_with("presidenza del consiglio")
         || value.starts_with("agenzie fiscali")
         || value.starts_with("autorita' amministrative indipendenti")
+        || value.starts_with("commissari straordinari governativi")
+        || value.starts_with("organi costituzionali e di rilievo costituzionale")
+        || value.starts_with("aziende ed amministrazioni dello stato ad ordinamento autonomo")
     {
         pair("Ministero / Ente statale")
+    } else if value.starts_with("forze di polizia") {
+        pair("Forze dell'ordine")
+    } else if value.starts_with("aziende sanitarie locali") {
+        Some((SANITA, "ASL / ASST / Distretto sanitario"))
+    } else if value.starts_with("aziende ospedaliere") {
+        Some((SANITA, "Ospedale / Azienda ospedaliera"))
+    } else if value.starts_with("istituti zooprofilattici sperimentali")
+        || value.starts_with("agenzie regionali sanitarie")
+    {
+        Some((SANITA, "Altro ente sanitario"))
     } else if value.starts_with("unioni di comuni")
         || value.starts_with("consorzi tra amministrazioni locali")
         || value.starts_with("consorzi di bacino imbrifero")
@@ -246,12 +269,30 @@ pub(crate) fn indicepa_pair(tipologia: &str) -> Option<(&'static str, &'static s
         || value.starts_with("autorita' portuali")
         || value.starts_with("autorita' di bacino")
         || value.starts_with("consorzi per l'area di sviluppo")
+        || value.starts_with("aziende e consorzi pubblici territoriali per l'edilizia residenziale")
     {
         pair("Consorzio / Ente pubblico")
     } else if value.starts_with("universita' e istituti di istruzione universitaria")
         || value.starts_with("istituzioni per l'alta formazione")
+        || value.starts_with("enti e istituzioni di ricerca pubblici")
+        || value.starts_with("consorzi interuniversitari di ricerca")
+        || value.starts_with("agenzie, enti e consorzi pubblici per il diritto allo studio")
     {
         Some((ISTRUZIONE, "Università / alta formazione"))
+    } else if value.starts_with("federazioni nazionali, ordini, collegi")
+        || value.starts_with("gestori di pubblici servizi")
+        || value.starts_with("stazioni appaltanti")
+        || value.starts_with("altri enti locali")
+        || value.starts_with("aziende pubbliche di servizi alla persona")
+        || value.starts_with("societa' in conto economico consolidato")
+        || value.starts_with("automobile club federati aci")
+        || value.starts_with("camere di commercio")
+        || value.starts_with("enti pubblici non economici")
+        || value.starts_with("enti pubblici produttori di servizi assistenziali")
+        || value.starts_with("enti di previdenza ed assistenza sociale")
+        || value.starts_with("agenzie regionali e provinciale per la rappresentanza negoziale")
+    {
+        pair("Altro ente pubblico")
     } else if value.starts_with("agenzie ed enti per il turismo") {
         Some((
             "Turismo e promozione territoriale",
@@ -506,6 +547,45 @@ fn read_iccu(bytes: &[u8], geography: &Geography, sink: &mut LeadSink<'_>) -> Re
     Ok(())
 }
 
+fn read_misericordie(
+    bytes: &[u8],
+    geography: &Geography,
+    sink: &mut LeadSink<'_>,
+) -> Result<(), String> {
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(bytes)
+        .map_err(|error| format!("Elenco Misericordie non valido: {error}"))?;
+    let field = |row: &serde_json::Value, key: &str| {
+        owned(row.get(key).and_then(serde_json::Value::as_str))
+    };
+    for row in &rows {
+        let Some(email) = row
+            .get("mail")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| present(Some(value)))
+        else {
+            continue;
+        };
+        let comune = field(row, "comune");
+        let provincia = field(row, "provincia");
+        let regione = field(row, "regione");
+        let mut context = place_context(
+            geography,
+            "Associazioni",
+            "Volontariato / solidarietà",
+            comune.as_deref().unwrap_or(""),
+            provincia.as_deref().unwrap_or(""),
+            regione.as_deref().unwrap_or(""),
+        );
+        context.organization = field(row, "misericordia");
+        context.address = field(row, "indirizzo");
+        context.postal_code = field(row, "cap");
+        context.website = field(row, "sito_web");
+        context.official_code = field(row, "codfisc");
+        sink.push(email, false, &context);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,7 +613,8 @@ mod tests {
         let text = "\u{feff}cod_amm\tdes_amm\tComune\tnome_resp\tcogn_resp\tCap\tProvincia\tRegione\tsito_istituzionale\tIndirizzo\ttitolo_resp\ttipologia_istat\ttipologia_amm\tacronimo\tcf_validato\tcf\tmail1\ttipo_mail1\tmail2\ttipo_mail2\tmail3\ttipo_mail3\tmail4\ttipo_mail4\tmail5\ttipo_mail5\n\
 c_a794\tComune di Bergamo\tBergamo\t\t\t24121\tBG\tLombardia\twww.comune.bergamo.it\tPiazza Matteotti 27\t\tComuni e loro Consorzi e Associazioni\tPubbliche Amministrazioni\t\tS\t1\tprotocollo@cert.comune.bergamo.it\tPec\tinfo@comune.bergamo.it\tAltro\tnull\tnull\tnull\tnull\tnull\tnull\n\
 asl_x\tASL Esempio\tBergamo\t\t\t24121\tBG\tLombardia\t\t\t\tAziende Sanitarie Locali\tPubbliche Amministrazioni\t\tS\t2\tasl@example.it\tAltro\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\n\
-cm_x\tComunita' Montana Valle Seriana\tClusone\t\t\t24023\tBG\tLombardia\t\t\t\tComunita' Montane e loro Consorzi e Associazioni\tPubbliche Amministrazioni\t\tS\t3\tinfo@cmvalleseriana.it\tAltro\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\n";
+cm_x\tComunita' Montana Valle Seriana\tClusone\t\t\t24023\tBG\tLombardia\t\t\t\tComunita' Montane e loro Consorzi e Associazioni\tPubbliche Amministrazioni\t\tS\t3\tinfo@cmvalleseriana.it\tAltro\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\n\
+scu_x\tScuola Esempio\tBergamo\t\t\t24121\tBG\tLombardia\t\t\t\tIstituti di Istruzione Statale di Ogni Ordine e Grado\tPubbliche Amministrazioni\t\tS\t4\tscuola@example.it\tAltro\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\n";
         let leads = leads_from_dataset(
             Dataset::IndicePa,
             text.as_bytes(),
@@ -556,6 +637,11 @@ cm_x\tComunita' Montana Valle Seriana\tClusone\t\t\t24023\tBG\tLombardia\t\t\t\t
                     "Comune di Bergamo".to_owned()
                 ),
                 (
+                    "asl@example.it".to_owned(),
+                    "ASL / ASST / Distretto sanitario".to_owned(),
+                    "ASL Esempio".to_owned()
+                ),
+                (
                     "info@cmvalleseriana.it".to_owned(),
                     "Comunità montana".to_owned(),
                     "Comunita' Montana Valle Seriana".to_owned()
@@ -564,6 +650,7 @@ cm_x\tComunita' Montana Valle Seriana\tClusone\t\t\t24023\tBG\tLombardia\t\t\t\t
         );
         assert_eq!(leads[0].context.regione.as_deref(), Some("Lombardia"));
         assert_eq!(leads[0].context.official_code.as_deref(), Some("c_a794"));
+        assert_eq!(leads[2].context.category.as_deref(), Some("Sanità"));
     }
 
     #[test]
@@ -614,6 +701,34 @@ cm_x\tComunita' Montana Valle Seriana\tClusone\t\t\t24023\tBG\tLombardia\t\t\t\t
         assert_eq!(
             leads[0].context.website.as_deref(),
             Some("http://www.opacagrigento.it")
+        );
+    }
+
+    #[test]
+    fn misericordie_json_reads_email_and_location() {
+        let json = r#"[{"misericordia":"ABBADIA SAN SALVATORE","indirizzo":"Abbadia San Salvatore (SI), Via Remedi 3","comune":"Abbadia San Salvatore","cap":"53021","provincia":"Siena","regione":"Toscana","mail":"abbadia@misericordie.org","sito_web":"www.misericordia.test","codfisc":"00251210522"},{"misericordia":"SENZA MAIL","comune":"Siena","provincia":"Siena","regione":"Toscana","mail":""}]"#;
+        let leads = leads_from_dataset(
+            Dataset::Misericordie,
+            json.as_bytes(),
+            "https://x.test",
+            &geography(),
+            "now",
+        )
+        .unwrap();
+        assert_eq!(leads.len(), 1);
+        assert_eq!(
+            leads[0].context.subcategory.as_deref(),
+            Some("Volontariato / solidarietà")
+        );
+        assert_eq!(
+            leads[0].context.comune.as_deref(),
+            Some("Abbadia San Salvatore")
+        );
+        assert_eq!(leads[0].context.provincia.as_deref(), Some("Siena"));
+        assert_eq!(leads[0].context.regione.as_deref(), Some("Toscana"));
+        assert_eq!(
+            leads[0].context.organization.as_deref(),
+            Some("ABBADIA SAN SALVATORE")
         );
     }
 

@@ -1,10 +1,11 @@
 use crate::contextdev::{ContextDev, MapsPlace, SearchHit};
 use crate::discovery::{LeadContext, RunRecord, create_run, finish_run, url_host};
 use crate::lead_crawl::{
-    SeedRow, insert_seeds_with_status, is_provider_domain, normalize_seed_url,
+    SeedRow, insert_seeds_with_status, is_provider_domain, merge_seed_into, normalize_seed_url,
+    seed_url_host_key,
 };
 use crate::open_db;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -405,17 +406,20 @@ pub(crate) fn channel_yields(db: &Connection) -> Result<Vec<ChannelYield>, Strin
     let mut statement = db
         .prepare(
             "WITH channels(channel) AS (
-                SELECT list_name FROM search_seeds
+                SELECT DISTINCT list_name FROM search_seed_origins
                  WHERE list_name LIKE 'Scoperta: %' OR list_name LIKE 'Elenco: %'
                 UNION SELECT query_text FROM search_runs WHERE kind='discovery'
              )
              SELECT c.channel,
                 (SELECT coalesce(SUM(credits_used),0) FROM search_runs
                   WHERE kind IN ('discovery','directory') AND query_text=c.channel),
-                (SELECT coalesce(SUM(credits_used),0) FROM search_seeds WHERE list_name=c.channel),
-                (SELECT COUNT(*) FROM search_seeds WHERE list_name=c.channel),
+                (SELECT coalesce(SUM(s.credits_used),0) FROM search_seeds s
+                  WHERE s.id IN (SELECT o.seed_id FROM search_seed_origins o
+                                  WHERE o.list_name=c.channel)),
+                (SELECT COUNT(*) FROM search_seed_origins o WHERE o.list_name=c.channel),
                 (SELECT COUNT(DISTINCT l.email_comparison_key) FROM search_leads l
-                  JOIN search_seeds s ON s.list_name=c.channel AND l.website='https://'||s.host
+                  JOIN search_seed_origins o ON o.list_name=c.channel
+                  JOIN search_seeds s ON s.id=o.seed_id AND l.website='https://'||s.host
                   WHERE NOT EXISTS (SELECT 1 FROM contacts k
                                     WHERE k.email_comparison_key=l.email_comparison_key)
                     AND l.email NOT LIKE 'noreply%' AND l.email NOT LIKE 'no-reply%'
@@ -667,16 +671,37 @@ pub(crate) fn store_found_sites(
             ),
             SiteMatch::NotFound => (None, "failed", Some("sito non trovato")),
         };
-        let changed = match &url {
-            Some(url) => db
-                .execute(
-                    "UPDATE OR IGNORE search_seeds SET url=?2, host=?3, status=?4, error=?5
-                     WHERE id=?1 AND url IS NULL",
-                    params![id, url, url_host(url), status, error],
-                )
-                .map_err(|error| error.to_string())?,
-            None => 0,
+        let Some(url) = url else {
+            db.execute(
+                "UPDATE search_seeds SET status='failed', error=?2, crawled_at=?3
+                 WHERE id=?1 AND url IS NULL",
+                params![id, error.unwrap_or("sito non trovato"), now],
+            )
+            .map_err(|error| error.to_string())?;
+            continue;
         };
+        let host_key = seed_url_host_key(&url);
+        if let Some(host_key) = host_key.as_deref() {
+            let existing: Option<String> = db
+                .query_row(
+                    "SELECT id FROM search_seeds WHERE host_key=?1 AND id<>?2 LIMIT 1",
+                    params![host_key, id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if let Some(existing) = existing {
+                merge_seed_into(db, id, &existing)?;
+                continue;
+            }
+        }
+        let changed = db
+            .execute(
+                "UPDATE OR IGNORE search_seeds SET url=?2, host=?3, host_key=?4, status=?5, error=?6
+                 WHERE id=?1 AND url IS NULL",
+                params![id, url, url_host(&url), host_key, status, error],
+            )
+            .map_err(|error| error.to_string())?;
         if changed == 0 {
             db.execute(
                 "UPDATE search_seeds SET status='failed', error=?2, crawled_at=?3
@@ -983,5 +1008,75 @@ mod tests {
             ("verifica".to_owned(), Some("b.example.test".to_owned()))
         );
         assert_eq!(status("C"), ("failed".to_owned(), None));
+    }
+
+    #[test]
+    fn lead_candidates_found_site_merges_into_an_existing_host() {
+        let db = crate::test_support::migrated_db();
+        let now = "2026-10-25T10:00:00Z";
+        insert_seeds_with_status(
+            &db,
+            "Elenco esistente",
+            &[SeedRow {
+                url: Some("https://www.stesso.example.test".to_owned()),
+                ..SeedRow::default()
+            }],
+            "pending",
+            now,
+        )
+        .unwrap();
+        insert_seeds_with_status(
+            &db,
+            "Nomi",
+            &[SeedRow {
+                name: Some("Ente".to_owned()),
+                context: LeadContext {
+                    category: Some("Associazioni".to_owned()),
+                    subcategory: Some("AVIS".to_owned()),
+                    ..LeadContext::default()
+                },
+                ..SeedRow::default()
+            }],
+            "pending",
+            now,
+        )
+        .unwrap();
+        let id: String = db
+            .query_row("SELECT id FROM search_seeds WHERE name='Ente'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            store_found_sites(
+                &db,
+                &[(
+                    id,
+                    SiteMatch::Found("https://stesso.example.test/contatti".to_owned())
+                )]
+            )
+            .unwrap(),
+            0
+        );
+        let rows: Vec<(String, Option<String>, Option<String>)> = db
+            .prepare("SELECT list_name, subcategory, host_key FROM search_seeds")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [(
+                "Elenco esistente".to_owned(),
+                Some("AVIS".to_owned()),
+                Some("stesso.example.test".to_owned())
+            )]
+        );
+        let origins: i64 = db
+            .query_row("SELECT COUNT(*) FROM search_seed_origins", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(origins, 2);
     }
 }
