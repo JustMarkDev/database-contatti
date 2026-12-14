@@ -19,6 +19,9 @@ i dati applicativi sono conservati in SQLite.
 - blacklist persistente, applicata anche ai contatti già presenti;
 - ricerca assistita che accetta richieste naturali, mantiene il contesto nei
   follow-up e può cercare più sottocategorie nella stessa richiesta;
+- composizione email da una proposta già pronta: PDF, DOCX, HTML, TXT o
+  Markdown vengono letti e usati come sorgente, con l'IA che impagina senza
+  cambiare parole, link e immagini;
 - elenchi già usati nascosti per impostazione predefinita, con un interruttore
   per rivederli;
 - arricchimento con passo deterministico, poi Cascade SubQ Snap e

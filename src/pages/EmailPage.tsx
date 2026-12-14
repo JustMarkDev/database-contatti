@@ -11,6 +11,7 @@ import {
   attachEmailAudience,
   controlEmailCampaign,
   discardEmailDraft,
+  extractEmailDocument,
   fetchEmailImage,
   getEmailSetup,
   importEmailImages,
@@ -39,7 +40,7 @@ import {
   rememberAudience,
   saveSession,
 } from "../features/emailSession";
-import { cleanPastedHtml, needsRichMessage } from "../features/pasteHtml";
+import { cleanPastedHtml, needsRichMessage, plainTextToHtml } from "../features/pasteHtml";
 import { CheckDetails, EmailPreview, gradeTone } from "../components/EmailPreview";
 import { Icon } from "../components/Icon";
 import { Badge } from "../components/ui/badge";
@@ -499,9 +500,11 @@ function insertHtml(editor: HTMLElement, html: string) {
 function MessageEditor({
   onChange,
   onLoading,
+  loaded,
 }: {
   onChange: (message: { text: string; html: string }) => void;
   onLoading: (count: number) => void;
+  loaded?: { html: string; nonce: number } | null;
 }) {
   const editor = useRef<HTMLDivElement>(null);
   const loading = useRef(0);
@@ -560,6 +563,15 @@ function MessageEditor({
         });
     }
   }, [sync, track]);
+
+  useEffect(() => {
+    const node = editor.current;
+    if (!loaded || !node) return;
+    node.innerHTML = loaded.html;
+    sync();
+    resolveRemote();
+    node.focus();
+  }, [loaded, resolveRemote, sync]);
 
   function paste(event: ReactClipboardEvent<HTMLDivElement>) {
     const node = editor.current;
@@ -630,16 +642,56 @@ function StartForm({
   const [who, setWho] = useState("");
   const [message, setMessage] = useState({ text: "", html: "" });
   const [loading, setLoading] = useState(0);
+  const [documentName, setDocumentName] = useState<string | null>(null);
+  const [documentLoading, setDocumentLoading] = useState(false);
+  const [loadedDocument, setLoadedDocument] = useState<{ html: string; nonce: number } | null>(
+    null,
+  );
   const rich = needsRichMessage(message.text, message.html);
   const images = (message.html.match(/<img\b/gi) ?? []).length;
   const ready = Boolean(message.text.trim()) || images > 0;
-  const note = loading
-    ? "Copio le immagini…"
-    : images
-      ? `${images === 1 ? "1 immagine" : `${images} immagini`} incluse. L'IA impagina senza cambiare le parole.`
-      : rich
-        ? "Testo incollato: l'IA lo impagina senza cambiare le parole."
-        : "";
+  const note = documentLoading
+    ? "Leggo la proposta…"
+    : loading
+      ? "Copio le immagini…"
+      : documentName
+        ? `Proposta caricata da ${documentName}: l'IA la impagina senza cambiare le parole.`
+        : images
+          ? `${images === 1 ? "1 immagine" : `${images} immagini`} incluse. L'IA impagina senza cambiare le parole.`
+          : rich
+            ? "Testo incollato: l'IA lo impagina senza cambiare le parole."
+            : "";
+
+  async function loadDocument() {
+    const selected = await platform.openFiles({
+      multiple: false,
+      filters: [
+        {
+          name: "Proposta",
+          extensions: ["pdf", "docx", "html", "htm", "txt", "md"],
+        },
+      ],
+    });
+    const path = Array.isArray(selected) ? selected[0] : selected;
+    if (!path) return;
+    setDocumentLoading(true);
+    try {
+      const document = await extractEmailDocument(path);
+      const html =
+        document.kind === "html"
+          ? cleanPastedHtml(document.content)
+          : plainTextToHtml(document.content);
+      if (!html.trim()) throw new Error("La proposta non contiene testo leggibile.");
+      setLoadedDocument({ html, nonce: Date.now() });
+      setDocumentName(document.name);
+      toast.success("Proposta caricata", { description: document.name });
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setDocumentLoading(false);
+    }
+  }
+
   return (
     <Card className="island-section">
       <CardHeader className="section-heading">
@@ -650,7 +702,8 @@ function StartForm({
           className="email-start"
           onSubmit={(event) => {
             event.preventDefault();
-            onPrepare(who, rich ? cleanPastedHtml(message.html) : message.text.trim());
+            const asHtml = rich || Boolean(documentName);
+            onPrepare(who, asHtml ? cleanPastedHtml(message.html) : message.text.trim());
           }}
         >
           <Field label="A chi?">
@@ -661,9 +714,25 @@ function StartForm({
               placeholder="Es. parrocchie del Nord"
             />
           </Field>
-          <Field label="Cosa vuoi dire?">
-            <MessageEditor onChange={setMessage} onLoading={setLoading} />
-          </Field>
+          <div className="email-source">
+            <div className="email-source-head">
+              <span className="email-field-label">Cosa vuoi dire?</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void loadDocument()}
+                disabled={documentLoading || busy || loading > 0}
+              >
+                <Icon name="upload" size={16} className="size-4 text-faint" />
+                {documentLoading ? "Leggo…" : "Carica proposta"}
+              </Button>
+            </div>
+            <MessageEditor onChange={setMessage} onLoading={setLoading} loaded={loadedDocument} />
+            <span className="email-source-hint">
+              PDF, DOCX, HTML o testo già pronti. Se hai già l'HTML definitivo, caricalo qui.
+            </span>
+          </div>
           <div className="email-start-foot">
             <span className="settings-note" aria-live="polite">
               {note}
