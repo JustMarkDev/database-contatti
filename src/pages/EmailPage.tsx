@@ -9,6 +9,7 @@ import {
 } from "react";
 import {
   attachEmailAudience,
+  changeEmailAudience,
   controlEmailCampaign,
   discardEmailDraft,
   extractEmailDocument,
@@ -26,7 +27,7 @@ import {
   saveEmailDraft,
   saveEmailProfile,
   sendEmailCampaignTest,
-  setNightmailApiKey,
+  setEmailCampaignPacing,
   syncEmailSuppressions,
   uploadEmailImage,
 } from "../api/email";
@@ -41,23 +42,26 @@ import {
   saveSession,
 } from "../features/emailSession";
 import { cleanPastedHtml, needsRichMessage, plainTextToHtml } from "../features/pasteHtml";
-import { CheckDetails, EmailPreview, gradeTone } from "../components/EmailPreview";
-import { Icon } from "../components/Icon";
+import { EmailPreview, gradeTone } from "../components/EmailPreview";
+import { EmailHtmlEditor } from "../components/EmailHtmlEditor";
+import { Icon, type IconName } from "../components/Icon";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Card, CardContent, CardHeader } from "../components/ui/card";
 import { confirmDialog } from "../components/ui/confirm-dialog";
 import { Input } from "../components/ui/input";
 import { toast } from "../components/ui/toast";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import { platform } from "../platform";
 import type {
+  AudienceGroup,
   AudiencePreview,
-  CampaignAudience,
   CampaignPlan,
   CampaignSummary,
   DraftReview,
   EmailContent,
   EmailImage,
+  EmailPacing,
   EmailSelection,
   EmailSetup,
   SenderStatus,
@@ -76,7 +80,7 @@ const STATE_LABELS: Record<string, string> = {
 };
 
 const AUDIENCE_GROUPS: {
-  key: keyof Omit<CampaignAudience, "includeUnknownArea">;
+  key: "category" | "subcategory" | "macroarea" | "regione";
   label: string;
 }[] = [
   { key: "category", label: "Categoria" },
@@ -87,14 +91,28 @@ const AUDIENCE_GROUPS: {
 
 const number = (value: number) => value.toLocaleString("it-IT");
 
-function errorText(error: unknown) {
-  return typeof error === "string" ? error : error instanceof Error ? error.message : String(error);
+function durationLabel(hours: number | null) {
+  if (hours === null || !Number.isFinite(hours) || hours <= 0) return null;
+  if (hours < 1) {
+    const minutes = Math.max(1, Math.round(hours * 60));
+    return `≈ ${minutes} min`;
+  }
+  if (hours < 24) {
+    const value = Math.max(1, Math.ceil(hours));
+    return `≈ ${value} ${value === 1 ? "ora" : "ore"}`;
+  }
+  const days = Math.max(1, Math.ceil(hours / 24));
+  return `≈ ${days} ${days === 1 ? "giorno" : "giorni"}`;
 }
 
-function hasArea(audience: CampaignAudience) {
-  return [audience.macroarea, audience.regione].some(
-    (selection) => selection.include.length > 0 || selection.exclude.length > 0,
-  );
+function daysLabel(days: number | null) {
+  if (days === null || !Number.isFinite(days) || days <= 0) return null;
+  const value = Math.max(1, Math.ceil(days));
+  return `≈ ${value} ${value === 1 ? "giorno" : "giorni"}`;
+}
+
+function errorText(error: unknown) {
+  return typeof error === "string" ? error : error instanceof Error ? error.message : String(error);
 }
 
 function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
@@ -104,147 +122,6 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
       {children}
       {hint && <span className="settings-note">{hint}</span>}
     </label>
-  );
-}
-
-function SetupCard({
-  setup,
-  onChange,
-  onClose,
-}: {
-  setup: EmailSetup;
-  onChange: (setup: EmailSetup) => void;
-  onClose?: () => void;
-}) {
-  const readyDomains = setup.domains.filter((domain) => domain.ready);
-  const [key, setKey] = useState("");
-  const [senderName, setSenderName] = useState(setup.sender?.name ?? "");
-  const [senderEmail, setSenderEmail] = useState(
-    setup.sender?.email ?? (readyDomains[0] ? `info@${readyDomains[0].name}` : ""),
-  );
-  const [saving, setSaving] = useState(false);
-
-  async function saveKey(value: string) {
-    setSaving(true);
-    try {
-      onChange(await setNightmailApiKey(value));
-      setKey("");
-      toast.success(value ? "Nightmail collegato" : "Nightmail scollegato");
-    } catch (error) {
-      toast.error(errorText(error));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function saveProfile() {
-    setSaving(true);
-    try {
-      onChange(await saveEmailProfile({ senderEmail, senderName }));
-      toast.success("Mittente salvato");
-      onClose?.();
-    } catch (error) {
-      toast.error(errorText(error));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  const keyBroken = Boolean(setup.problem?.startsWith("La chiave"));
-  const needsKey = !setup.keyConfigured || keyBroken;
-
-  return (
-    <Card className="island-section">
-      <CardHeader className="section-heading section-heading-row">
-        <h2>{needsKey ? "Collega Nightmail" : "Chi firma le email"}</h2>
-        {onClose && (
-          <Button variant="ghost" size="sm" onClick={onClose}>
-            Chiudi
-          </Button>
-        )}
-      </CardHeader>
-      <CardContent className="email-setup">
-        {needsKey ? (
-          <form
-            className="email-setup-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void saveKey(key.trim());
-            }}
-          >
-            <Field
-              label="Chiave Nightmail"
-              hint={
-                keyBroken ? (setup.problem ?? undefined) : "La trovi su nightmail.dev in API keys."
-              }
-            >
-              <Input
-                aria-label="Chiave Nightmail"
-                type="password"
-                autoComplete="off"
-                value={key}
-                onChange={(event) => setKey(event.target.value)}
-                placeholder="nm_…"
-              />
-            </Field>
-            <div>
-              <Button type="submit" disabled={!key.trim() || saving}>
-                Collega
-              </Button>
-            </div>
-          </form>
-        ) : (
-          <form
-            className="email-setup-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void saveProfile();
-            }}
-          >
-            <div className="email-setup-grid">
-              <Field label="Nome">
-                <Input
-                  aria-label="Nome mittente"
-                  value={senderName}
-                  placeholder="Es. Sergio Procopio"
-                  onChange={(event) => setSenderName(event.target.value)}
-                />
-              </Field>
-              <Field
-                label="Indirizzo email"
-                hint={
-                  readyDomains.length === 0
-                    ? "Nessun dominio verificato su Nightmail."
-                    : `Deve finire con @${readyDomains.map((domain) => domain.name).join(" o @")}`
-                }
-              >
-                <Input
-                  aria-label="Indirizzo mittente"
-                  type="email"
-                  value={senderEmail}
-                  onChange={(event) => setSenderEmail(event.target.value)}
-                />
-              </Field>
-            </div>
-            <div className="email-setup-actions">
-              <Button type="submit" disabled={saving || !senderName.trim() || !senderEmail.trim()}>
-                Salva
-              </Button>
-              {setup.keyConfigured && !setup.keyFromEnv && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  disabled={saving}
-                  onClick={() => void saveKey("")}
-                >
-                  Scollega Nightmail
-                </Button>
-              )}
-            </div>
-          </form>
-        )}
-      </CardContent>
-    </Card>
   );
 }
 
@@ -314,9 +191,9 @@ function SenderStrip({ status }: { status: SenderStatus }) {
         </strong>
         <span>
           {status.warmingUp
-            ? `${number(status.sent)} di ${number(status.needed)} invii`
+            ? `${number(status.sent)}/${number(status.needed)} invii · voto a fine rodaggio`
             : (limit ?? "nessun limite giornaliero")}
-          {status.warmingUp && limit ? `, ${limit}` : ""}
+          {status.warmingUp && limit ? ` · ${limit}` : ""}
         </span>
       </span>
       {status.warmingUp && (
@@ -324,11 +201,29 @@ function SenderStrip({ status }: { status: SenderStatus }) {
           <span style={{ width: `${progress}%` }} />
         </span>
       )}
+      {status.factors.length > 0 && (
+        <details className="email-sender-factors">
+          <summary>Come si calcola</summary>
+          <ul>
+            {status.factors.map((factor) => (
+              <li key={factor.key}>
+                <span>{factor.label}</span>
+                <strong>
+                  {factor.score === null
+                    ? "non ancora misurato"
+                    : `${factor.score.toLocaleString("it-IT", { maximumFractionDigits: 0 })}/100`}
+                </strong>
+                <span className="text-faint">peso {factor.weight}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </div>
   );
 }
 
-const SUGGESTIONS = ["Più breve", "Più formale", "Più elegante"];
+const SUGGESTIONS = ["Più breve", "Più formale", "Più caloroso", "Testo più semplice"];
 
 const CONTENT_KEYS = ["name", "subject", "previewText", "html"] as const;
 
@@ -422,62 +317,43 @@ function useNightmailDraft(
       });
   }, []);
 
-  return { draftId, review, saving, error, contentError, adopt, recheck };
-}
-
-function PostalAddressFix({
-  setup,
-  onSetupChange,
-  onSaved,
-}: {
-  setup: EmailSetup;
-  onSetupChange: (setup: EmailSetup) => void;
-  onSaved: () => void;
-}) {
-  const [address, setAddress] = useState("");
-  const [saving, setSaving] = useState(false);
-  const sender = setup.sender;
-  if (!sender) return null;
-  async function save() {
-    if (!sender) return;
+  const flush = useCallback(async (snapshot: EmailContent | null) => {
+    if (!snapshot) return idRef.current;
+    generation.current += 1;
+    const current = generation.current;
     setSaving(true);
+    const job = queue.current
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          const saved = await saveEmailDraft({ id: idRef.current, ...snapshot });
+          if (saved.contentError) {
+            if (current === generation.current) setContentError(saved.contentError);
+            throw new Error(saved.contentError);
+          }
+          if (saved.id) {
+            idRef.current = saved.id;
+            if (current === generation.current) setDraftId(saved.id);
+          }
+          if (current === generation.current) {
+            setContentError(null);
+            setError(null);
+          }
+          return idRef.current;
+        } catch (failure) {
+          if (current === generation.current) setError(errorText(failure));
+          throw failure;
+        }
+      });
+    queue.current = job.catch(() => undefined);
     try {
-      onSetupChange(
-        await saveEmailProfile({
-          senderEmail: sender.email,
-          senderName: sender.name,
-          postalAddress: address,
-        }),
-      );
-      toast.success("Indirizzo salvato");
-      onSaved();
-    } catch (error) {
-      toast.error(errorText(error));
+      return await job;
     } finally {
-      setSaving(false);
+      if (current === generation.current) setSaving(false);
     }
-  }
-  return (
-    <form
-      className="email-postal-fix"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void save();
-      }}
-    >
-      <textarea
-        aria-label="Indirizzo postale"
-        className="native-textarea"
-        rows={2}
-        value={address}
-        onChange={(event) => setAddress(event.target.value)}
-        placeholder="Via, numero civico, CAP, città"
-      />
-      <Button type="submit" size="sm" disabled={saving || !address.trim()}>
-        {saving ? "Salvo…" : "Salva l'indirizzo"}
-      </Button>
-    </form>
-  );
+  }, []);
+
+  return { draftId, review, saving, error, contentError, adopt, recheck, flush };
 }
 
 function readDataUrl(file: File) {
@@ -748,8 +624,34 @@ function StartForm({
   );
 }
 
+function RailButton({
+  icon,
+  label,
+  disabled,
+  onClick,
+}: {
+  icon: IconName;
+  label: string;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <button type="button" aria-label={label} disabled={disabled} onClick={onClick}>
+            <Icon name={icon} size={16} className="size-4" />
+          </button>
+        }
+      />
+      <TooltipContent side="right">{label}</TooltipContent>
+    </Tooltip>
+  );
+}
+
 function Composer({
   setup,
+  senderStatus,
   active,
   resume,
   onCampaignsChanged,
@@ -758,6 +660,7 @@ function Composer({
   onResumed,
 }: {
   setup: EmailSetup;
+  senderStatus: SenderStatus | null;
   active: boolean;
   resume: { id: string; nonce: number } | null;
   onResumed: () => void;
@@ -776,12 +679,17 @@ function Composer({
     before: EmailContent;
     scoreBefore: number | null;
   } | null>(null);
-  const [clientHints, setClientHints] = useState<string[]>([]);
   const [aiBusy, setAiBusy] = useState<string | null>(null);
   const [ask, setAsk] = useState("");
   const [audienceAsk, setAudienceAsk] = useState("");
   const [ready, setReady] = useState<CampaignSummary | null>(null);
-  const autoFix = useRef(initial ? 0 : 2);
+  const [pacingMode, setPacingMode] = useState<EmailPacing["mode"]>("recommended");
+  const [perDay, setPerDay] = useState("1000");
+  const [speedShare, setSpeedShare] = useState("0.5");
+  const [studioTab, setStudioTab] = useState<"write" | "send">("write");
+  const [htmlView, setHtmlView] = useState(false);
+  const [postalAddress, setPostalAddress] = useState(setup.postalAddress ?? "");
+  const [savingProfile, setSavingProfile] = useState(false);
   const previewGeneration = useRef(0);
 
   const saved = useMemo(
@@ -826,18 +734,23 @@ function Composer({
   }, [audience, active]);
 
   const currentScore = nightmail.review?.check?.score ?? null;
+  useEffect(() => {
+    if (ready?.verdict === "ramp_required") setPacingMode("recommended");
+  }, [ready?.verdict]);
   const revise = useCallback(
     async (instruction: string, problems: string[], label: string, polish = false) => {
       if (!content) return false;
       setAiBusy(label);
       try {
         const revision = await reviseEmailCampaign({
+          campaignId: nightmail.draftId,
           subject: content.subject,
           previewText: content.previewText,
           html: content.html,
           images: images.map(({ src, name }) => ({ src, name })),
           instruction,
           problems,
+          audience: plan?.summary ?? "",
           polish,
         });
         const next = {
@@ -862,7 +775,7 @@ function Composer({
         setAiBusy(null);
       }
     },
-    [content, images, currentScore],
+    [content, images, currentScore, nightmail.draftId],
   );
 
   const fixable = useMemo(
@@ -872,21 +785,6 @@ function Composer({
       ) ?? [],
     [nightmail.review],
   );
-
-  useEffect(() => {
-    if (aiBusy || nightmail.saving || autoFix.current <= 0) return;
-    if (nightmail.contentError) {
-      autoFix.current -= 1;
-      void revise("", [nightmail.contentError], "Sistemo l'impaginazione…");
-    } else if (fixable.length > 0) {
-      autoFix.current -= 1;
-      void revise(
-        "",
-        fixable.map((finding) => finding.hint),
-        "Sistemo il testo…",
-      );
-    }
-  }, [fixable, nightmail.contentError, nightmail.saving, aiBusy, revise]);
 
   const clear = useCallback(() => {
     setPlan(null);
@@ -910,7 +808,6 @@ function Composer({
         if (!current) return;
         const remembered = recallAudience(resumeId);
         clear();
-        autoFix.current = 0;
         nightmail.adopt(resumeId);
         setPlan({
           audience: remembered?.audience ?? emptyAudience(),
@@ -964,7 +861,6 @@ function Composer({
       setAi(null);
       setImages(pasted);
       setPlan(next);
-      autoFix.current = 2;
       setContent({
         name: next.name,
         subject: next.subject,
@@ -980,10 +876,14 @@ function Composer({
   }
 
   async function changeAudience(request: string) {
-    if (!content || !request.trim()) return;
+    if (!plan || !request.trim()) return;
     setBusy("audience");
     try {
-      const next = await planEmailCampaign(request, content.html);
+      const next = await changeEmailAudience({
+        audience: plan.audience,
+        summary: plan.summary,
+        instruction: request,
+      });
       setReady(null);
       setPlan((current) =>
         current ? { ...current, audience: next.audience, summary: next.summary } : current,
@@ -997,32 +897,23 @@ function Composer({
   }
 
   function editByHand(patch: Partial<EmailContent>) {
-    autoFix.current = 0;
     setAi(null);
     setContent((current) => current && { ...current, ...patch });
   }
 
   async function improve() {
-    const check = nightmail.review?.check;
     const notes = [
       ...(nightmail.contentError ? [nightmail.contentError] : []),
-      ...(check?.findings
-        .filter((finding) => finding.ruleId !== "postal-address")
-        .map((finding) => `${finding.title}: ${finding.hint || finding.fix}`) ?? []),
-      ...(check?.categories
-        .filter((category) => category.score < 90)
-        .map((category) => `Voce «${category.label}» del voto: ${category.score}/100, da alzare`) ??
-        []),
-      ...clientHints,
+      ...fixable.map((finding) => finding.hint),
     ];
-    autoFix.current = 1;
+    setHtmlView(false);
     setAi(null);
     await revise("", [...new Set(notes)], "Miglioro l'email…", true);
   }
 
   async function askAi(instruction: string) {
     if (!instruction.trim()) return;
-    autoFix.current = 2;
+    setHtmlView(false);
     if (await revise(instruction, [], "Applico la modifica…")) setAsk("");
   }
 
@@ -1033,19 +924,25 @@ function Composer({
     });
     const path = Array.isArray(picked) ? picked[0] : picked;
     if (!path) return;
+    setHtmlView(false);
     setAiBusy("Carico l'immagine…");
     try {
       const image = await uploadEmailImage(path);
       setImages((current) => [...current, image]);
-      autoFix.current = 2;
       if (!content) return;
+      setAiBusy("Inserisco l'immagine…");
+      const direction = ask.trim();
       const revision = await reviseEmailCampaign({
+        campaignId: nightmail.draftId,
         subject: content.subject,
         previewText: content.previewText,
         html: content.html,
         images: [...images, image].map(({ src, name }) => ({ src, name })),
-        instruction: `Inserisci l'immagine «${image.name}» (src="${image.src}") nel punto più adatto, a tutta larghezza, con un testo alternativo descrittivo.`,
+        instruction: direction
+          ? `${direction}. Usa l'immagine «${image.name}» (src="${image.src}") nel punto più adatto, a tutta larghezza, con un testo alternativo descrittivo.`
+          : `Inserisci l'immagine «${image.name}» (src="${image.src}") nel punto più adatto, a tutta larghezza, con un testo alternativo descrittivo.`,
         problems: [],
+        audience: plan?.summary ?? "",
       });
       setAi({ changes: revision.changes, before: content, scoreBefore: currentScore });
       setContent({
@@ -1054,10 +951,40 @@ function Composer({
         previewText: revision.previewText,
         html: revision.html,
       });
+      if (direction) setAsk("");
     } catch (error) {
       toast.error(errorText(error));
     } finally {
       setAiBusy(null);
+    }
+  }
+
+  async function saveProfile() {
+    const sender = setup.sender;
+    if (savingProfile || !sender || postalAddress.trim() === (setup.postalAddress ?? "").trim()) {
+      return;
+    }
+    setSavingProfile(true);
+    try {
+      const next = await saveEmailProfile({
+        senderEmail: sender.email,
+        senderName: sender.name,
+        postalAddress: postalAddress.trim() || undefined,
+      });
+      onSetupChange(next);
+      setPostalAddress(next.postalAddress ?? "");
+      if (content) {
+        await saveEmailDraft({
+          id: nightmail.draftId,
+          ...content,
+          attachments: usedAttachments(content, images),
+        });
+        nightmail.recheck();
+      }
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setSavingProfile(false);
     }
   }
 
@@ -1091,7 +1018,30 @@ function Composer({
         setBusy(null);
       }
     }
+    const desiredPerDay = Number(perDay);
+    const desiredShare = Number(speedShare);
+    const rateShare = Number.isFinite(desiredShare) ? desiredShare : 0.5;
+    const validPerDay = Number.isFinite(desiredPerDay) && desiredPerDay >= 100;
+    const rampRequired = target.verdict === "ramp_required" && pacingMode !== "recommended";
+    const effectiveMode = rampRequired ? "recommended" : pacingMode;
+    const pacing: EmailPacing = {
+      mode: effectiveMode,
+      perDay: effectiveMode === "perDay" && validPerDay ? desiredPerDay : null,
+      rateShare,
+    };
+    const pacingDays =
+      effectiveMode === "perDay" && validPerDay
+        ? Math.max(1, Math.ceil((target.eligible ?? 0) / desiredPerDay))
+        : null;
+    if (effectiveMode === "perDay" && !validPerDay) {
+      toast.error("Il limite giornaliero deve essere almeno 100.");
+      return;
+    }
     const eligible = target.eligible ?? 0;
+    const hourly = senderStatus?.perHour ?? null;
+    const fullEstimate = durationLabel(
+      hourly && eligible > 0 ? eligible / (hourly * (rateShare / 0.5)) : null,
+    );
     const notes = [
       target.skipped
         ? `${number(target.skipped)} indirizzi saltati perché disiscritti o a rischio.`
@@ -1099,7 +1049,16 @@ function Composer({
       target.heldBack
         ? `Mittente in rodaggio: ora partono i contatti più affidabili, gli altri ${number(target.heldBack)} dopo.`
         : "",
-      target.planDays ? `Spedizione graduale in ${target.planDays} giorni.` : "",
+      effectiveMode === "recommended"
+        ? target.planDays
+          ? `Spedizione graduale consigliata in ${target.planDays} giorni.`
+          : "Spedizione graduale consigliata: Nightmail divide l'invio in lotti giornalieri."
+        : effectiveMode === "perDay"
+          ? `Massimo ${number(pacing.perDay ?? 0)} messaggi al giorno (circa ${
+              pacingDays === 1 ? "1 giorno" : `${pacingDays} giorni`
+            }).`
+          : `Nessun limite giornaliero: ${fullEstimate ?? "più veloce possibile"}.`,
+      rateShare < 0.5 ? "Velocità ridotta per non fare raffiche." : "",
     ].filter(Boolean);
     const ok = await confirmDialog({
       title: `Inviare a ${number(eligible)} contatti?`,
@@ -1109,8 +1068,10 @@ function Composer({
     if (!ok) return;
     setBusy("launch");
     try {
-      await launchEmailCampaign(target.id);
-      toast.success("Invio avviato");
+      await launchEmailCampaign(target.id, pacing);
+      toast.success(
+        rampRequired ? "Invio avviato con il ritmo graduale consigliato" : "Invio avviato",
+      );
       forgetAudience(target.id);
       nightmail.adopt(null);
       clear();
@@ -1123,6 +1084,13 @@ function Composer({
   }
 
   async function restart() {
+    const ok = await confirmDialog({
+      title: "Eliminare la bozza?",
+      description: content?.name || "La bozza aperta",
+      actionLabel: "Elimina",
+      variant: "destructive",
+    });
+    if (!ok) return;
     const id = nightmail.adopt(null);
     clear();
     if (id) {
@@ -1132,9 +1100,34 @@ function Composer({
     }
   }
 
-  const updateAudience = (patch: Partial<CampaignAudience>) => {
+  const updateAudienceGroup = (index: number, patch: Partial<AudienceGroup>) => {
     setReady(null);
-    setPlan((current) => current && { ...current, audience: { ...current.audience, ...patch } });
+    setPlan((current) =>
+      current
+        ? {
+            ...current,
+            audience: {
+              groups: current.audience.groups.map((group, position) =>
+                position === index ? { ...group, ...patch } : group,
+              ),
+            },
+          }
+        : current,
+    );
+  };
+
+  const removeAudienceGroup = (index: number) => {
+    setReady(null);
+    setPlan((current) =>
+      current && current.audience.groups.length > 1
+        ? {
+            ...current,
+            audience: {
+              groups: current.audience.groups.filter((_, position) => position !== index),
+            },
+          }
+        : current,
+    );
   };
 
   if (!plan || !content) {
@@ -1148,24 +1141,9 @@ function Composer({
 
   const review = nightmail.review;
   const check = review?.check ?? null;
-  const blockers =
-    check?.findings.filter((finding) => !finding.fixable && finding.severity === "error") ?? [];
   const working = aiBusy !== null || nightmail.saving;
   const problem =
     nightmail.error ?? nightmail.contentError ?? (review && !check ? review.checkError : null);
-  const verdict = aiBusy
-    ? { tone: "busy", text: aiBusy }
-    : nightmail.saving
-      ? { tone: "busy", text: "Nightmail controlla l'email…" }
-      : problem
-        ? { tone: "bad", text: problem }
-        : !check
-          ? { tone: "busy", text: "Nightmail controlla l'email…" }
-          : blockers.length > 0
-            ? { tone: "bad", text: blockers.map((finding) => finding.title).join(". ") }
-            : fixable.length > 0
-              ? { tone: "warn", text: "Si può migliorare." }
-              : { tone: "good", text: "Pronta da inviare." };
   const scoreChange =
     ai && ai.scoreBefore !== null && check && !working && check.score !== ai.scoreBefore
       ? { from: ai.scoreBefore, to: check.score }
@@ -1173,271 +1151,546 @@ function Composer({
   const locked = busy === "attach" || busy === "launch";
   const filtered = hasAnyFilter(plan.audience);
   const total = ready?.eligible ?? preview?.total ?? 0;
+  const perDayValue = Number(perDay);
+  const validPerDay = Number.isInteger(perDayValue) && perDayValue >= 100;
+  const pacingDays = validPerDay && total > 0 ? Math.max(1, Math.ceil(total / perDayValue)) : null;
+  const speedValue = Number(speedShare);
+  const effectiveShare = Number.isFinite(speedValue) && speedValue > 0 ? speedValue : 0.5;
+  const speedFactor = effectiveShare / 0.5;
+  const hourlyRate = senderStatus?.perHour ?? null;
+  const hourlyThroughput = hourlyRate ? hourlyRate * speedFactor : null;
+  const fullEstimate =
+    total > 0 && hourlyThroughput ? durationLabel(total / hourlyThroughput) : null;
+  const gradualLimit = senderStatus?.dailyLimit ?? null;
+  const gradualDays =
+    ready?.planDays ??
+    (gradualLimit && total > 0 ? Math.max(1, Math.ceil(total / gradualLimit)) : null);
+  const gradualEstimate = daysLabel(gradualDays);
+  const rampRequired = ready?.verdict === "ramp_required";
+  const pacingBlock =
+    rampRequired && pacingMode !== "recommended"
+      ? "Richiesto il ritmo graduale."
+      : pacingMode === "perDay" && !validPerDay
+        ? "Minimo 100 al giorno."
+        : null;
   const sendBlock = !setup.ready
-    ? (setup.problem ?? "Completa il mittente.")
+    ? (setup.problem ?? "Scegli il mittente.")
     : !filtered
-      ? "Scrivi a chi mandarla."
-      : null;
+      ? "Scegli i destinatari."
+      : pacingBlock;
+  const aiChanges = ai ? (
+    <div className="email-ai-changes">
+      <span>
+        {scoreChange
+          ? `Voto da ${scoreChange.from} a ${scoreChange.to}.`
+          : "Email modificata. Il voto complessivo dipende anche da dominio, indirizzo e rodaggio."}
+      </span>
+      <button
+        type="button"
+        className="email-link"
+        disabled={working}
+        onClick={() => {
+          setContent(ai.before);
+          setAi(null);
+        }}
+      >
+        Annulla
+      </button>
+      {ai.changes.length > 0 && (
+        <details>
+          <summary>Cosa è cambiato</summary>
+          <ul>
+            {ai.changes.map((change) => (
+              <li key={change}>{change}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
+  ) : null;
 
   return (
-    <Card className="island-section">
-      <CardHeader className="section-heading section-heading-row">
-        <h2 className="email-title">{content.name || "Nuova email"}</h2>
-        <Button variant="ghost" size="sm" onClick={() => void restart()} disabled={busy !== null}>
-          <Icon name="delete" size={14} className="size-3.5" />
-          Elimina bozza
-        </Button>
-      </CardHeader>
-      <CardContent className="email-workbench">
-        <EmailPreview
-          draftId={nightmail.draftId}
-          senderName={setup.sender?.name ?? ""}
-          subject={content.subject}
-          previewText={content.previewText}
-          review={review}
-          busy={working}
-          error={problem}
-          onClientHints={setClientHints}
-        />
-        <div className="email-assistant">
-          <section className="email-block" aria-label="Destinatari">
-            <h3 className="email-block-title">Destinatari</h3>
-            {filtered ? (
-              <>
-                <p className="email-count">
-                  <strong>{preview ? number(preview.total) : "…"}</strong>
-                  <span>contatti</span>
-                  {preview && preview.byArea.length > 0 && (
-                    <span className="email-areas">
-                      {preview.byArea.map((area) => (
-                        <span key={area.name}>
-                          {area.name} <strong>{number(area.count)}</strong>
-                        </span>
-                      ))}
-                    </span>
-                  )}
-                </p>
-                <div className="email-chips">
-                  {AUDIENCE_GROUPS.map(({ key, label }) => (
-                    <SelectionChips
-                      key={key}
-                      label={label}
-                      selection={plan.audience[key]}
-                      disabled={locked}
-                      onChange={(selection) => updateAudience({ [key]: selection })}
-                    />
-                  ))}
-                </div>
-                {preview &&
-                  hasArea(plan.audience) &&
-                  (preview.unknownArea > 0 || plan.audience.includeUnknownArea) && (
-                    <label className="email-check">
-                      <input
-                        type="checkbox"
-                        disabled={locked}
-                        checked={plan.audience.includeUnknownArea}
-                        onChange={(event) =>
-                          updateAudience({ includeUnknownArea: event.currentTarget.checked })
-                        }
-                      />
-                      Anche chi non ha una zona ({number(preview.unknownArea)})
-                    </label>
-                  )}
-              </>
-            ) : (
-              <p className="settings-note">Nessun destinatario scelto.</p>
-            )}
-            <form
-              className="email-inline-ask"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void changeAudience(audienceAsk);
-              }}
-            >
-              <Input
-                aria-label="Cambia destinatari"
-                value={audienceAsk}
-                disabled={busy !== null}
-                onChange={(event) => setAudienceAsk(event.target.value)}
-                placeholder={filtered ? "Cambia: es. solo Lombardia" : "Es. parrocchie del Nord"}
-              />
-              <Button
-                type="submit"
-                variant="outline"
-                size="sm"
-                disabled={!audienceAsk.trim() || busy !== null}
-              >
-                {busy === "audience" ? "Cerco…" : filtered ? "Cambia" : "Scegli"}
-              </Button>
-            </form>
-          </section>
-
-          <section
-            className="email-block email-verdict"
-            aria-label="Stato dell'email"
-            data-tone={verdict.tone}
-            aria-live="polite"
-          >
-            <p className="email-verdict-line">
-              <span className="email-verdict-dot" aria-hidden />
-              {verdict.text}
-            </p>
-            <Button
-              className="email-improve"
-              onClick={() => void improve()}
-              disabled={working || !nightmail.draftId}
-            >
-              <Icon name="sparkle" size={16} className="size-4" />
-              {aiBusy === "Miglioro l'email…" ? "Miglioro…" : "Migliora"}
-            </Button>
-            {check?.findings.some((finding) => finding.ruleId === "postal-address") && (
-              <PostalAddressFix
-                setup={setup}
-                onSetupChange={onSetupChange}
-                onSaved={nightmail.recheck}
-              />
-            )}
-            {ai && (
-              <div className="email-ai-changes">
-                <span>
-                  {scoreChange
-                    ? `Voto da ${scoreChange.from} a ${scoreChange.to}.`
-                    : "L'IA ha modificato l'email."}
-                </span>
-                <button
-                  type="button"
-                  className="email-link"
-                  disabled={working}
-                  onClick={() => {
-                    autoFix.current = 0;
-                    setContent(ai.before);
-                    setAi(null);
-                  }}
-                >
-                  Annulla
-                </button>
-                {ai.changes.length > 0 && (
-                  <details>
-                    <summary>Cosa è cambiato</summary>
-                    <ul>
-                      {ai.changes.map((change) => (
-                        <li key={change}>{change}</li>
-                      ))}
-                    </ul>
-                  </details>
-                )}
-              </div>
-            )}
-            {check && <CheckDetails check={check} />}
-          </section>
-
-          <form
-            className="email-block email-ask-ai"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void askAi(ask);
+    <Card className="island-section email-studio">
+      <CardHeader className="email-studio-header">
+        <span className="email-title-field" data-value={content.name || "Nuova email"}>
+          <input
+            className="email-title-input"
+            aria-label="Nome campagna"
+            value={content.name}
+            size={1}
+            maxLength={120}
+            placeholder="Nuova email"
+            disabled={locked}
+            onChange={(event) => editByHand({ name: event.target.value })}
+            onBlur={() => {
+              if (!content.name.trim()) editByHand({ name: "Nuova email" });
             }}
-          >
-            <h3 className="email-block-title">Modifica</h3>
-            <textarea
-              aria-label="Modifica da chiedere all'IA"
-              className="native-textarea"
-              rows={2}
-              value={ask}
-              onChange={(event) => setAsk(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  void askAi(ask);
-                }
-              }}
-              placeholder="Es. aggiungi la data: 12 marzo"
-            />
-            <div className="email-ask-row">
-              <div className="email-suggestions">
-                {SUGGESTIONS.map((suggestion) => (
-                  <button
-                    key={suggestion}
-                    type="button"
-                    disabled={working}
-                    onClick={() => void askAi(suggestion)}
-                  >
-                    {suggestion}
-                  </button>
-                ))}
-              </div>
+          />
+        </span>
+        <span className="email-studio-eyebrow">Bozza</span>
+        <Tooltip>
+          <TooltipTrigger
+            render={
               <Button
-                type="button"
                 variant="ghost"
-                size="sm"
-                disabled={working}
-                onClick={() => void addImage()}
+                size="icon-sm"
+                className="email-studio-delete"
+                aria-label="Elimina bozza"
+                disabled={busy !== null}
+                onClick={() => void restart()}
               >
-                <Icon name="plus" size={14} className="size-3.5" />
-                Immagine
+                <Icon name="delete" size={16} className="size-4" />
               </Button>
-              <Button type="submit" size="sm" variant="outline" disabled={!ask.trim() || working}>
-                <Icon name="sparkle" size={14} className="size-3.5" />
-                Modifica
-              </Button>
-            </div>
-            <details className="email-manual">
-              <summary>Modifica a mano</summary>
-              <Field label="Oggetto">
-                <Input
+            }
+          />
+          <TooltipContent>Elimina bozza</TooltipContent>
+        </Tooltip>
+      </CardHeader>
+      <CardContent className="email-studio-content">
+        <div className="email-studio-tabs" role="tablist" aria-label="Passaggi dell'email">
+          {(
+            [
+              ["write", "1", "Scrivi"],
+              ["send", "2", "Invia"],
+            ] as const
+          ).map(([tab, step, label]) => (
+            <button
+              key={tab}
+              type="button"
+              role="tab"
+              aria-selected={studioTab === tab}
+              onClick={() => setStudioTab(tab)}
+            >
+              <span className="email-tab-step">{step}</span>
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {studioTab === "write" && (
+          <>
+            <div className="email-meta">
+              <div className="email-meta-field">
+                <span>Da</span>
+                <div className="email-meta-from">
+                  <strong>{setup.sender?.name ?? "Mittente da scegliere"}</strong>
+                  <span className="text-faint">{setup.sender?.email ?? ""}</span>
+                </div>
+              </div>
+              <label className="email-meta-field">
+                <span>Oggetto</span>
+                <input
+                  className="email-meta-input"
                   aria-label="Oggetto"
                   value={content.subject}
+                  maxLength={200}
                   onChange={(event) => editByHand({ subject: event.target.value })}
                 />
-              </Field>
-              <Field label="Anteprima nella casella">
-                <Input
+              </label>
+              <label className="email-meta-field">
+                <span>Anteprima</span>
+                <input
+                  className="email-meta-input"
                   aria-label="Frase di anteprima"
                   value={content.previewText}
                   maxLength={150}
                   onChange={(event) => editByHand({ previewText: event.target.value })}
                 />
-              </Field>
-              <Field label="Codice del messaggio">
-                <textarea
-                  aria-label="Codice del messaggio"
-                  className="native-textarea email-html-input"
-                  rows={10}
-                  spellCheck={false}
-                  value={content.html}
-                  onChange={(event) => editByHand({ html: event.target.value })}
+              </label>
+              <label className="email-meta-field">
+                <span>Indirizzo postale (facoltativo)</span>
+                <input
+                  className="email-meta-input"
+                  aria-label="Indirizzo postale"
+                  placeholder="Via, numero civico, CAP, città"
+                  value={postalAddress}
+                  disabled={savingProfile}
+                  onChange={(event) => setPostalAddress(event.target.value)}
+                  onBlur={() => void saveProfile()}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      void saveProfile();
+                    }
+                  }}
                 />
-              </Field>
-            </details>
-          </form>
+              </label>
+            </div>
 
-          <div className="email-send">
-            <Button
-              variant="outline"
-              onClick={() => void sendTest()}
-              disabled={busy !== null || working || !nightmail.draftId || !setup.sender}
-              title={setup.sender ? `Arriva a ${setup.sender.email}` : undefined}
+            <div className="email-studio-stage">
+              <nav className="email-toolrail" aria-label="Strumenti di modifica">
+                <RailButton
+                  icon="sparkle"
+                  label="Migliora con l'IA"
+                  disabled={working || !nightmail.draftId}
+                  onClick={() => void improve()}
+                />
+                <RailButton
+                  icon="file"
+                  label={htmlView ? "Anteprima" : "HTML"}
+                  onClick={() => setHtmlView((value) => !value)}
+                />
+                <RailButton icon="play" label="Invia" onClick={() => setStudioTab("send")} />
+                {ai && (
+                  <RailButton
+                    icon="stop"
+                    label="Annulla IA"
+                    disabled={working}
+                    onClick={() => {
+                      setContent(ai.before);
+                      setAi(null);
+                    }}
+                  />
+                )}
+              </nav>
+              <div className="email-stage-canvas">
+                {htmlView ? (
+                  <EmailHtmlEditor html={content.html} onChange={(html) => editByHand({ html })} />
+                ) : (
+                  <EmailPreview
+                    draftId={nightmail.draftId}
+                    review={review}
+                    busy={working}
+                    error={problem}
+                    overlay={aiBusy}
+                  />
+                )}
+              </div>
+            </div>
+
+            {problem && <p className="email-inline-error">{problem}</p>}
+
+            <form
+              className="email-ai-bar"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void askAi(ask);
+              }}
             >
-              {busy === "test" ? "Invio la prova…" : "Mandami una prova"}
-            </Button>
-            <Button
-              onClick={() => void send()}
-              disabled={
-                busy !== null ||
-                working ||
-                !nightmail.draftId ||
-                !preview?.total ||
-                sendBlock !== null
-              }
-            >
-              <Icon name="play" size={16} className="size-4" />
-              {busy === "attach"
-                ? "Preparo i destinatari…"
-                : busy === "launch"
-                  ? "Avvio…"
-                  : `Invia a ${number(total)} contatti`}
-            </Button>
+              <div className="email-ai-bar-title">
+                <Icon name="sparkle" size={16} className="size-4" />
+                <strong>Modifica con l'IA</strong>
+              </div>
+              <textarea
+                aria-label="Modifica da chiedere all'IA"
+                className="native-textarea"
+                rows={2}
+                value={ask}
+                onChange={(event) => setAsk(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    void askAi(ask);
+                  }
+                }}
+                placeholder="Cosa vuoi cambiare?"
+              />
+              <div className="email-ask-row">
+                <div className="email-suggestions">
+                  {SUGGESTIONS.map((suggestion) => (
+                    <button
+                      key={suggestion}
+                      type="button"
+                      disabled={working}
+                      onClick={() => void askAi(suggestion)}
+                    >
+                      {suggestion}
+                    </button>
+                  ))}
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={working}
+                  onClick={() => void addImage()}
+                >
+                  <Icon name="plus" size={14} className="size-3.5" />
+                  Allega
+                </Button>
+                <Button type="submit" size="sm" variant="outline" disabled={!ask.trim() || working}>
+                  <Icon name="sparkle" size={14} className="size-3.5" />
+                  Applica
+                </Button>
+              </div>
+            </form>
+
+            {aiChanges}
+          </>
+        )}
+
+        {studioTab === "send" && (
+          <div className="email-studio-panel">
+            <section className="email-block" aria-label="Destinatari">
+              <h3 className="email-block-title">Destinatari</h3>
+              {filtered ? (
+                <>
+                  <p className="email-count">
+                    <strong>{preview ? number(preview.total) : "…"}</strong>
+                    <span>contatti</span>
+                    {preview && preview.byArea.length > 0 && (
+                      <span className="email-areas">
+                        {preview.byArea.map((area) => (
+                          <span key={area.name}>
+                            {area.name} <strong>{number(area.count)}</strong>
+                          </span>
+                        ))}
+                      </span>
+                    )}
+                  </p>
+                  <div className="email-audience-groups">
+                    {plan.audience.groups.map((group, index) => (
+                      <div className="email-audience-group" key={index}>
+                        {plan.audience.groups.length > 1 && (
+                          <div className="email-audience-group-head">
+                            <span className="settings-note">Gruppo {index + 1}</span>
+                            <button
+                              type="button"
+                              className="email-link"
+                              disabled={locked}
+                              onClick={() => removeAudienceGroup(index)}
+                            >
+                              Rimuovi
+                            </button>
+                          </div>
+                        )}
+                        <div className="email-chips">
+                          {AUDIENCE_GROUPS.map(({ key, label }) => (
+                            <SelectionChips
+                              key={key}
+                              label={label}
+                              selection={group[key]}
+                              disabled={locked}
+                              onChange={(selection) =>
+                                updateAudienceGroup(index, { [key]: selection })
+                              }
+                            />
+                          ))}
+                          {group.includeUnknownArea && (
+                            <span className="email-chip">
+                              <strong>Anche senza zona</strong>
+                              <button
+                                type="button"
+                                disabled={locked}
+                                aria-label="Togli anche senza zona"
+                                onClick={() =>
+                                  updateAudienceGroup(index, { includeUnknownArea: false })
+                                }
+                              >
+                                &times;
+                              </button>
+                            </span>
+                          )}
+                          {group.excludeUnknownArea && (
+                            <span className="email-chip" data-excluded="true" title="Zona esclusa">
+                              <span className="text-faint">tranne</span>
+                              <strong>Senza zona</strong>
+                              <button
+                                type="button"
+                                disabled={locked}
+                                aria-label="Togli senza zona"
+                                onClick={() =>
+                                  updateAudienceGroup(index, { excludeUnknownArea: false })
+                                }
+                              >
+                                &times;
+                              </button>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <p className="settings-note">Nessun destinatario scelto.</p>
+              )}
+              <form
+                className="email-inline-ask"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void changeAudience(audienceAsk);
+                }}
+              >
+                <Input
+                  aria-label="Cambia destinatari"
+                  value={audienceAsk}
+                  disabled={busy !== null}
+                  onChange={(event) => setAudienceAsk(event.target.value)}
+                  placeholder={filtered ? "Cambia: es. solo Lombardia" : "Es. parrocchie del Nord"}
+                />
+                <Button
+                  type="submit"
+                  variant="outline"
+                  size="sm"
+                  disabled={!audienceAsk.trim() || busy !== null}
+                >
+                  {busy === "audience" ? "Aggiorno…" : filtered ? "Cambia" : "Scegli"}
+                </Button>
+              </form>
+            </section>
+
+            <section className="email-block email-pacing" aria-label="Ritmo di invio">
+              <h3 className="email-block-title">Ritmo</h3>
+              <div className="email-pacing-options" role="radiogroup" aria-label="Ritmo di invio">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={pacingMode === "recommended"}
+                  className="email-pacing-option"
+                  data-tone="recommended"
+                  disabled={working || locked}
+                  onClick={() => setPacingMode("recommended")}
+                >
+                  <span className="email-pacing-option-head">
+                    <strong>Graduale</strong>
+                    <span className="email-pacing-tag" data-tone="recommended">
+                      Consigliato
+                    </span>
+                  </span>
+                  <span className="email-pacing-option-detail">
+                    {gradualLimit ? `${number(gradualLimit)} email al giorno` : "Lotti giornalieri"}
+                  </span>
+                  {gradualEstimate && (
+                    <span className="email-pacing-option-detail text-faint">{gradualEstimate}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={pacingMode === "perDay"}
+                  className="email-pacing-option"
+                  disabled={rampRequired || working || locked}
+                  onClick={() => setPacingMode("perDay")}
+                >
+                  <span className="email-pacing-option-head">
+                    <strong>Personalizzato</strong>
+                  </span>
+                  <span className="email-pacing-option-detail">Scegli tu quanti al giorno</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={pacingMode === "full"}
+                  className="email-pacing-option"
+                  data-tone="danger"
+                  disabled={rampRequired || working || locked}
+                  onClick={() => setPacingMode("full")}
+                >
+                  <span className="email-pacing-option-head">
+                    <strong>Senza limiti</strong>
+                    <span className="email-pacing-tag" data-tone="danger">
+                      Sconsigliato
+                    </span>
+                  </span>
+                  <span className="email-pacing-option-detail">Nessun tetto giornaliero</span>
+                  {fullEstimate && (
+                    <span className="email-pacing-option-detail text-faint">{fullEstimate}</span>
+                  )}
+                </button>
+              </div>
+              {pacingMode === "perDay" && (
+                <div className="email-pacing-row">
+                  <label htmlFor="email-per-day">Al giorno</label>
+                  <input
+                    id="email-per-day"
+                    className="native-number"
+                    type="number"
+                    min={100}
+                    step={100}
+                    value={perDay}
+                    disabled={working || locked}
+                    onChange={(event) => setPerDay(event.target.value)}
+                  />
+                  <span className="settings-note">{daysLabel(pacingDays) ?? "min 100"}</span>
+                </div>
+              )}
+              <div className="email-pacing-speed">
+                <span className="email-pacing-speed-label">Velocità</span>
+                <div className="email-segment" role="radiogroup" aria-label="Velocità di invio">
+                  {[
+                    ["0.5", "Normale"],
+                    ["0.25", "Lenta"],
+                    ["0.1", "Molto lenta"],
+                  ].map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      role="radio"
+                      aria-checked={speedShare === value}
+                      disabled={working || locked}
+                      onClick={() => setSpeedShare(value)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {hourlyThroughput && (
+                  <span className="settings-note">
+                    {`≈ ${number(Math.max(1, Math.round(hourlyThroughput)))} email all'ora`}
+                  </span>
+                )}
+              </div>
+              {rampRequired && <p className="settings-note">Richiesto da Nightmail.</p>}
+            </section>
+          </div>
+        )}
+
+        <div className="email-studio-nav">
+          <div className="email-studio-nav-left">
+            {studioTab === "send" && (
+              <Button variant="outline" size="sm" onClick={() => setStudioTab("write")}>
+                <Icon name="back" size={16} className="size-4" />
+                Indietro
+              </Button>
+            )}
+          </div>
+          <div className="email-studio-nav-right">
             {sendBlock && <span className="settings-note">{sendBlock}</span>}
+            {studioTab === "write" ? (
+              <Button size="sm" onClick={() => setStudioTab("send")}>
+                Continua
+                <Icon name="expand" size={16} className="size-4" />
+              </Button>
+            ) : (
+              <>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void sendTest()}
+                        disabled={busy !== null || working || !nightmail.draftId || !setup.sender}
+                      >
+                        {busy === "test" ? "Invio…" : "Prova"}
+                      </Button>
+                    }
+                  />
+                  <TooltipContent>
+                    {setup.sender ? `Prova a ${setup.sender.email}` : "Scegli prima il mittente"}
+                  </TooltipContent>
+                </Tooltip>
+                <Button
+                  size="sm"
+                  onClick={() => void send()}
+                  disabled={
+                    busy !== null ||
+                    working ||
+                    !nightmail.draftId ||
+                    !preview?.total ||
+                    sendBlock !== null
+                  }
+                >
+                  <Icon name="play" size={16} className="size-4" />
+                  {busy === "attach"
+                    ? "Preparo…"
+                    : busy === "launch"
+                      ? "Avvio…"
+                      : `Invia a ${number(total)}`}
+                </Button>
+              </>
+            )}
           </div>
         </div>
       </CardContent>
@@ -1447,6 +1700,16 @@ function Composer({
 
 const percent = (value: number | null) =>
   value === null ? "—" : `${(value * 100).toLocaleString("it-IT", { maximumFractionDigits: 1 })}%`;
+
+const ISSUE_LABELS: [string, string][] = [
+  ["bounced", "Rimbalzate"],
+  ["complained", "Segnalate come spam"],
+  ["delayed", "Rimandate"],
+  ["rejected", "Rifiutate"],
+  ["suppressed", "Bloccate"],
+  ["rendering_failed", "Errore impaginazione"],
+  ["acceptance_unknown", "Esito incerto"],
+];
 
 function CampaignMetrics({ campaign }: { campaign: CampaignSummary }) {
   const stats = campaign.stats;
@@ -1462,6 +1725,10 @@ function CampaignMetrics({ campaign }: { campaign: CampaignSummary }) {
       : (stats.bounceRate ?? 0) > 0.02
         ? `Molti indirizzi inesistenti (${percent(stats.bounceRate)}).`
         : null;
+  const issues = ISSUE_LABELS.map(([key, label]) => ({
+    label,
+    count: campaign.counts[key] ?? 0,
+  })).filter((issue) => issue.count > 0);
   const total = campaign.recipients ?? 0;
   const done = stats.delivered + stats.bounced;
   return (
@@ -1480,6 +1747,11 @@ function CampaignMetrics({ campaign }: { campaign: CampaignSummary }) {
         ))}
       </dl>
       {warning && <p className="email-metrics-warning">{warning}</p>}
+      {issues.length > 0 && (
+        <p className="settings-note">
+          {issues.map((issue) => `${issue.label} ${number(issue.count)}`).join(" · ")}
+        </p>
+      )}
     </div>
   );
 }
@@ -1498,7 +1770,29 @@ function CampaignList({
   onResume: (id: string) => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
+  const [pacingFor, setPacingFor] = useState<string | null>(null);
+  const [pacingCap, setPacingCap] = useState("250");
+  const [pacingSaving, setPacingSaving] = useState(false);
   const shown = campaigns.filter((campaign) => campaign.id !== openDraft);
+
+  async function slow(campaign: CampaignSummary) {
+    const perDay = Number(pacingCap);
+    if (!Number.isFinite(perDay) || perDay < 100) {
+      toast.error("Il limite giornaliero deve essere almeno 100.");
+      return;
+    }
+    setPacingSaving(true);
+    try {
+      await setEmailCampaignPacing(campaign.id, { perDay });
+      toast.success(`Rallentata: massimo ${number(perDay)} al giorno`);
+      setPacingFor(null);
+      onChanged();
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setPacingSaving(false);
+    }
+  }
 
   async function control(campaign: CampaignSummary, action: "pause" | "resume" | "cancel") {
     if (
@@ -1588,6 +1882,20 @@ function CampaignList({
                   </span>
                 )}
                 {note && <span className="settings-note email-campaign-note">{note}</span>}
+                {campaign.pacing?.perDay != null && (
+                  <span className="settings-note">
+                    Rallentata: massimo {number(campaign.pacing.perDay)} al giorno
+                    {campaign.pacing.windowExpanded > 0
+                      ? `, ${number(campaign.pacing.windowExpanded)} già partite`
+                      : ""}
+                    .
+                  </span>
+                )}
+                {campaign.pacing?.planDays ? (
+                  <span className="settings-note">
+                    Piano graduale in {campaign.pacing.planDays} giorni.
+                  </span>
+                ) : null}
                 <CampaignMetrics campaign={campaign} />
               </div>
               <div className="actions-row">
@@ -1621,6 +1929,19 @@ function CampaignList({
                     Pausa
                   </Button>
                 )}
+                {["sending", "scheduled"].includes(campaign.state) && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={busy !== null || pacingSaving}
+                    onClick={() => {
+                      setPacingFor(campaign.id);
+                      setPacingCap(String(campaign.pacing?.perDay ?? 250));
+                    }}
+                  >
+                    Rallenta
+                  </Button>
+                )}
                 {campaign.state === "paused" && (
                   <Button
                     variant="outline"
@@ -1643,6 +1964,38 @@ function CampaignList({
                   </Button>
                 )}
               </div>
+              {pacingFor === campaign.id && (
+                <form
+                  className="email-campaign-pacing"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void slow(campaign);
+                  }}
+                >
+                  <label htmlFor={`pacing-${campaign.id}`}>Massimo al giorno</label>
+                  <input
+                    id={`pacing-${campaign.id}`}
+                    className="native-number"
+                    type="number"
+                    min={100}
+                    step={100}
+                    value={pacingCap}
+                    onChange={(event) => setPacingCap(event.target.value)}
+                  />
+                  <Button type="submit" size="sm" disabled={pacingSaving}>
+                    {pacingSaving ? "Salvo…" : "Applica"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={pacingSaving}
+                    onClick={() => setPacingFor(null)}
+                  >
+                    Annulla
+                  </Button>
+                </form>
+              )}
             </article>
           );
         })}
@@ -1654,12 +2007,13 @@ function CampaignList({
 export function EmailPage({
   active,
   onContactsChanged,
+  onOpenSettings,
 }: {
   active: boolean;
   onContactsChanged: () => void;
+  onOpenSettings?: () => void;
 }) {
   const [setup, setSetup] = useState<EmailSetup | null>(null);
-  const [showSetup, setShowSetup] = useState(false);
   const [campaigns, setCampaigns] = useState<CampaignSummary[]>([]);
   const [loadingCampaigns, setLoadingCampaigns] = useState(false);
   const [senderStatus, setSenderStatus] = useState<SenderStatus | null>(null);
@@ -1694,7 +2048,9 @@ export function EmailPage({
       (result) => {
         if (result.added > 0) {
           onContactsChanged();
-          toast.info(`${number(result.added)} disiscritti aggiunti alla blacklist`);
+          toast.info(`${number(result.added)} contatti aggiunti alla blacklist`, {
+            description: "Disiscritti, segnalazioni spam o bounce permanenti da Nightmail.",
+          });
         }
       },
       () => undefined,
@@ -1715,11 +2071,11 @@ export function EmailPage({
             <h1>Email</h1>
             <p className="topbar-description">Prepara e invia le tue email.</p>
           </div>
-          {hasSender && setup?.sender && (
+          {setup && (
             <div className="header-metrics">
-              <Button variant="ghost" onClick={() => setShowSetup((value) => !value)}>
+              <Button variant="ghost" onClick={() => onOpenSettings?.()}>
                 <Icon name="settings" size={16} className="size-4 text-faint" />
-                {setup.sender.name}
+                Impostazioni
               </Button>
             </div>
           )}
@@ -1731,17 +2087,20 @@ export function EmailPage({
           <SenderStrip status={senderStatus} />
         </div>
       )}
-      {setup && (!hasSender || showSetup) && (
-        <SetupCard
-          key={JSON.stringify(setup)}
-          setup={setup}
-          onChange={setSetup}
-          onClose={hasSender ? () => setShowSetup(false) : undefined}
-        />
+      {setup && !hasSender && (
+        <Card className="island-section">
+          <CardContent className="email-setup">
+            <p className="settings-note">
+              {setup.problem ?? "Collega Nightmail e scegli il mittente nelle Impostazioni."}
+            </p>
+            <Button onClick={() => onOpenSettings?.()}>Apri Impostazioni</Button>
+          </CardContent>
+        </Card>
       )}
       {setup && hasSender && (
         <Composer
           setup={setup}
+          senderStatus={senderStatus}
           active={active}
           resume={resume}
           onCampaignsChanged={refreshCampaigns}

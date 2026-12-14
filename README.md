@@ -62,7 +62,7 @@ usare dati sintetici, per esempio `utente@example.test`.
 
 ## Uso responsabile
 
-L'app raccoglie indirizzi da file e siti web e non invia messaggi. Chi la usa è titolare del trattamento dei dati che importa o raccoglie e
+L'app raccoglie indirizzi da file e siti web; le campagne email vengono inviate tramite Nightmail solo quando l'utente le avvia. Chi la usa è titolare del trattamento dei dati che importa o raccoglie e
 deve rispettare il GDPR e le norme sulle comunicazioni commerciali (base
 giuridica, informativa, opposizione). Il software è fornito senza garanzie,
 secondo la licenza MIT.
@@ -76,6 +76,18 @@ contatto: l'evidenza conservata passa in quarantena e richiede una nuova
 verifica. La cancellazione massiva di contatti o esclusi non è esposta
 nell'interfaccia; un assistente MCP può eliminare un'intera categoria o
 sottocategoria con `delete_contacts_by_filter`.
+
+## Email, disiscrizioni e reputazione
+
+Le campagne partono dal mittente scelto e usano lo stesso indirizzo anche come
+Reply-To, così le risposte arrivano alla casella del mittente. Nightmail aggiunge
+a ogni campagna il link di disiscrizione e l'header one-click: senza topic ogni
+disiscrizione ferma tutte le comunicazioni marketing. L'app sincronizza
+periodicamente disiscritti e contatti soppressi da Nightmail (segnalazioni spam,
+bounce permanenti, indirizzi non validi) con la blacklist locale, così non
+vengono più inclusi nelle campagne successive; bounce temporanei e ritardi non
+vengono bloccati. Le campagne con troppi rimbalzi o segnalazioni vengono messe
+in pausa automaticamente.
 
 ## Accesso per assistenti (MCP)
 

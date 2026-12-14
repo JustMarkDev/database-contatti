@@ -1455,7 +1455,32 @@ fn geographic_filter_aliases(column: &str, value: &str) -> Vec<String> {
     let norm_val = crate::gazetteer::norm(value);
     let mut tokens = vec![value.to_owned()];
 
-    if column == "regione" {
+    if column == "macroarea" {
+        let regions: &[&str] = match norm_val.as_str() {
+            "nord" => &[
+                "Piemonte",
+                "Valle d'Aosta",
+                "Liguria",
+                "Lombardia",
+                "Trentino Alto Adige",
+                "Veneto",
+                "Friuli Venezia Giulia",
+                "Emilia Romagna",
+            ],
+            "centro" => &["Toscana", "Umbria", "Marche", "Lazio"],
+            "sud" => &[
+                "Abruzzo",
+                "Molise",
+                "Campania",
+                "Puglia",
+                "Basilicata",
+                "Calabria",
+            ],
+            "isole" => &["Sicilia", "Sardegna"],
+            _ => &[],
+        };
+        tokens.extend(regions.iter().map(|region| (*region).to_owned()));
+    } else if column == "regione" {
         if norm_val.contains("valle") || norm_val == "vda" || norm_val == "aosta" {
             tokens.extend(
                 [
@@ -1762,8 +1787,13 @@ pub(crate) fn filter_where(filters: &ListFilters) -> (String, Vec<String>) {
                 }
                 continue;
             }
+            let match_column = if column == "macroarea" {
+                "coalesce(contacts.macroarea,'') || ' ' || coalesce(contacts.regione,'')"
+            } else {
+                column
+            };
             let token_match = format!(
-                "lower(replace(replace(replace(replace(replace(coalesce({column},''),'’',\"'\"),'‘',\"'\"),'´',\"'\"),'`',\"'\"),'-',' ')) LIKE '%' || lower(replace(replace(replace(replace(replace(?,'’',\"'\"),'‘',\"'\"),'´',\"'\"),'`',\"'\"),'-',' ')) || '%'"
+                "lower(replace(replace(replace(replace(replace(coalesce({match_column},''),'’',\"'\"),'‘',\"'\"),'´',\"'\"),'`',\"'\"),'-',' ')) LIKE '%' || lower(replace(replace(replace(replace(replace(?,'’',\"'\"),'‘',\"'\"),'´',\"'\"),'`',\"'\"),'-',' ')) || '%'"
             );
             let mut inc_tokens = Vec::new();
             for val in &filter.include {
@@ -1785,10 +1815,12 @@ pub(crate) fn filter_where(filters: &ListFilters) -> (String, Vec<String>) {
                 }
             }
             if !exc_tokens.is_empty() {
-                clauses.push(format!(
-                    "({column} IS NULL OR NOT ({}))",
-                    vec![token_match; exc_tokens.len()].join(" OR ")
-                ));
+                let matches = vec![token_match; exc_tokens.len()].join(" OR ");
+                if column == "macroarea" {
+                    clauses.push(format!("NOT ({matches})"));
+                } else {
+                    clauses.push(format!("({column} IS NULL OR NOT ({matches}))"));
+                }
                 values.extend(exc_tokens);
             }
             continue;

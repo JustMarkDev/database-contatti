@@ -707,13 +707,18 @@ export type Page = "contacts" | "search" | "email" | "excluded" | "settings" | "
 
 export type EmailSelection = { include: string[]; exclude: string[] };
 
-export type CampaignAudience = {
+export type AudienceGroup = {
   category: EmailSelection;
   subcategory: EmailSelection;
   macroarea: EmailSelection;
   regione: EmailSelection;
   includeUnknownArea: boolean;
+  excludeUnknownArea: boolean;
 };
+
+export type CampaignAudience = { groups: AudienceGroup[] };
+
+export type AudienceChange = { audience: CampaignAudience; summary: string };
 
 export type EmailSender = { email: string; name: string };
 
@@ -722,15 +727,29 @@ export type EmailSetup = {
   keyFromEnv: boolean;
   workspaceName: string | null;
   postalAddress: string | null;
-  domains: { name: string; ready: boolean; sending: string }[];
+  domains: SenderDomain[];
   sender: EmailSender | null;
   ready: boolean;
   problem: string | null;
 };
 
+export type SenderDomain = {
+  name: string;
+  ready: boolean;
+  sending: string;
+  dmarc: DmarcStatus | null;
+};
+
+export type DmarcStatus = {
+  status: string;
+  record: string | null;
+  source: string | null;
+  alignmentDkim: boolean;
+  alignmentSpf: boolean;
+};
+
 export type AudiencePreview = {
   total: number;
-  unknownArea: number;
   byArea: { name: string; count: number }[];
   sample: string[];
   recentlyMailed: number;
@@ -763,9 +782,24 @@ export type CampaignSummary = {
   verdict: string | null;
   advice: string | null;
   planDays: number | null;
+  pacing: CampaignPacingInfo | null;
   stats: CampaignStats | null;
   heldBack: number | null;
   guard: string | null;
+};
+
+export type CampaignPacingInfo = {
+  perDay: number | null;
+  rateShare: number | null;
+  windowExpanded: number;
+  nextWindowAt: string | null;
+  planDays: number | null;
+};
+
+export type EmailPacing = {
+  mode: "recommended" | "perDay" | "full";
+  perDay: number | null;
+  rateShare: number;
 };
 
 export type CampaignStats = {
@@ -837,9 +871,13 @@ export type DraftReview = {
 export type ClientPreview = {
   client: string;
   label: string;
+  family: string;
+  device: "desktop" | "mobile";
+  theme: "light" | "dark";
   mobile: boolean;
   html: string;
   severity: "error" | "warning" | null;
+  issues: string[];
   notes: string[];
   hints: string[];
 };
@@ -851,6 +889,7 @@ export type SenderStatus = {
   score: number | null;
   grade: string | null;
   estimate: number | null;
+  target: number | null;
   dailyLimit: number | null;
   unlimited: boolean;
   perHour: number | null;

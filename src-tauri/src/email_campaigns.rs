@@ -5,6 +5,9 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const KEY_SETTING: &str = "nightmail_api_key";
@@ -39,26 +42,55 @@ impl Selection {
             exclude: self.exclude.clone(),
         }
     }
+
+    fn include_filter(&self) -> FieldFilter {
+        FieldFilter {
+            include: self.include.clone(),
+            exclude: Vec::new(),
+        }
+    }
+
+    fn exclude_filter(&self) -> FieldFilter {
+        FieldFilter {
+            include: Vec::new(),
+            exclude: self.exclude.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub(crate) struct CampaignAudience {
+pub(crate) struct AudienceGroup {
     pub(crate) category: Selection,
     pub(crate) subcategory: Selection,
     pub(crate) macroarea: Selection,
     pub(crate) regione: Selection,
     pub(crate) include_unknown_area: bool,
+    pub(crate) exclude_unknown_area: bool,
 }
 
-impl CampaignAudience {
-    fn has_area(&self) -> bool {
-        !self.macroarea.is_empty() || !self.regione.is_empty()
+impl AudienceGroup {
+    fn has_filters(&self) -> bool {
+        !self.category.is_empty()
+            || !self.subcategory.is_empty()
+            || !self.macroarea.is_empty()
+            || !self.regione.is_empty()
+            || self.exclude_unknown_area
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct CampaignAudience {
+    pub(crate) groups: Vec<AudienceGroup>,
 }
 
 const UNKNOWN_AREA: &str =
     "(coalesce(contacts.macroarea,'')='' AND coalesce(contacts.regione,'')='')";
+
+const DELIVERABLE_CONTACTS: &str = "contacts.is_exportable=1 AND contacts.is_pec=0 AND \
+    contacts.classification_state NOT IN ('conflicting','taxonomy_gap') AND \
+    contacts.is_disposable=0 AND contacts.is_placeholder=0 AND contacts.is_typo_suspected=0";
 
 pub(crate) const RECENT_DAYS: i64 = 30;
 
@@ -86,35 +118,77 @@ pub(crate) fn audience_where(audience: &CampaignAudience) -> (String, Vec<String
     (sql, values)
 }
 
-fn audience_where_all(audience: &CampaignAudience) -> (String, Vec<String>) {
-    let base = ListFilters {
-        category: audience.category.to_filter(),
-        subcategory: audience.subcategory.to_filter(),
+fn filter_extra(filters: &ListFilters) -> (String, Vec<String>) {
+    let (sql, values) = crate::contacts::filter_where(filters);
+    let rest = sql
+        .strip_prefix("WHERE contacts.is_exportable=1")
+        .unwrap_or(&sql)
+        .trim();
+    let rest = rest.strip_prefix("AND ").unwrap_or(rest).trim();
+    (rest.to_owned(), values)
+}
+
+fn audience_group_condition(group: &AudienceGroup) -> (String, Vec<String>) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    let (category_sql, category_values) = filter_extra(&ListFilters {
+        category: group.category.to_filter(),
+        subcategory: group.subcategory.to_filter(),
         ..ListFilters::default()
-    };
-    let (mut sql, mut values) = crate::contacts::filter_where(&base);
-    sql.push_str(
-        " AND contacts.is_pec=0 AND contacts.classification_state NOT IN ('conflicting','taxonomy_gap') \
-         AND contacts.is_disposable=0 AND contacts.is_placeholder=0 AND contacts.is_typo_suspected=0",
-    );
-    if !audience.has_area() {
-        return (sql, values);
+    });
+    if !category_sql.is_empty() {
+        clauses.push(format!("({category_sql})"));
+        values.extend(category_values);
     }
-    let area = ListFilters {
-        macroarea: audience.macroarea.to_filter(),
-        regione: audience.regione.to_filter(),
+    let (include_sql, include_values) = filter_extra(&ListFilters {
+        macroarea: group.macroarea.include_filter(),
+        regione: group.regione.include_filter(),
         ..ListFilters::default()
-    };
-    let (area_sql, area_values) = crate::contacts::filter_where(&area);
-    let area_clause = area_sql
-        .trim_start_matches("WHERE contacts.is_exportable=1 AND ")
-        .to_owned();
-    if audience.include_unknown_area {
-        sql.push_str(&format!(" AND (({area_clause}) OR {UNKNOWN_AREA})"));
+    });
+    let (exclude_sql, exclude_values) = filter_extra(&ListFilters {
+        macroarea: group.macroarea.exclude_filter(),
+        regione: group.regione.exclude_filter(),
+        ..ListFilters::default()
+    });
+    if !include_sql.is_empty() {
+        if group.include_unknown_area && !group.exclude_unknown_area {
+            clauses.push(format!("(({include_sql}) OR {UNKNOWN_AREA})"));
+        } else {
+            clauses.push(format!("({include_sql})"));
+        }
+        values.extend(include_values);
+    }
+    if !exclude_sql.is_empty() {
+        clauses.push(format!("({exclude_sql})"));
+        values.extend(exclude_values);
+    }
+    if group.exclude_unknown_area {
+        clauses.push(format!("NOT {UNKNOWN_AREA}"));
+    }
+    if clauses.is_empty() {
+        ("1=1".to_owned(), values)
     } else {
-        sql.push_str(&format!(" AND ({area_clause}) AND NOT {UNKNOWN_AREA}"));
+        (clauses.join(" AND "), values)
     }
-    values.extend(area_values);
+}
+
+fn audience_where_all(audience: &CampaignAudience) -> (String, Vec<String>) {
+    let groups: Vec<&AudienceGroup> = audience
+        .groups
+        .iter()
+        .filter(|group| group.has_filters())
+        .collect();
+    let mut values: Vec<String> = Vec::new();
+    let mut sql = format!("WHERE {DELIVERABLE_CONTACTS}");
+    if !groups.is_empty() {
+        let mut conditions: Vec<String> = Vec::new();
+        for group in groups {
+            let (condition, mut group_values) = audience_group_condition(group);
+            conditions.push(format!("({condition})"));
+            values.append(&mut group_values);
+        }
+        sql.push_str(&format!(" AND ({})", conditions.join(" OR ")));
+    }
     (sql, values)
 }
 
@@ -129,7 +203,6 @@ pub(crate) struct AreaCount {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AudiencePreview {
     total: usize,
-    unknown_area: usize,
     by_area: Vec<AreaCount>,
     sample: Vec<String>,
     recently_mailed: usize,
@@ -162,15 +235,6 @@ pub(crate) fn preview_audience(
         .map_err(|error| error.to_string())?
         .max(0) as usize;
     let recently_mailed = recently_mailed.saturating_sub(total);
-    let unknown_area = if audience.has_area() && !audience.include_unknown_area {
-        let widened = CampaignAudience {
-            include_unknown_area: true,
-            ..audience.clone()
-        };
-        count_audience(db, &widened)?.saturating_sub(total)
-    } else {
-        0
-    };
     let (where_sql, values) = audience_where(audience);
     let mut statement = db
         .prepare(&format!(
@@ -200,7 +264,6 @@ pub(crate) fn preview_audience(
         .map_err(|error| error.to_string())?;
     Ok(AudiencePreview {
         total,
-        unknown_area,
         by_area,
         sample,
         recently_mailed,
@@ -544,6 +607,17 @@ pub(crate) struct SenderDomain {
     name: String,
     ready: bool,
     sending: String,
+    dmarc: Option<DmarcStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DmarcStatus {
+    status: String,
+    record: Option<String>,
+    source: Option<String>,
+    alignment_dkim: bool,
+    alignment_spf: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -745,10 +819,21 @@ pub(crate) fn sender_domains(domains: &Value) -> Vec<SenderDomain> {
         .flatten()
         .filter(|domain| domain["builtIn"].as_bool() != Some(true))
         .filter_map(|domain| {
+            let dmarc = &domain["dmarc"];
             Some(SenderDomain {
                 name: domain["name"].as_str()?.to_owned(),
                 ready: domain["sending"].as_str() == Some("verified"),
                 sending: domain["sending"].as_str().unwrap_or("pending").to_owned(),
+                dmarc: dmarc["status"].as_str().map(|status| DmarcStatus {
+                    status: status.to_owned(),
+                    record: dmarc["record"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .filter(|record| !record.trim().is_empty()),
+                    source: dmarc["source"].as_str().map(str::to_owned),
+                    alignment_dkim: dmarc["alignment"]["dkim"].as_bool().unwrap_or_default(),
+                    alignment_spf: dmarc["alignment"]["spf"].as_bool().unwrap_or_default(),
+                }),
             })
         })
         .collect()
@@ -988,25 +1073,58 @@ fn text(value: &Value, key: &str, fallback: &str, limit: usize) -> String {
         .collect()
 }
 
-pub(crate) fn parse_campaign_plan(
-    answer: &Value,
-    taxonomy: &crate::lead_ai::Taxonomy,
-    request: &str,
-) -> CampaignPlan {
+fn taxonomy_lists(taxonomy: &crate::lead_ai::Taxonomy) -> (Vec<&str>, Vec<&str>) {
     let categories: Vec<&str> = taxonomy.iter().map(|(name, _)| name.as_str()).collect();
     let subcategories: Vec<&str> = taxonomy
         .iter()
         .flat_map(|(_, names)| names.iter().map(String::as_str))
         .collect();
-    let audience = CampaignAudience {
-        category: pick(&answer["category"], &categories),
-        subcategory: pick(&answer["subcategory"], &subcategories),
-        macroarea: pick(&answer["macroarea"], &MACROAREAS),
-        regione: pick(&answer["regione"], crate::parsing::REGIONS),
-        include_unknown_area: false,
-    };
+    (categories, subcategories)
+}
+
+fn parse_audience_group(
+    value: &Value,
+    categories: &[&str],
+    subcategories: &[&str],
+) -> AudienceGroup {
+    AudienceGroup {
+        category: pick(&value["category"], categories),
+        subcategory: pick(&value["subcategory"], subcategories),
+        macroarea: pick(&value["macroarea"], &MACROAREAS),
+        regione: pick(&value["regione"], crate::parsing::REGIONS),
+        include_unknown_area: value["includeUnknownArea"].as_bool().unwrap_or(false),
+        exclude_unknown_area: value["excludeUnknownArea"].as_bool().unwrap_or(false),
+    }
+}
+
+fn parse_audience_groups(
+    answer: &Value,
+    taxonomy: &crate::lead_ai::Taxonomy,
+) -> Vec<AudienceGroup> {
+    let (categories, subcategories) = taxonomy_lists(taxonomy);
+    if let Some(groups) = answer["groups"].as_array() {
+        let mut parsed: Vec<AudienceGroup> = groups
+            .iter()
+            .filter(|group| group.is_object())
+            .map(|group| parse_audience_group(group, &categories, &subcategories))
+            .collect();
+        if parsed.is_empty() {
+            parsed.push(AudienceGroup::default());
+        }
+        return parsed;
+    }
+    vec![parse_audience_group(answer, &categories, &subcategories)]
+}
+
+pub(crate) fn parse_campaign_plan(
+    answer: &Value,
+    taxonomy: &crate::lead_ai::Taxonomy,
+    request: &str,
+) -> CampaignPlan {
     CampaignPlan {
-        audience,
+        audience: CampaignAudience {
+            groups: parse_audience_groups(answer, taxonomy),
+        },
         name: text(answer, "name", request, 120),
         subject: text(answer, "subject", "", 200),
         preview_text: text(answer, "previewText", "", 150),
@@ -1063,6 +1181,191 @@ pub(crate) async fn plan_email_campaign(
     .await
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AudienceChangeInput {
+    audience: CampaignAudience,
+    #[serde(default)]
+    summary: String,
+    instruction: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AudienceChange {
+    audience: CampaignAudience,
+    summary: String,
+}
+
+#[tauri::command]
+pub(crate) async fn change_email_audience(
+    app: tauri::AppHandle,
+    input: AudienceChangeInput,
+    ai_model: Option<String>,
+    ai_effort: Option<String>,
+) -> Result<AudienceChange, String> {
+    let instruction = input.instruction.trim().to_owned();
+    if instruction.is_empty() {
+        return Err("Scrivi come cambiare i destinatari.".to_owned());
+    }
+    let handle = app.clone();
+    let taxonomy = crate::database::blocking(move || {
+        let db = open_db(&handle)?;
+        Ok(crate::lead_ai::target_taxonomy(
+            crate::lead_ai::load_taxonomy(&db)?,
+        ))
+    })
+    .await?;
+    change_audience(
+        &taxonomy,
+        &input.audience,
+        &input.summary,
+        &instruction,
+        ai_model.as_deref().unwrap_or(""),
+        ai_effort.as_deref(),
+    )
+    .await
+}
+
+pub(crate) async fn change_audience(
+    taxonomy: &crate::lead_ai::Taxonomy,
+    current: &CampaignAudience,
+    summary: &str,
+    instruction: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<AudienceChange, String> {
+    let listing: String = taxonomy
+        .iter()
+        .map(|(category, subcategories)| format!("- {category}: {}\n", subcategories.join(", ")))
+        .collect();
+    let filters = serde_json::to_string(current).map_err(|error| error.to_string())?;
+    let prompt = format!(
+        "Stai modificando i destinatari di una campagna email già impostata. Non riscrivere \
+         l'email.\nFiltri attuali: {filters}\nDescrizione attuale: {summary}\nNuova richiesta: \
+         {instruction}\n\nCategorie e sottocategorie del database:\n{listing}\nMacroaree: \
+         {macro}\nRegioni: {regions}\n\nI filtri sono una lista `groups` di gruppi uniti tra \
+         loro: basta che un contatto rispetti UN gruppo. Ogni gruppo ha category, subcategory, \
+         macroarea e regione (ognuno con include ed exclude), più includeUnknownArea e \
+         excludeUnknownArea.\n\
+         Parti dai filtri attuali e cambia solo quello che chiede la richiesta. Se la richiesta \
+         chiede condizioni diverse per categorie o sottocategorie diverse (per esempio «solo i \
+         salesiani del nord ma anche tutte le scuole primarie d'Italia»), crea un gruppo per \
+         ciascuna condizione: il primo con subcategory Salesiani e macroarea Nord, il secondo \
+         con subcategory Primaria senza filtri di zona. Altrimenti tieni un solo gruppo.\n\
+         «niente», «senza», «tranne» ed «escludi» + una zona vanno in exclude del campo giusto. \
+         Escludere una zona NON esclude chi non ha zona: non mettere excludeUnknownArea e non \
+         toccare includeUnknownArea. «anche», «aggiungi», «metti» e «includi» + una zona tolgono \
+         la voce da exclude e, se serve, la mettono in include. «solo» + una zona la mette in \
+         include e svuota include ed exclude dello stesso campo: chi non ha zona resta fuori \
+         automaticamente. Metti excludeUnknownArea=true solo se la richiesta dice esplicitamente \
+         di escludere anche chi non ha zona o ha zona sconosciuta (per esempio «non voglio le \
+         isole e neanche quelle con sconosciute»). Metti includeUnknownArea=true solo se la \
+         richiesta chiede esplicitamente di includere anche chi non ha zona o sconosciute. Se la \
+         richiesta parla di zone, non toccare categoria e sottocategoria. Usa solo nomi presenti \
+         negli elenchi.\n\
+         Rispondi solo con un oggetto JSON valido che contiene TUTTI i gruppi aggiornati: \
+         {{\"groups\": [{{\"category\": {{\"include\": [], \"exclude\": []}}, \"subcategory\": \
+         {{\"include\": [], \"exclude\": []}}, \"macroarea\": {{\"include\": [], \"exclude\": \
+         []}}, \"regione\": {{\"include\": [], \"exclude\": []}}, \"includeUnknownArea\": false, \
+         \"excludeUnknownArea\": false}}], \"summary\": \"una frase aggiornata\"}}.",
+        macro = MACROAREAS.join(", "),
+        regions = crate::parsing::REGIONS.join(", "),
+    );
+    let provider = OpenCodeProvider::new(model, effort, MODEL_TIMEOUT)
+        .map_err(|error| format!("IA non disponibile: {error}"))?;
+    let answer = complete_with_retry_detailed(
+        &provider,
+        InferenceRequest {
+            system_prompt: PLANNER_SYSTEM.to_owned(),
+            user_prompt: prompt,
+        },
+        2,
+    )
+    .await
+    .map_err(|error| error.message)?;
+    let answer = json_answer(&answer)?;
+    let next = parse_audience_change(&answer, taxonomy, current);
+    if next == *current {
+        return Err(format!(
+            "I destinatari sono già questi: {}. Prova a dire cosa aggiungere o togliere.",
+            audience_description(current)
+        ));
+    }
+    let summary = audience_description(&next);
+    Ok(AudienceChange {
+        audience: next,
+        summary,
+    })
+}
+
+pub(crate) fn parse_audience_change(
+    answer: &Value,
+    taxonomy: &crate::lead_ai::Taxonomy,
+    current: &CampaignAudience,
+) -> CampaignAudience {
+    let Some(groups) = answer["groups"].as_array() else {
+        return current.clone();
+    };
+    let (categories, subcategories) = taxonomy_lists(taxonomy);
+    let mut parsed: Vec<AudienceGroup> = groups
+        .iter()
+        .filter(|group| group.is_object())
+        .map(|group| parse_audience_group(group, &categories, &subcategories))
+        .collect();
+    if parsed.is_empty() {
+        parsed.push(AudienceGroup::default());
+    }
+    CampaignAudience { groups: parsed }
+}
+
+fn group_description(group: &AudienceGroup) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut excluded: Vec<&str> = Vec::new();
+    for selection in [
+        &group.category,
+        &group.subcategory,
+        &group.macroarea,
+        &group.regione,
+    ] {
+        if !selection.include.is_empty() {
+            parts.push(selection.include.join(", "));
+        }
+        excluded.extend(selection.exclude.iter().map(String::as_str));
+    }
+    let mut description = if parts.is_empty() {
+        "Tutti i contatti".to_owned()
+    } else {
+        parts.join(" · ")
+    };
+    if group.include_unknown_area {
+        description.push_str(" + senza zona");
+    }
+    if group.exclude_unknown_area {
+        excluded.push("senza zona");
+    }
+    if !excluded.is_empty() {
+        description.push_str(&format!(", tranne {}", excluded.join(", ")));
+    }
+    description
+}
+
+fn audience_description(audience: &CampaignAudience) -> String {
+    let groups: Vec<&AudienceGroup> = audience
+        .groups
+        .iter()
+        .filter(|group| group.has_filters())
+        .collect();
+    if groups.is_empty() {
+        return "Tutti i contatti".to_owned();
+    }
+    groups
+        .iter()
+        .map(|group| group_description(group))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 pub(crate) async fn plan_campaign(
     taxonomy: &crate::lead_ai::Taxonomy,
     signature: &str,
@@ -1098,13 +1401,25 @@ pub(crate) async fn plan_campaign(
         "Richiesta: {request}\n\nCategorie e sottocategorie del database:\n{listing}\n\
          Macroaree: {macro}\nRegioni: {regions}\n\n\
          Traduci la richiesta in filtri. Usa solo nomi presenti negli elenchi. «Sud e isole» \
-         sono le macroaree Sud e Isole; «tranne» va in exclude. Se la richiesta non dice un \
-         filtro lascia include ed exclude vuoti. {writing}\n{guide}\nRispondi {{\"category\": {{\"include\": [], \"exclude\": []}}, \
-         \"subcategory\": {{\"include\": [], \"exclude\": []}}, \"macroarea\": {{\"include\": [], \
-         \"exclude\": []}}, \"regione\": {{\"include\": [], \"exclude\": []}}, \"name\": \"nome breve \
-         della campagna\", \"subject\": \"oggetto\", \"previewText\": \"una frase \
-         che compare accanto all'oggetto nella casella, diversa dall'inizio del testo\", \"html\": \"block HTML\", \"summary\": \"una frase \
-         che spiega a chi andrà\"}}.",
+         sono le macroaree Sud e Isole; «Sicilia» e «Sardegna» sono regioni della macroarea \
+         Isole. I filtri sono una lista `groups` di gruppi uniti tra loro: basta che un contatto \
+         rispetti UN gruppo. Ogni gruppo ha category, subcategory, macroarea e regione (ognuno \
+         con include ed exclude), più includeUnknownArea e excludeUnknownArea. Se la richiesta \
+         chiede condizioni diverse per categorie o sottocategorie diverse (per esempio «solo i \
+         salesiani del nord ma anche tutte le scuole primarie d'Italia»), crea un gruppo per \
+         ciascuna condizione; altrimenti usa un solo gruppo. «niente», «senza», «tranne» ed \
+         «escludi» + una zona vanno in exclude e NON escludono chi non ha zona: non mettere \
+         excludeUnknownArea. «solo» + una zona va in include. Metti excludeUnknownArea=true solo \
+         se la richiesta chiede esplicitamente di escludere anche chi non ha zona o ha zona \
+         sconosciuta; includeUnknownArea=true solo se chiede esplicitamente di includere anche \
+         chi non ha zona. Se la richiesta non dice un filtro lascia include ed exclude vuoti. \
+         {writing}\n{guide}\nRispondi {{\"groups\": [{{\"category\": {{\"include\": [], \
+         \"exclude\": []}}, \"subcategory\": {{\"include\": [], \"exclude\": []}}, \"macroarea\": \
+         {{\"include\": [], \"exclude\": []}}, \"regione\": {{\"include\": [], \"exclude\": []}}, \
+         \"includeUnknownArea\": false, \"excludeUnknownArea\": false}}], \"name\": \"nome breve \
+         della campagna\", \"subject\": \"oggetto\", \"previewText\": \"una frase che compare \
+         accanto all'oggetto nella casella, diversa dall'inizio del testo\", \"html\": \"block \
+         HTML\", \"summary\": \"una frase che spiega a chi andrà\"}}.",
         macro = MACROAREAS.join(", "),
         regions = crate::parsing::REGIONS.join(", "),
         guide = BLOCK_GUIDE,
@@ -1154,6 +1469,10 @@ pub(crate) struct RevisionInput {
     problems: Vec<String>,
     #[serde(default)]
     polish: bool,
+    #[serde(default)]
+    audience: String,
+    #[serde(default)]
+    campaign_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1170,6 +1489,17 @@ pub(crate) struct Revision {
     preview_text: String,
     html: String,
     changes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RevisionContext {
+    guide: Option<String>,
+    check: Option<Value>,
+    previews: Vec<ClientPreview>,
+    sender: Option<Value>,
+    domains: Option<Value>,
+    workspace: Option<Value>,
+    campaign: Option<Value>,
 }
 
 pub(crate) fn parse_revision(answer: &Value, input: &RevisionInput) -> Revision {
@@ -1189,7 +1519,187 @@ pub(crate) fn parse_revision(answer: &Value, input: &RevisionInput) -> Revision 
     }
 }
 
-pub(crate) fn revision_prompt(input: &RevisionInput) -> String {
+pub(crate) fn revision_changed(input: &RevisionInput, revision: &Revision) -> bool {
+    let html_changed = revision.html.trim() != without_note(&input.html).trim();
+    if input.polish {
+        return html_changed;
+    }
+    revision.subject != input.subject || revision.preview_text != input.preview_text || html_changed
+}
+
+fn fix_in_label(fix_in: &str) -> &'static str {
+    match fix_in {
+        "domain" => "DNS del dominio",
+        "workspace" => "impostazioni di Nightmail",
+        "sending" => "modo di inviare",
+        _ => "testo dell'email",
+    }
+}
+
+fn feature_action(feature: &str) -> &'static str {
+    match feature {
+        "html-lists" => {
+            "Gli elenchi sono ammessi ma possono apparire diversi: tienili brevi; se il testo deve restare identico usa righe separate con <br>."
+        }
+        "html-semantics" => {
+            "Sezioni e liste sono ammesse: evita struttura troppo annidata e usa titoli e paragrafi per il resto."
+        }
+        "css-border-radius" => {
+            "Outlook classico non arrotonda gli angoli: non affidare il senso al solo bordo arrotondato."
+        }
+        "css-padding" | "css-margin" => {
+            "Gli spazi interni possono cambiare: lascia respiro anche senza padding perfetto."
+        }
+        "css-font-size" | "css-font-weight" | "css-line-height" | "css-letter-spacing" => {
+            "Dimensioni e spaziatura possono cambiare: usa valori semplici e leggibili."
+        }
+        "css-background-color" | "css-background" | "css-color" => {
+            "Alcuni colori possono non comparire: mantieni il contrasto anche senza sfondo."
+        }
+        "css-border" | "css-width" | "css-height" | "css-text-decoration" => {
+            "Il dettaglio può apparire diverso: non usarlo per comunicare informazioni essenziali."
+        }
+        _ => "Riscrivi quella parte con soluzioni più semplici e supportate.",
+    }
+}
+
+fn check_evidence_feature(finding: &Value) -> Option<&str> {
+    finding["evidence"]["feature"].as_str()
+}
+
+fn context_prompt(context: &RevisionContext) -> String {
+    let mut out = String::new();
+    if let Some(check) = &context.check {
+        out.push_str(&format!(
+            "Voto attuale della campagna su Nightmail: {}/100 ({}).\n",
+            check["score"].as_i64().unwrap_or_default(),
+            check["grade"].as_str().unwrap_or("senza voto")
+        ));
+        if let Some(categories) = check["categories"].as_array() {
+            out.push_str("Categorie (punteggio su 100, peso):\n");
+            for category in categories {
+                let id = category["id"].as_str().unwrap_or_default();
+                out.push_str(&format!(
+                    "- {}: {}, peso {}\n",
+                    category_label(id),
+                    category["score"].as_i64().unwrap_or_default(),
+                    category["weight"].as_i64().unwrap_or_default()
+                ));
+            }
+        }
+        if let Some(findings) = check["findings"].as_array() {
+            out.push_str("Segnalazioni:\n");
+            for finding in findings {
+                let rule = finding["ruleId"].as_str().unwrap_or_default();
+                if HIDDEN_FINDINGS.contains(&rule) {
+                    continue;
+                }
+                let fix_in = finding["fixIn"].as_str().unwrap_or("message");
+                let in_message = fix_in == "message"
+                    && !NOT_IN_TEXT.contains(&rule)
+                    && check_evidence_feature(finding) != Some("html-meta-color-scheme");
+                out.push_str(&format!(
+                    "- [{}] {} ({}, {}): {} Correzione: {}\n",
+                    finding["severity"].as_str().unwrap_or("info"),
+                    finding["title"].as_str().unwrap_or(rule),
+                    rule,
+                    fix_in_label(fix_in),
+                    finding["detail"].as_str().unwrap_or_default(),
+                    finding["fix"].as_str().unwrap_or_default(),
+                ));
+                if check_evidence_feature(finding) == Some("html-meta-color-scheme") {
+                    out.push_str(
+                        "  Il meta color-scheme (html-meta-color-scheme) lo aggiunge Nightmail: non dipende dal block HTML.\n",
+                    );
+                } else if !in_message {
+                    out.push_str(
+                        "  Questa parte è fuori dal messaggio: non provare a risolverla riscrivendo l'HTML.\n",
+                    );
+                }
+            }
+        }
+    }
+    let issues: Vec<&ClientPreview> = context
+        .previews
+        .iter()
+        .filter(|preview| !preview.issues.is_empty())
+        .collect();
+    if !issues.is_empty() {
+        out.push_str("Resa nei programmi di posta:\n");
+        for preview in issues {
+            out.push_str(&format!(
+                "- {} ({}, {}): {}\n",
+                preview.label,
+                preview.client,
+                preview.device,
+                preview.issues.join(", ")
+            ));
+            for issue in &preview.issues {
+                out.push_str(&format!("  {}: {}\n", issue, feature_action(issue)));
+            }
+        }
+    }
+    if let Some(sender) = &context.sender {
+        out.push_str(&format!(
+            "Mittente: {}, punteggio {}. Fattori:\n",
+            sender["state"].as_str().unwrap_or("sconosciuto"),
+            sender["score"]
+                .as_f64()
+                .map(|score| format!("{score:.1}"))
+                .unwrap_or_else(|| "in rodaggio".to_owned())
+        ));
+        if let Some(factors) = sender["factors"].as_array() {
+            for factor in factors {
+                out.push_str(&format!(
+                    "- {}: {} (peso {})\n",
+                    factor["label"].as_str().unwrap_or_default(),
+                    factor["score"]
+                        .as_f64()
+                        .map(|score| format!("{score:.0}"))
+                        .unwrap_or_else(|| "non misurato".to_owned()),
+                    factor["weight"].as_i64().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    if let Some(domains) = &context.domains {
+        out.push_str("Domini:\n");
+        for domain in domains["data"].as_array().into_iter().flatten() {
+            if domain["builtIn"].as_bool() == Some(true) {
+                continue;
+            }
+            let dmarc = &domain["dmarc"];
+            out.push_str(&format!(
+                "- {}: DMARC {}, record «{}»\n",
+                domain["name"].as_str().unwrap_or_default(),
+                dmarc["status"].as_str().unwrap_or("sconosciuto"),
+                dmarc["record"].as_str().unwrap_or("nessuno")
+            ));
+        }
+    }
+    if let Some(workspace) = &context.workspace {
+        out.push_str(&format!(
+            "Indirizzo postale del workspace: {}.\n",
+            workspace["postalAddress"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("assente")
+        ));
+    }
+    if let Some(campaign) = &context.campaign {
+        out.push_str(&format!(
+            "Conteggio aperture e clic nella campagna: {}.\n",
+            if campaign["draft"]["tracking"].as_bool().unwrap_or(true) {
+                "attivo"
+            } else {
+                "spento"
+            }
+        ));
+    }
+    out
+}
+
+pub(crate) fn revision_prompt(input: &RevisionInput, context: &RevisionContext) -> String {
     let mut tasks = String::new();
     if !input.problems.is_empty() {
         tasks.push_str(if input.polish {
@@ -1219,36 +1729,96 @@ pub(crate) fn revision_prompt(input: &RevisionInput) -> String {
     };
     let goal = if input.polish {
         format!(
-            "Migliora l'email in modo deciso, non a ritocchi: deve diventare molto più bella ed \
-             efficace e prendere il voto più alto possibile da Nightmail. Risolvi tutti i punti \
-             segnalati. Puoi rifare struttura e impaginazione, migliorare oggetto e frase di \
-             anteprima e riscrivere le frasi per renderle più chiare, calde e convincenti. Tieni \
-             tutte le immagini con il loro src, tutti i link, la firma e le informazioni vere. \
-             Mantieni la lingua italiana. Non inventare fatti, date, prezzi o link. Niente \
-             maiuscole gridate, niente punti esclamativi multipli, niente parole da spam. Le \
-             immagini da sole non bastano: serve sempre abbastanza testo.\n{DESIGN_GUIDE}"
+            "Migliora l'email in modo deciso, non a ritocchi: deve diventare visibilmente diversa, \
+             molto più bella ed efficace, e prendere il voto più alto possibile da Nightmail. Usa \
+             tutta la guida di Nightmail qui sopra: titoli, paragrafi brevi, colonne, sezioni \
+             colorate, elenchi, citazioni, separatori, pulsanti e immagini. Rifai la struttura e \
+             l'impaginazione, migliora oggetto e frase di anteprima, riscrivi le frasi per renderle \
+             più chiare, calde e convincenti. Risolvi tutti i problemi che si possono correggere nel \
+             messaggio. Tieni tutte le immagini con il loro src, tutti i link reali, la firma e le \
+             informazioni vere. Non restituire l'HTML di partenza: deve esserci almeno un \
+             cambiamento visibile. Non aggiungere segnaposto {{{{...}}}} (per esempio \
+             {{{{name}}}}): questa campagna non ha valori predefiniti. Mantieni la lingua italiana. \
+             Non inventare fatti, date, prezzi o link. Niente maiuscole gridate, niente punti \
+             esclamativi multipli, niente parole da spam. Le immagini da sole non bastano: serve \
+             sempre abbastanza testo.\n{DESIGN_GUIDE}"
         )
     } else {
         "Correggi l'email di conseguenza cambiando solo quello che serve. Mantieni il senso, il tono \
-         cortese, la firma e la lingua italiana. Non inventare fatti, date, prezzi o link. Niente \
-         maiuscole gridate, niente punti esclamativi multipli. Le immagini da sole non bastano: serve \
-         sempre abbastanza testo."
+         cortese, la firma e la lingua italiana. Non inventare fatti, date, prezzi o link. Non \
+         aggiungere segnaposto {{...}}. Niente maiuscole gridate, niente punti esclamativi \
+         multipli. Le immagini da sole non bastano: serve sempre abbastanza testo."
             .to_owned()
     };
     format!(
-        "Email attuale.\nOggetto: {subject}\nFrase di anteprima: {preview}\nHTML:\n{html}\n\n{images}\n\n{tasks}\n\
-         {goal}\n{guide}\nRispondi {{\"subject\": \"oggetto\", \
+        "Email attuale.\nOggetto: {subject}\nFrase di anteprima: {preview}\nDestinatari: {audience}\nHTML:\n{html}\n\n{images}\n\n{tasks}\n\
+         {context}\n{goal}\n{guide}\nRispondi solo con un oggetto JSON valido: {{\"subject\": \"oggetto\", \
          \"previewText\": \"frase di anteprima\", \"html\": \"block HTML completo\", \"changes\": [\"cosa \
-         hai cambiato, in una frase semplice per una persona non tecnica\"]}}.",
+         hai cambiato, in una frase semplice per una persona non tecnica\"]}}. Se un problema è fuori dal \
+         messaggio, non inserirlo nei cambi: l'HTML deve restare block HTML di Nightmail, senza <html>, \
+         <head> o <body>.",
         subject = input.subject,
         preview = input.preview_text,
+        audience = if input.audience.trim().is_empty() {
+            "non indicati"
+        } else {
+            input.audience.trim()
+        },
         html = without_note(&input.html),
-        guide = BLOCK_GUIDE,
+        context = context_prompt(context),
+        guide = context.guide.as_deref().unwrap_or(BLOCK_GUIDE),
     )
+}
+
+pub(crate) async fn revision_context(
+    nightmail: &Nightmail,
+    campaign_id: Option<&str>,
+) -> RevisionContext {
+    let (guide, sender, domains, workspace, campaign) = tokio::join!(
+        nightmail.get("/v1/campaign-content-guide"),
+        nightmail.get("/v1/sender-score"),
+        nightmail.get("/v1/domains"),
+        nightmail.get("/v1/settings/workspace"),
+        async {
+            match campaign_id {
+                Some(id) => nightmail.get(&format!("/v1/campaigns/{id}")).await.ok(),
+                None => None,
+            }
+        }
+    );
+    let mut context = RevisionContext {
+        guide: guide.ok().and_then(|value| {
+            value["markdown"]
+                .as_str()
+                .map(str::to_owned)
+                .filter(|guide| !guide.trim().is_empty())
+        }),
+        sender: sender.ok(),
+        domains: domains.ok(),
+        workspace: workspace.ok(),
+        campaign,
+        ..RevisionContext::default()
+    };
+    if let Some(id) = campaign_id {
+        let check_body = json!({ "campaignId": id });
+        let (check, previews) = tokio::join!(
+            nightmail.call(
+                reqwest::Method::POST,
+                "/v1/emails/check",
+                Some(&check_body),
+                false
+            ),
+            mail_client_previews(nightmail, id, false),
+        );
+        context.check = check.ok();
+        context.previews = previews.unwrap_or_default();
+    }
+    context
 }
 
 #[tauri::command]
 pub(crate) async fn revise_email_campaign(
+    app: tauri::AppHandle,
     input: RevisionInput,
     ai_model: Option<String>,
     ai_effort: Option<String>,
@@ -1262,17 +1832,48 @@ pub(crate) async fn revise_email_campaign(
         MODEL_TIMEOUT,
     )
     .map_err(|error| format!("IA non disponibile: {error}"))?;
+    let context = match client(&app).await {
+        Ok((nightmail, _)) => revision_context(&nightmail, input.campaign_id.as_deref()).await,
+        Err(_) => RevisionContext::default(),
+    };
+    let prompt = revision_prompt(&input, &context);
     let answer = complete_with_retry_detailed(
         &provider,
         InferenceRequest {
             system_prompt: PLANNER_SYSTEM.to_owned(),
-            user_prompt: revision_prompt(&input),
+            user_prompt: prompt.clone(),
         },
         2,
     )
     .await
     .map_err(|error| error.message)?;
-    Ok(parse_revision(&json_answer(&answer)?, &input))
+    let mut revision = parse_revision(&json_answer(&answer)?, &input);
+    if !revision_changed(&input, &revision) {
+        let retry = format!(
+            "{prompt}\n\nLa tua risposta precedente era identica all'email attuale. Non è accettabile: \
+             riscrivi davvero il contenuto, cambiando struttura e frasi, e restituisci un HTML \
+             diverso dall'originale."
+        );
+        let answer = complete_with_retry_detailed(
+            &provider,
+            InferenceRequest {
+                system_prompt: PLANNER_SYSTEM.to_owned(),
+                user_prompt: retry,
+            },
+            2,
+        )
+        .await
+        .map_err(|error| error.message)?;
+        revision = parse_revision(&json_answer(&answer)?, &input);
+        if !revision_changed(&input, &revision) {
+            return Err(
+                "L'IA non ha proposto modifiche. Scegli un altro modello in Impostazioni o scrivi \
+                 cosa vuoi cambiare."
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(revision)
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1295,9 +1896,20 @@ pub(crate) struct CampaignSummary {
     verdict: Option<String>,
     advice: Option<String>,
     plan_days: Option<usize>,
+    pacing: Option<CampaignPacingInfo>,
     stats: Option<CampaignStats>,
     held_back: Option<i64>,
     guard: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CampaignPacingInfo {
+    per_day: Option<i64>,
+    rate_share: Option<f64>,
+    window_expanded: i64,
+    next_window_at: Option<String>,
+    plan_days: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1361,6 +1973,17 @@ pub(crate) fn campaign_summary(campaign: &Value) -> CampaignSummary {
                 .collect()
         })
         .unwrap_or_default();
+    let pacing = &delivery["pacing"];
+    let pacing = pacing.as_object().map(|_| CampaignPacingInfo {
+        per_day: pacing["perDay"].as_i64(),
+        rate_share: pacing["rateShare"].as_f64(),
+        window_expanded: pacing["windowExpanded"].as_i64().unwrap_or_default(),
+        next_window_at: pacing["nextWindowAt"].as_str().map(str::to_owned),
+        plan_days: pacing["plan"]
+            .as_array()
+            .map(Vec::len)
+            .filter(|days| *days > 1),
+    });
     CampaignSummary {
         id: campaign["id"].as_str().unwrap_or_default().to_owned(),
         name: campaign["draft"]["name"]
@@ -1383,6 +2006,7 @@ pub(crate) fn campaign_summary(campaign: &Value) -> CampaignSummary {
             .or_else(|| reason_text(&delivery["waiting"])),
         pause_reason: reason_text(&delivery["pauseReason"]),
         error: reason_text(&delivery["error"]),
+        pacing,
         ..CampaignSummary::default()
     }
 }
@@ -1515,6 +2139,7 @@ pub(crate) fn draft_json(
     draft.insert("subject".to_owned(), json!(content.subject));
     draft.insert("html".to_owned(), json!(content.html));
     draft.insert("attachments".to_owned(), json!(content.attachments));
+    draft.insert("tracking".to_owned(), json!(true));
     if content.preview_text.is_empty() {
         draft.remove("previewText");
     } else {
@@ -1523,6 +2148,7 @@ pub(crate) fn draft_json(
     if let Some(sender) = sender {
         draft.insert("from".to_owned(), json!(sender.email));
         draft.insert("fromName".to_owned(), json!(sender.name));
+        draft.insert("replyTo".to_owned(), json!([sender.email]));
     }
     Value::Object(draft)
 }
@@ -1612,6 +2238,73 @@ pub(crate) async fn save_email_draft(
         }),
         other => other,
     }
+}
+
+fn oxfmt_binary() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("OXFMT_BIN") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let name = if cfg!(windows) { "oxfmt.cmd" } else { "oxfmt" };
+    let mut dirs = Vec::new();
+    if let Ok(current) = std::env::current_dir() {
+        dirs.extend(current.ancestors().map(std::path::Path::to_path_buf));
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    dirs.push(manifest.clone());
+    if let Some(parent) = manifest.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    for dir in dirs {
+        let candidate = dir.join("node_modules").join(".bin").join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    Command::new(name)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|_| PathBuf::from(name))
+}
+
+static SELF_CLOSING_VOID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)<(br|hr|img)\b([^>]*?)\s*/>").expect("regex")
+});
+
+pub(crate) fn format_html_with_oxfmt(html: &str) -> Option<String> {
+    let binary = oxfmt_binary()?;
+    let mut child = Command::new(binary)
+        .arg("--stdin-filepath=email.html")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(html.as_bytes()).ok()?;
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let formatted = String::from_utf8(output.stdout).ok()?;
+    let formatted = SELF_CLOSING_VOID.replace_all(&formatted, "<$1$2>");
+    let formatted = formatted.trim_end().to_owned();
+    (!formatted.trim().is_empty()).then_some(formatted)
+}
+
+#[tauri::command]
+pub(crate) async fn format_email_html(html: String) -> Result<String, String> {
+    if html.len() > 200_000 {
+        return Err("HTML troppo grande da formattare.".to_owned());
+    }
+    let original = html.clone();
+    tauri::async_runtime::spawn_blocking(move || format_html_with_oxfmt(&html).unwrap_or(original))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2027,23 +2720,23 @@ fn finding_text(rule_id: &str) -> Option<(&'static str, &'static str)> {
     Some(match rule_id {
         "dmarc-monitor" => (
             "Il dominio non chiede ancora di bloccare le email contraffatte",
-            "Va bene così all'inizio: la regola DMARC si può rendere più severa più avanti.",
+            "Dopo qualche settimana di rapporti puliti passa a p=reject: rafforza l'autenticazione.",
         ),
         "dmarc-reports" => (
             "Nessun rapporto DMARC",
-            "Facoltativo: si può indicare una casella che riceve i rapporti del dominio.",
+            "Aggiungi al record DMARC un indirizzo che ricevi (rua=mailto:…). Non alza da solo il voto di invio: serve a vedere chi usa il dominio.",
         ),
         "client-support" => (
             "Alcuni programmi di posta la mostrano in modo un po' diverso",
-            "Guarda l'anteprima nei vari programmi qui sopra.",
+            "Guarda le note delle anteprime qui sopra e semplifica gli stili segnalati.",
         ),
         "redirect" => (
             "I link passano dal conteggio dei clic",
-            "È normale: serve a sapere quante persone aprono i link.",
+            "È il conteggio clic di Nightmail: non penalizza la consegna. Puoi spegnerlo per avere link diretti, ma perdi le statistiche dei clic.",
         ),
         "postal-address" => (
             "Manca l'indirizzo postale",
-            "Nightmail lo chiede per inviare: aggiungilo qui sotto.",
+            "Nightmail lo richiede per inviare una campagna. In Italia non è sempre obbligatorio per legge, ma dichiarare chi sei aiuta la fiducia.",
         ),
         "warmup" => (
             "Il mittente è in rodaggio",
@@ -2103,6 +2796,8 @@ pub(crate) fn content_check(value: &Value) -> Option<ContentCheck> {
                 ),
             };
             let fix_in = finding["fixIn"].as_str().unwrap_or_default();
+            let meta_only = finding["ruleId"].as_str() == Some("client-support")
+                && finding["evidence"]["feature"].as_str() == Some("html-meta-color-scheme");
             let hint = format!(
                 "{}: {} {}",
                 finding["title"].as_str().unwrap_or(rule_id),
@@ -2110,7 +2805,7 @@ pub(crate) fn content_check(value: &Value) -> Option<ContentCheck> {
                 finding["fix"].as_str().unwrap_or_default(),
             );
             Some(CheckFinding {
-                fixable: fix_in == "message" && !NOT_IN_TEXT.contains(&rule_id),
+                fixable: fix_in == "message" && !NOT_IN_TEXT.contains(&rule_id) && !meta_only,
                 hint: hint.trim().to_owned(),
                 rule_id: rule_id.to_owned(),
                 severity: finding["severity"].as_str().unwrap_or("info").to_owned(),
@@ -2171,25 +2866,63 @@ pub(crate) async fn review_email_draft(
     })
 }
 
-const MAIL_CLIENTS: [(&str, &str, bool); 8] = [
-    ("gmail-web", "Gmail", false),
-    ("gmail-android", "Gmail su Android", true),
-    ("apple-mail-ios", "iPhone", true),
-    ("apple-mail-macos", "Mail su Mac", false),
-    ("outlook-web", "Outlook", false),
-    ("outlook-classic-windows", "Outlook per Windows", false),
-    ("yahoo-web", "Yahoo", false),
-    ("samsung-email", "Samsung", true),
+const MAIL_CLIENTS: [(&str, &str, &str); 14] = [
+    ("gmail-web", "Gmail", "Gmail"),
+    ("gmail-ios", "Gmail su iPhone", "Gmail"),
+    ("gmail-android", "Gmail su Android", "Gmail"),
+    ("gmail-ios-non-google", "Gmail su iPhone (altri)", "Gmail"),
+    (
+        "gmail-android-non-google",
+        "Gmail su Android (altri)",
+        "Gmail",
+    ),
+    ("apple-mail-macos", "Mail su Mac", "Apple Mail"),
+    ("apple-mail-ios", "Mail su iPhone", "Apple Mail"),
+    ("outlook-web", "Outlook", "Outlook"),
+    ("outlook-new-windows", "Nuovo Outlook", "Outlook"),
+    ("outlook-mac", "Outlook su Mac", "Outlook"),
+    ("outlook-classic-windows", "Outlook classico", "Outlook"),
+    ("yahoo-web", "Yahoo", "Yahoo"),
+    ("samsung-email", "Samsung", "Samsung"),
+    ("aol-web", "AOL", "Altri"),
 ];
+
+const MOBILE_CLIENTS: [&str; 6] = [
+    "gmail-ios",
+    "gmail-android",
+    "gmail-ios-non-google",
+    "gmail-android-non-google",
+    "apple-mail-ios",
+    "samsung-email",
+];
+
+fn default_device(client: &str) -> &'static str {
+    if MOBILE_CLIENTS.contains(&client) {
+        "mobile"
+    } else {
+        "desktop"
+    }
+}
+
+fn client_meta(client: &str) -> Option<(&'static str, &'static str)> {
+    MAIL_CLIENTS
+        .iter()
+        .find(|(id, _, _)| *id == client)
+        .map(|(_, label, family)| (*label, *family))
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClientPreview {
     client: String,
     label: String,
+    family: String,
+    device: String,
+    theme: String,
     mobile: bool,
     html: String,
     severity: Option<String>,
+    issues: Vec<String>,
     notes: Vec<String>,
     hints: Vec<String>,
 }
@@ -2206,6 +2939,8 @@ fn feature_note(feature: &str) -> &'static str {
             "Dimensioni e spaziatura del testo possono cambiare."
         }
         "css-text-decoration" => "Le sottolineature possono cambiare.",
+        "html-lists" => "Gli elenchi possono apparire senza pallini o con spazi diversi.",
+        "html-semantics" => "La struttura dell'email può essere semplificata dal programma.",
         feature if feature.starts_with("image") || feature.starts_with("html-img") => {
             "Alcune immagini possono non comparire."
         }
@@ -2213,74 +2948,147 @@ fn feature_note(feature: &str) -> &'static str {
     }
 }
 
-pub(crate) fn client_previews(rendered: &Value, linted: &Value) -> Vec<ClientPreview> {
-    let rows = |value: &Value| value["previews"].as_array().cloned().unwrap_or_default();
-    let rendered = rows(rendered);
-    let linted = rows(linted);
-    MAIL_CLIENTS
+fn feature_hint(label: &str, client: &str, feature: &str) -> String {
+    format!(
+        "{label} ({client}) non gestisce bene {feature}: riscrivi quella parte con soluzioni supportate, così l'email resta bella anche lì"
+    )
+}
+
+fn actionable_issue(issue: &Value) -> bool {
+    issue["feature"]
+        .as_str()
+        .is_some_and(|feature| feature != "html-meta-color-scheme")
+}
+
+pub(crate) fn client_preview(
+    rendered: &Value,
+    linted: &Value,
+    client: &str,
+    device: &str,
+    theme: &str,
+) -> ClientPreview {
+    let (label, family) = client_meta(client).unwrap_or((client, "Altri"));
+    let find = |value: &Value| {
+        value["previews"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["client"].as_str() == Some(client))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let rendered = find(rendered);
+    let linted = find(linted);
+    let issues: Vec<Value> = linted["issues"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(actionable_issue)
+        .collect();
+    let severity = ["error", "warning"]
+        .into_iter()
+        .find(|level| issues.iter().any(|issue| issue["severity"] == *level))
+        .map(str::to_owned);
+    let mut notes: Vec<String> = Vec::new();
+    for issue in &issues {
+        let note = feature_note(issue["feature"].as_str().unwrap_or_default()).to_owned();
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    let features = issues
         .iter()
-        .map(|(client, label, mobile)| {
-            let find = |rows: &[Value]| {
-                rows.iter()
-                    .find(|row| row["client"].as_str() == Some(client))
-                    .cloned()
-                    .unwrap_or(Value::Null)
-            };
-            let issues: Vec<Value> = find(&linted)["issues"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|issue| {
-                    issue["feature"]
-                        .as_str()
-                        .is_some_and(|feature| !feature.starts_with("html-"))
-                })
-                .collect();
-            let severity = ["error", "warning"]
-                .into_iter()
-                .find(|level| issues.iter().any(|issue| issue["severity"] == *level))
-                .map(str::to_owned);
-            let mut notes: Vec<String> = Vec::new();
-            for issue in &issues {
-                let note = feature_note(issue["feature"].as_str().unwrap_or_default()).to_owned();
-                if !notes.contains(&note) {
-                    notes.push(note);
-                }
-            }
-            let hints = issues
-                .iter()
-                .filter_map(|issue| issue["feature"].as_str())
-                .map(|feature| {
-                    format!(
-                        "{label} ({client}) does not support {feature}: rewrite that part with supported styles so the email still looks good there"
-                    )
-                })
-                .collect();
-            ClientPreview {
-                client: (*client).to_owned(),
-                label: (*label).to_owned(),
-                mobile: *mobile,
-                hints,
-                html: find(&rendered)["html"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                severity,
-                notes,
-            }
-        })
-        .collect()
+        .filter_map(|issue| issue["feature"].as_str().map(str::to_owned))
+        .collect();
+    let hints = issues
+        .iter()
+        .filter_map(|issue| issue["feature"].as_str())
+        .map(|feature| feature_hint(label, client, feature))
+        .collect();
+    ClientPreview {
+        client: client.to_owned(),
+        label: label.to_owned(),
+        family: family.to_owned(),
+        device: device.to_owned(),
+        theme: theme.to_owned(),
+        mobile: device == "mobile",
+        hints,
+        issues: features,
+        html: rendered["html"].as_str().unwrap_or_default().to_owned(),
+        severity,
+        notes,
+    }
+}
+
+fn client_request(html: &str, clients: &[&str], theme: &str, device: Option<&str>) -> Value {
+    let mut body = json!({ "html": html, "clients": clients, "theme": theme });
+    if let Some(device) = device {
+        body["device"] = json!(device);
+    }
+    body
+}
+
+pub(crate) async fn mail_client_preview(
+    nightmail: &Nightmail,
+    campaign_id: &str,
+    client: &str,
+    device: &str,
+    theme: &str,
+) -> Result<ClientPreview, String> {
+    if client_meta(client).is_none() {
+        return Err("Programma di posta non riconosciuto.".to_owned());
+    }
+    if !["desktop", "mobile"].contains(&device) {
+        return Err("Schermo non riconosciuto.".to_owned());
+    }
+    if !["light", "dark"].contains(&theme) {
+        return Err("Tema non riconosciuto.".to_owned());
+    }
+    let preview_path = format!("/v1/campaigns/{campaign_id}/preview");
+    let campaign_path = format!("/v1/campaigns/{campaign_id}");
+    let (preview, campaign) =
+        tokio::join!(nightmail.get(&preview_path), nightmail.get(&campaign_path));
+    let preview = preview?;
+    let campaign = campaign?;
+    let rendered_body = client_request(
+        preview["html"].as_str().unwrap_or_default(),
+        &[client],
+        theme,
+        Some(device),
+    );
+    let linted_body = client_request(
+        campaign["draft"]["html"].as_str().unwrap_or("<p></p>"),
+        &[client],
+        theme,
+        Some(device),
+    );
+    let (rendered, linted) = tokio::join!(
+        nightmail.post("/v1/emails/preview", &rendered_body),
+        nightmail.post("/v1/emails/preview", &linted_body),
+    );
+    let images = inline_images(nightmail, &loaded_draft(&campaign).attachments).await;
+    let mut preview = client_preview(
+        &rendered?,
+        &linted.unwrap_or(Value::Null),
+        client,
+        device,
+        theme,
+    );
+    preview.html = resolve_cid_images(&preview.html, &images);
+    Ok(preview)
 }
 
 #[tauri::command]
-pub(crate) async fn preview_email_clients(
+pub(crate) async fn preview_email_client(
     app: tauri::AppHandle,
     campaign_id: String,
-    dark: bool,
-) -> Result<Vec<ClientPreview>, String> {
-    let (nightmail, _) = client(&app).await?;
-    mail_client_previews(&nightmail, &campaign_id, dark).await
+    client: String,
+    device: String,
+    theme: String,
+) -> Result<ClientPreview, String> {
+    let (nightmail, _) = crate::email_campaigns::client(&app).await?;
+    mail_client_preview(&nightmail, &campaign_id, &client, &device, &theme).await
 }
 
 pub(crate) async fn mail_client_previews(
@@ -2296,19 +3104,32 @@ pub(crate) async fn mail_client_previews(
     let campaign = campaign?;
     let clients: Vec<&str> = MAIL_CLIENTS.iter().map(|(client, _, _)| *client).collect();
     let theme = if dark { "dark" } else { "light" };
-    let request = |html: &str| json!({ "html": html, "clients": clients, "theme": theme });
-    let rendered_body = request(preview["html"].as_str().unwrap_or_default());
-    let linted_body = request(campaign["draft"]["html"].as_str().unwrap_or("<p></p>"));
+    let rendered_body = client_request(
+        preview["html"].as_str().unwrap_or_default(),
+        &clients,
+        theme,
+        None,
+    );
+    let linted_body = client_request(
+        campaign["draft"]["html"].as_str().unwrap_or("<p></p>"),
+        &clients,
+        theme,
+        None,
+    );
     let (rendered, linted) = tokio::join!(
         nightmail.post("/v1/emails/preview", &rendered_body),
         nightmail.post("/v1/emails/preview", &linted_body),
     );
     let images = inline_images(nightmail, &loaded_draft(&campaign).attachments).await;
-    Ok(client_previews(&rendered?, &linted.unwrap_or(Value::Null))
-        .into_iter()
-        .map(|preview| ClientPreview {
-            html: resolve_cid_images(&preview.html, &images),
-            ..preview
+    let rendered = rendered?;
+    let linted = linted.unwrap_or(Value::Null);
+    Ok(MAIL_CLIENTS
+        .iter()
+        .map(|(client, _, _)| {
+            let mut preview =
+                client_preview(&rendered, &linted, client, default_device(client), theme);
+            preview.html = resolve_cid_images(&preview.html, &images);
+            preview
         })
         .collect())
 }
@@ -2512,6 +3333,7 @@ pub(crate) struct SenderStatus {
     score: Option<f64>,
     grade: Option<String>,
     estimate: Option<f64>,
+    target: Option<f64>,
     daily_limit: Option<i64>,
     unlimited: bool,
     per_hour: Option<i64>,
@@ -2540,6 +3362,7 @@ pub(crate) fn sender_status(value: &Value) -> SenderStatus {
         score: value["score"].as_f64(),
         grade: value["grade"].as_str().map(str::to_owned),
         estimate: value["raw"].as_f64(),
+        target: value["target"].as_f64(),
         daily_limit: limit["daily"].as_i64(),
         unlimited: limit["unlimited"].as_bool().unwrap_or_default(),
         per_hour: limit["marketingPerHour"].as_i64(),
@@ -2591,10 +3414,73 @@ pub(crate) async fn send_email_campaign_test(
         .map(|_| ())
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CampaignPacingChoice {
+    mode: String,
+    #[serde(default)]
+    per_day: Option<i64>,
+    #[serde(default)]
+    rate_share: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CampaignPacingUpdate {
+    #[serde(default)]
+    per_day: Option<i64>,
+    #[serde(default)]
+    rate_share: Option<f64>,
+    #[serde(default)]
+    auto_pause: Option<bool>,
+}
+
+fn validate_rate_share(rate_share: Option<f64>) -> Result<f64, String> {
+    let rate = rate_share.unwrap_or(0.5);
+    if !(0.05..=1.0).contains(&rate) {
+        return Err("La velocità di invio deve essere tra 5% e 100%.".to_owned());
+    }
+    Ok(rate)
+}
+
+fn validate_per_day(per_day: i64) -> Result<i64, String> {
+    if !(100..=10_000_000).contains(&per_day) {
+        return Err("Il limite giornaliero deve essere tra 100 e 10.000.000.".to_owned());
+    }
+    Ok(per_day)
+}
+
+pub(crate) fn pacing_payload(pacing: &CampaignPacingChoice) -> Result<Value, String> {
+    let rate_share = validate_rate_share(pacing.rate_share)?;
+    match pacing.mode.as_str() {
+        "recommended" => Ok(json!({
+            "plan": "recommended",
+            "autoPause": true,
+            "rateShare": rate_share,
+        })),
+        "perDay" => {
+            let per_day = pacing
+                .per_day
+                .ok_or("Scegli quanti messaggi inviare al giorno.".to_owned())?;
+            Ok(json!({
+                "perDay": validate_per_day(per_day)?,
+                "autoPause": true,
+                "rateShare": rate_share,
+            }))
+        }
+        "full" => Ok(json!({
+            "autoPause": true,
+            "rateShare": rate_share,
+        })),
+        _ => Err("Ritmo di invio non riconosciuto.".to_owned()),
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn launch_email_campaign(
     app: tauri::AppHandle,
     campaign_id: String,
+    pacing: Option<CampaignPacingChoice>,
 ) -> Result<CampaignSummary, String> {
     let (nightmail, _) = client(&app).await?;
     let campaign = nightmail
@@ -2603,18 +3489,54 @@ pub(crate) async fn launch_email_campaign(
     let revision = campaign["revision"]
         .as_i64()
         .ok_or("Revisione della campagna mancante.")?;
+    let pacing = match pacing {
+        Some(pacing) => pacing_payload(&pacing)?,
+        None => json!({ "plan": "recommended", "autoPause": true }),
+    };
     nightmail
         .post(
             &format!("/v1/campaigns/{campaign_id}/send"),
             &json!({
                 "revision": revision,
-                "pacing": { "plan": "recommended", "autoPause": true },
+                "pacing": pacing,
             }),
         )
         .await?;
     let handle = app.clone();
     let id = campaign_id.clone();
     crate::database::blocking(move || mark_launched(&*open_db(&handle)?, &id)).await?;
+    campaign_with_audience(&nightmail, &campaign_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn set_email_campaign_pacing(
+    app: tauri::AppHandle,
+    campaign_id: String,
+    update: CampaignPacingUpdate,
+) -> Result<CampaignSummary, String> {
+    let mut body = serde_json::Map::new();
+    if let Some(per_day) = update.per_day {
+        body.insert("perDay".to_owned(), json!(validate_per_day(per_day)?));
+    }
+    if let Some(rate_share) = update.rate_share {
+        body.insert(
+            "rateShare".to_owned(),
+            json!(validate_rate_share(Some(rate_share))?),
+        );
+    }
+    if update.auto_pause == Some(false) {
+        return Err("Nightmail richiede la pausa automatica per la reputazione.".to_owned());
+    }
+    if body.is_empty() {
+        return Err("Scegli un nuovo ritmo di invio.".to_owned());
+    }
+    let (nightmail, _) = client(&app).await?;
+    nightmail
+        .post(
+            &format!("/v1/campaigns/{campaign_id}/pacing"),
+            &Value::Object(body),
+        )
+        .await?;
     campaign_with_audience(&nightmail, &campaign_id).await
 }
 
@@ -2790,10 +3712,21 @@ pub(crate) fn record_suppressions(
     Ok(added)
 }
 
+fn suppression_note(reason: &str) -> String {
+    match reason {
+        "unsubscribed" => "Disiscritto da Nightmail".to_owned(),
+        "complaint" => "Segnalata come spam su Nightmail".to_owned(),
+        "hard_bounce" => "Indirizzo inesistente (bounce permanente) su Nightmail".to_owned(),
+        "email_validation" => "Indirizzo non valido secondo Nightmail".to_owned(),
+        "" | "suppressed" => "Bloccato da Nightmail".to_owned(),
+        other => format!("Bloccato da Nightmail ({other})"),
+    }
+}
+
 async fn collect_contacts(
     nightmail: &Nightmail,
     filter: &str,
-    reason: &str,
+    default_reason: &str,
     out: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
     let mut cursor: Option<String> = None;
@@ -2805,11 +3738,10 @@ async fn collect_contacts(
         let page = nightmail.get(&path).await?;
         for contact in page["data"].as_array().into_iter().flatten() {
             if let Some(email) = contact["email"].as_str() {
-                let detail = contact["suppressionReason"]
+                let reason = contact["suppressionReason"]
                     .as_str()
-                    .map(|why| format!("{reason}: {why}"))
-                    .unwrap_or_else(|| reason.to_owned());
-                out.push((email.to_owned(), detail));
+                    .unwrap_or(default_reason);
+                out.push((email.to_owned(), suppression_note(reason)));
             }
         }
         cursor = page["nextCursor"].as_str().map(str::to_owned);
@@ -2917,17 +3849,11 @@ async fn pull_suppressions(
     collect_contacts(
         nightmail,
         "consent=unsubscribed",
-        "Disiscritto da Nightmail",
+        "unsubscribed",
         &mut emails,
     )
     .await?;
-    collect_contacts(
-        nightmail,
-        "suppressed=true",
-        "Bloccato da Nightmail",
-        &mut emails,
-    )
-    .await?;
+    collect_contacts(nightmail, "suppressed=true", "suppressed", &mut emails).await?;
     let checked = emails.len();
     let handle = app.clone();
     let added = crate::database::blocking(move || {
@@ -2966,10 +3892,12 @@ mod live_tests {
         println!("{}", serde_json::to_string_pretty(&plan).unwrap());
         let preview = preview_audience(&db, &plan.audience).unwrap();
         println!("{}", serde_json::to_string_pretty(&preview).unwrap());
-        assert_eq!(plan.audience.subcategory.include, vec!["Pro Loco"]);
-        let mut excluded = plan.audience.macroarea.exclude.clone();
+        let group = &plan.audience.groups[0];
+        assert_eq!(group.subcategory.include, vec!["Pro Loco"]);
+        let mut excluded = group.macroarea.exclude.clone();
         excluded.sort();
         assert_eq!(excluded, vec!["Isole", "Sud"]);
+        assert!(!group.exclude_unknown_area);
         assert!(preview.total > 0);
         assert!(
             preview
@@ -3028,13 +3956,15 @@ mod live_tests {
             instruction: "Rendila più bella, con colori eleganti e un pulsante".to_owned(),
             problems: Vec::new(),
             polish: false,
+            audience: String::new(),
+            campaign_id: Some(id.clone()),
         };
         let provider = OpenCodeProvider::new(&model, None, MODEL_TIMEOUT).expect("IA");
         let answer = complete_with_retry_detailed(
             &provider,
             InferenceRequest {
                 system_prompt: PLANNER_SYSTEM.to_owned(),
-                user_prompt: revision_prompt(&input),
+                user_prompt: revision_prompt(&input, &RevisionContext::default()),
             },
             2,
         )
@@ -3183,6 +4113,8 @@ mod tests {
                 vec!["Pro Loco".to_owned(), "Ufficio turistico".to_owned()],
             ),
             ("Cultura".to_owned(), vec!["Teatro".to_owned()]),
+            ("Enti religiosi".to_owned(), vec!["Salesiani".to_owned()]),
+            ("Istruzione".to_owned(), vec!["Primaria".to_owned()]),
         ]
     }
 
@@ -3258,32 +4190,37 @@ mod tests {
     }
 
     #[test]
-    fn client_previews_keep_content_issues_only() {
+    fn client_previews_report_rendering_issues() {
         let rendered = json!({ "previews": [
             { "client": "gmail-web", "html": "<html>g</html>", "issues": [] },
+            { "client": "apple-mail-ios", "html": "<html>i</html>", "issues": [] },
             { "client": "outlook-classic-windows", "html": "", "issues": [] }
         ]});
         let linted = json!({ "previews": [
             { "client": "gmail-web", "html": "", "issues": [
-                { "feature": "html-semantics", "clients": ["gmail-web"], "severity": "warning" }
+                { "feature": "html-semantics", "clients": ["gmail-web"], "severity": "warning" },
+                { "feature": "html-meta-color-scheme", "clients": ["gmail-web"], "severity": "warning" }
             ]},
+            { "client": "apple-mail-ios", "html": "", "issues": [] },
             { "client": "outlook-classic-windows", "html": "", "issues": [
                 { "feature": "css-border-radius", "clients": [], "severity": "error" },
                 { "feature": "css-padding", "clients": [], "severity": "warning" },
                 { "feature": "css-margin", "clients": [], "severity": "warning" }
             ]}
         ]});
-        let previews = client_previews(&rendered, &linted);
-        assert_eq!(previews.len(), MAIL_CLIENTS.len());
-        let gmail = &previews[0];
+        let gmail = client_preview(&rendered, &linted, "gmail-web", "desktop", "light");
         assert_eq!(
             (gmail.html.as_str(), gmail.severity.clone()),
-            ("<html>g</html>", None)
+            ("<html>g</html>", Some("warning".to_owned()))
         );
-        let outlook = previews
-            .iter()
-            .find(|preview| preview.client == "outlook-classic-windows")
-            .expect("outlook");
+        assert_eq!(gmail.issues, vec!["html-semantics"]);
+        let outlook = client_preview(
+            &rendered,
+            &linted,
+            "outlook-classic-windows",
+            "desktop",
+            "light",
+        );
         assert_eq!(outlook.severity.as_deref(), Some("error"));
         assert_eq!(
             outlook.notes,
@@ -3292,13 +4229,9 @@ mod tests {
                 "Gli spazi interni possono cambiare.".to_owned()
             ]
         );
-        assert!(
-            previews
-                .iter()
-                .find(|preview| preview.client == "apple-mail-ios")
-                .expect("ios")
-                .mobile
-        );
+        let ios = client_preview(&rendered, &linted, "apple-mail-ios", "mobile", "dark");
+        assert!(ios.mobile);
+        assert_eq!(ios.theme, "dark");
     }
 
     #[test]
@@ -3338,20 +4271,26 @@ mod tests {
     #[test]
     fn plan_keeps_south_and_islands_as_exclusions() {
         let answer = json!({
-            "subcategory": { "include": ["pro loco"], "exclude": [] },
-            "macroarea": { "include": [], "exclude": ["sud", "Isole"] },
-            "regione": { "include": ["Atlantide"], "exclude": [] },
+            "groups": [{
+                "subcategory": { "include": ["pro loco"], "exclude": [] },
+                "macroarea": { "include": [], "exclude": ["sud", "Isole"] },
+                "regione": { "include": ["Atlantide"], "exclude": [] },
+                "includeUnknownArea": false,
+                "excludeUnknownArea": false
+            }],
             "name": "Pro Loco centro-nord",
             "subject": "Una proposta per la vostra Pro Loco",
             "body": "Buongiorno,\n\nvi scrivo per…",
             "summary": "Tutte le Pro Loco del Nord e del Centro"
         });
         let plan = parse_campaign_plan(&answer, &taxonomy(), "richiesta");
-        assert_eq!(plan.audience.subcategory.include, vec!["Pro Loco"]);
-        assert!(plan.audience.macroarea.include.is_empty());
-        assert_eq!(plan.audience.macroarea.exclude, vec!["Sud", "Isole"]);
-        assert!(plan.audience.regione.is_empty());
-        assert!(!plan.audience.include_unknown_area);
+        let group = &plan.audience.groups[0];
+        assert_eq!(group.subcategory.include, vec!["Pro Loco"]);
+        assert!(group.macroarea.include.is_empty());
+        assert_eq!(group.macroarea.exclude, vec!["Sud", "Isole"]);
+        assert!(group.regione.is_empty());
+        assert!(!group.include_unknown_area);
+        assert!(!group.exclude_unknown_area);
         assert_eq!(plan.subject, "Una proposta per la vostra Pro Loco");
     }
 
@@ -3359,7 +4298,89 @@ mod tests {
     fn plan_falls_back_to_request_for_missing_name() {
         let plan = parse_campaign_plan(&json!({}), &taxonomy(), "teatri lombardi");
         assert_eq!(plan.name, "teatri lombardi");
-        assert_eq!(plan.audience, CampaignAudience::default());
+        assert_eq!(
+            plan.audience,
+            CampaignAudience {
+                groups: vec![AudienceGroup::default()]
+            }
+        );
+    }
+
+    #[test]
+    fn audience_change_uses_the_groups_returned_by_the_ai() {
+        let current = CampaignAudience {
+            groups: vec![AudienceGroup {
+                subcategory: Selection {
+                    include: vec!["Salesiani".to_owned()],
+                    exclude: Vec::new(),
+                },
+                ..AudienceGroup::default()
+            }],
+        };
+        let answer = json!({
+            "groups": [{
+                "subcategory": { "include": ["Salesiani"], "exclude": [] },
+                "macroarea": { "include": [], "exclude": ["Isole"] },
+                "regione": { "include": [], "exclude": [] }
+            }]
+        });
+        let next = parse_audience_change(&answer, &taxonomy(), &current);
+        assert_eq!(next.groups.len(), 1);
+        assert_eq!(next.groups[0].subcategory.include, vec!["Salesiani"]);
+        assert_eq!(next.groups[0].macroarea.exclude, vec!["Isole"]);
+        assert!(!next.groups[0].exclude_unknown_area);
+        assert_eq!(audience_description(&next), "Salesiani, tranne Isole");
+        assert_eq!(
+            parse_audience_change(&json!({}), &taxonomy(), &current),
+            current
+        );
+    }
+
+    #[test]
+    fn audience_change_supports_conditions_per_category() {
+        let current = CampaignAudience::default();
+        let answer = json!({
+            "groups": [
+                {
+                    "subcategory": { "include": ["Salesiani"], "exclude": [] },
+                    "macroarea": { "include": ["Nord"], "exclude": [] }
+                },
+                {
+                    "subcategory": { "include": ["Primaria"], "exclude": [] },
+                    "macroarea": { "include": [], "exclude": [] },
+                    "regione": { "include": [], "exclude": [] }
+                }
+            ]
+        });
+        let next = parse_audience_change(&answer, &taxonomy(), &current);
+        assert_eq!(next.groups.len(), 2);
+        assert_eq!(next.groups[0].subcategory.include, vec!["Salesiani"]);
+        assert_eq!(next.groups[0].macroarea.include, vec!["Nord"]);
+        assert_eq!(next.groups[1].subcategory.include, vec!["Primaria"]);
+        assert!(next.groups[1].macroarea.include.is_empty());
+        assert!(next.groups[1].regione.include.is_empty());
+        assert_eq!(audience_description(&next), "Salesiani · Nord; Primaria");
+    }
+
+    #[test]
+    fn audience_change_reads_unknown_area_flags() {
+        let current = CampaignAudience::default();
+        let answer = json!({
+            "groups": [
+                {
+                    "subcategory": { "include": ["Salesiani"], "exclude": [] },
+                    "macroarea": { "include": [], "exclude": ["Isole"] },
+                    "excludeUnknownArea": true
+                }
+            ]
+        });
+        let next = parse_audience_change(&answer, &taxonomy(), &current);
+        assert!(next.groups[0].exclude_unknown_area);
+        assert!(!next.groups[0].include_unknown_area);
+        assert_eq!(
+            audience_description(&next),
+            "Salesiani, tranne Isole, senza zona"
+        );
     }
 
     #[test]
@@ -3442,12 +4463,16 @@ mod tests {
             instruction: String::new(),
             problems: vec!["Outlook does not support border-radius".to_owned()],
             polish: true,
+            audience: String::new(),
+            campaign_id: None,
         };
-        let prompt = revision_prompt(&input);
+        let prompt = revision_prompt(&input, &RevisionContext::default());
         assert!(prompt.contains("in modo deciso"));
         assert!(prompt.contains(DESIGN_GUIDE));
         assert!(prompt.contains("anteprime nei programmi di posta"));
         assert!(prompt.contains("border-radius"));
+        assert!(prompt.contains("{{name}}"));
+        assert!(prompt.contains(BLOCK_GUIDE));
     }
 
     #[test]
@@ -3503,8 +4528,10 @@ mod tests {
             instruction: "più breve".to_owned(),
             problems: vec!["Spammy wording".to_owned()],
             polish: false,
+            audience: String::new(),
+            campaign_id: None,
         };
-        let prompt = revision_prompt(&input);
+        let prompt = revision_prompt(&input, &RevisionContext::default());
         assert!(prompt.contains("cid:img-1"));
         assert!(prompt.contains("Spammy wording"));
         assert!(prompt.contains("più breve"));
@@ -3515,6 +4542,95 @@ mod tests {
         assert_eq!(revision.subject, "Oggetto");
         assert_eq!(revision.html, "<p>Nuovo</p>");
         assert_eq!(revision.changes, vec!["Ho accorciato il testo"]);
+    }
+
+    #[test]
+    fn revision_must_change_something() {
+        let input = RevisionInput {
+            subject: "Oggetto".to_owned(),
+            preview_text: "Anteprima".to_owned(),
+            html: "<p>Vecchio</p>".to_owned(),
+            images: Vec::new(),
+            instruction: "più breve".to_owned(),
+            problems: Vec::new(),
+            polish: false,
+            audience: String::new(),
+            campaign_id: None,
+        };
+        let same = parse_revision(&json!({ "html": "<p>Vecchio</p>" }), &input);
+        assert!(!revision_changed(&input, &same));
+        let changed = parse_revision(&json!({ "html": "<p>Nuovo</p>" }), &input);
+        assert!(revision_changed(&input, &changed));
+        let subject = parse_revision(
+            &json!({ "subject": "Nuovo oggetto", "html": "<p>Vecchio</p>" }),
+            &input,
+        );
+        assert!(revision_changed(&input, &subject));
+        let polish = RevisionInput {
+            polish: true,
+            ..input
+        };
+        assert!(!revision_changed(&polish, &subject));
+    }
+
+    #[test]
+    fn revision_prompt_includes_nightmail_context_and_scope() {
+        let context = RevisionContext {
+            guide: Some("Guida ufficiale di prova".to_owned()),
+            check: Some(json!({
+                "score": 89,
+                "grade": "B",
+                "categories": [
+                    { "id": "rendering", "score": 40, "weight": 5 },
+                    { "id": "content", "score": 95, "weight": 33 }
+                ],
+                "findings": [
+                    { "ruleId": "dmarc-reports", "severity": "info",
+                      "title": "No DMARC aggregate reports", "detail": "No mailto reporting destination.",
+                      "fix": "Add a rua mailbox.", "fixIn": "domain" },
+                    { "ruleId": "client-support", "severity": "warning",
+                      "title": "Some clients need a fallback", "detail": "The lint flags it.",
+                      "fix": "Check each app.", "fixIn": "message",
+                      "evidence": { "feature": "html-meta-color-scheme" } },
+                    { "ruleId": "spam-words", "severity": "error",
+                      "title": "Spammy wording", "detail": "Bad words.", "fix": "Rewrite it.",
+                      "fixIn": "message" }
+                ]
+            })),
+            previews: vec![ClientPreview {
+                client: "gmail-web".to_owned(),
+                label: "Gmail".to_owned(),
+                family: "Gmail".to_owned(),
+                device: "desktop".to_owned(),
+                theme: "light".to_owned(),
+                mobile: false,
+                html: String::new(),
+                severity: Some("warning".to_owned()),
+                issues: vec!["html-lists".to_owned()],
+                notes: Vec::new(),
+                hints: Vec::new(),
+            }],
+            ..RevisionContext::default()
+        };
+        let input = RevisionInput {
+            subject: "Oggetto".to_owned(),
+            preview_text: "Anteprima".to_owned(),
+            html: "<p>Testo</p>".to_owned(),
+            images: Vec::new(),
+            instruction: String::new(),
+            problems: Vec::new(),
+            polish: true,
+            audience: "Parrocchie".to_owned(),
+            campaign_id: Some("campaign_1".to_owned()),
+        };
+        let prompt = revision_prompt(&input, &context);
+        assert!(prompt.contains("Voto attuale della campagna su Nightmail: 89/100 (B)"));
+        assert!(prompt.contains("Guida ufficiale di prova"));
+        assert!(prompt.contains("dmarc-reports"));
+        assert!(prompt.contains("fuori dal messaggio"));
+        assert!(prompt.contains("html-meta-color-scheme"));
+        assert!(prompt.contains("html-lists"));
+        assert!(prompt.contains("deve esserci almeno un cambiamento visibile"));
     }
 
     #[test]
@@ -3535,7 +4651,7 @@ mod tests {
         let base = json!({
             "name": "vecchio",
             "audience": { "listId": "lst_1" },
-            "tracking": true,
+            "tracking": false,
             "previewText": "vecchia",
             "unsubscribePageUrl": null,
         });
@@ -3554,9 +4670,11 @@ mod tests {
         assert_eq!(draft["name"], "Nuovo");
         assert_eq!(draft["audience"]["listId"], "lst_1");
         assert_eq!(draft["from"], "info@example.org");
+        assert_eq!(draft["replyTo"], json!(["info@example.org"]));
         assert!(draft.get("previewText").is_none());
         assert!(draft.get("unsubscribePageUrl").is_none());
         assert_eq!(draft["attachments"][0], "attachment_1");
+        assert_eq!(draft["tracking"], true);
     }
 
     #[test]
@@ -3582,6 +4700,98 @@ mod tests {
     }
 
     #[test]
+    fn pacing_modes_build_valid_payloads() {
+        let recommended = CampaignPacingChoice {
+            mode: "recommended".to_owned(),
+            per_day: None,
+            rate_share: None,
+        };
+        let payload = pacing_payload(&recommended).expect("recommended");
+        assert_eq!(payload["plan"], "recommended");
+        assert_eq!(payload["autoPause"], true);
+        assert_eq!(payload["rateShare"], 0.5);
+
+        let per_day = CampaignPacingChoice {
+            mode: "perDay".to_owned(),
+            per_day: Some(500),
+            rate_share: Some(0.25),
+        };
+        let payload = pacing_payload(&per_day).expect("per day");
+        assert_eq!(payload["perDay"], 500);
+        assert_eq!(payload["rateShare"], 0.25);
+        assert!(payload.get("plan").is_none());
+
+        let full = CampaignPacingChoice {
+            mode: "full".to_owned(),
+            per_day: None,
+            rate_share: Some(1.0),
+        };
+        let payload = pacing_payload(&full).expect("full");
+        assert!(payload.get("plan").is_none());
+        assert!(payload.get("perDay").is_none());
+        assert_eq!(payload["rateShare"], 1.0);
+
+        assert!(
+            pacing_payload(&CampaignPacingChoice {
+                mode: "perDay".to_owned(),
+                per_day: Some(50),
+                rate_share: None,
+            })
+            .is_err()
+        );
+        assert!(
+            pacing_payload(&CampaignPacingChoice {
+                mode: "recommended".to_owned(),
+                per_day: None,
+                rate_share: Some(2.0),
+            })
+            .is_err()
+        );
+        assert!(
+            pacing_payload(&CampaignPacingChoice {
+                mode: "boh".to_owned(),
+                per_day: None,
+                rate_share: None,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn campaign_summary_reads_active_pacing() {
+        let summary = campaign_summary(&json!({
+            "id": "cmp_1",
+            "state": "sending",
+            "draft": { "name": "Prova", "subject": "Oggetto" },
+            "counts": { "byStatus": { "delivered": 2 } },
+            "delivery": {
+                "total": 10,
+                "pacing": {
+                    "perDay": 500,
+                    "rateShare": 0.25,
+                    "windowExpanded": 120,
+                    "nextWindowAt": "2026-12-15T00:00:00Z",
+                    "plan": [100, 200, 300]
+                }
+            }
+        }));
+        let pacing = summary.pacing.expect("pacing");
+        assert_eq!(pacing.per_day, Some(500));
+        assert_eq!(pacing.rate_share, Some(0.25));
+        assert_eq!(pacing.window_expanded, 120);
+        assert_eq!(pacing.plan_days, Some(3));
+    }
+
+    #[test]
+    fn oxfmt_formats_html_when_available() {
+        if let Some(formatted) = format_html_with_oxfmt("<h1>Titolo</h1><p>Testo<br>Nuova riga</p>")
+        {
+            assert!(formatted.contains('\n'));
+            assert!(!formatted.contains("<br />"));
+        }
+    }
+
+    #[test]
     fn sender_status_reads_warmup_and_limits() {
         let status = sender_status(&json!({
             "state": "warmup",
@@ -3589,12 +4799,14 @@ mod tests {
             "needed": 500,
             "score": null,
             "raw": 97,
+            "target": 98.7,
             "limit": { "daily": 500, "unlimited": false, "marketingPerHour": 125 },
             "standing": { "step": "ok" },
             "factors": [{ "key": "complaints", "score": 100, "weight": 30, "source": "measured" }],
         }));
         assert!(status.warming_up);
         assert_eq!((status.sent, status.needed), (2, 500));
+        assert_eq!(status.target, Some(98.7));
         assert_eq!(status.daily_limit, Some(500));
         assert_eq!(status.standing, None);
         assert_eq!(status.factors[0].label, "Segnalazioni di spam");
@@ -3668,12 +4880,19 @@ mod tests {
     fn builtin_domains_are_not_sender_domains() {
         let domains = sender_domains(&json!({ "data": [
             { "name": "x.nightmail.email", "builtIn": true, "sending": "verified" },
-            { "name": "example.it", "builtIn": false, "sending": "verified" },
+            { "name": "example.it", "builtIn": false, "sending": "verified",
+              "dmarc": { "status": "quarantine", "record": "v=DMARC1; p=quarantine;",
+                         "alignment": { "dkim": true, "spf": true } } },
             { "name": "example.com", "builtIn": false, "sending": "pending" }
         ]}));
         assert_eq!(domains.len(), 2);
         assert!(domains[0].ready);
         assert!(!domains[1].ready);
+        let dmarc = domains[0].dmarc.as_ref().expect("dmarc");
+        assert_eq!(dmarc.status, "quarantine");
+        assert_eq!(dmarc.record.as_deref(), Some("v=DMARC1; p=quarantine;"));
+        assert!(dmarc.alignment_dkim && dmarc.alignment_spf);
+        assert!(domains[1].dmarc.is_none());
     }
 
     #[test]
@@ -3805,32 +5024,101 @@ mod tests {
         db
     }
 
+    fn pro_loco_group() -> CampaignAudience {
+        CampaignAudience {
+            groups: vec![AudienceGroup {
+                subcategory: Selection {
+                    include: vec!["Pro Loco".to_owned()],
+                    exclude: Vec::new(),
+                },
+                ..AudienceGroup::default()
+            }],
+        }
+    }
+
+    fn sorted(mut emails: Vec<String>) -> Vec<String> {
+        emails.sort();
+        emails
+    }
+
     #[test]
-    fn audience_excludes_south_islands_pec_unknown_and_conflicts() {
+    fn excluding_islands_keeps_contacts_without_a_zone() {
+        let db = seeded_db();
+        let mut audience = pro_loco_group();
+        audience.groups[0].macroarea.exclude = vec!["Isole".to_owned()];
+        assert_eq!(
+            sorted(audience_emails(&db, &audience).unwrap()),
+            vec!["centro@x.it", "ignota@x.it", "nord@x.it", "sud@x.it"]
+        );
+        assert_eq!(preview_audience(&db, &audience).unwrap().total, 4);
+        audience.groups[0].exclude_unknown_area = true;
+        assert_eq!(
+            sorted(audience_emails(&db, &audience).unwrap()),
+            vec!["centro@x.it", "nord@x.it", "sud@x.it"]
+        );
+    }
+
+    #[test]
+    fn including_a_zone_leaves_out_unknown_area_unless_requested() {
+        let db = seeded_db();
+        let mut audience = pro_loco_group();
+        audience.groups[0].macroarea.include = vec!["Nord".to_owned()];
+        assert_eq!(audience_emails(&db, &audience).unwrap(), vec!["nord@x.it"]);
+        audience.groups[0].include_unknown_area = true;
+        assert_eq!(
+            sorted(audience_emails(&db, &audience).unwrap()),
+            vec!["ignota@x.it", "nord@x.it"]
+        );
+    }
+
+    #[test]
+    fn audience_groups_are_united() {
         let db = seeded_db();
         let audience = CampaignAudience {
-            subcategory: Selection {
-                include: vec!["Pro Loco".to_owned()],
-                exclude: Vec::new(),
-            },
-            macroarea: Selection {
-                include: Vec::new(),
-                exclude: vec!["Sud".to_owned(), "Isole".to_owned()],
-            },
-            ..CampaignAudience::default()
+            groups: vec![
+                AudienceGroup {
+                    subcategory: Selection {
+                        include: vec!["Pro Loco".to_owned()],
+                        exclude: Vec::new(),
+                    },
+                    macroarea: Selection {
+                        include: vec!["Nord".to_owned()],
+                        exclude: Vec::new(),
+                    },
+                    ..AudienceGroup::default()
+                },
+                AudienceGroup {
+                    subcategory: Selection {
+                        include: vec!["Teatro".to_owned()],
+                        exclude: Vec::new(),
+                    },
+                    ..AudienceGroup::default()
+                },
+            ],
         };
         assert_eq!(
-            audience_emails(&db, &audience).unwrap(),
-            vec!["centro@x.it", "nord@x.it"]
+            sorted(audience_emails(&db, &audience).unwrap()),
+            vec!["nord@x.it", "teatro@x.it"]
         );
-        let preview = preview_audience(&db, &audience).unwrap();
-        assert_eq!(preview.total, 2);
-        assert_eq!(preview.unknown_area, 1);
-        let widened = CampaignAudience {
-            include_unknown_area: true,
-            ..audience
-        };
-        assert_eq!(audience_emails(&db, &widened).unwrap().len(), 3);
+        assert_eq!(preview_audience(&db, &audience).unwrap().total, 2);
+    }
+
+    #[test]
+    fn suppression_notes_explain_nightmail_reasons() {
+        assert_eq!(suppression_note("unsubscribed"), "Disiscritto da Nightmail");
+        assert_eq!(
+            suppression_note("complaint"),
+            "Segnalata come spam su Nightmail"
+        );
+        assert_eq!(
+            suppression_note("hard_bounce"),
+            "Indirizzo inesistente (bounce permanente) su Nightmail"
+        );
+        assert_eq!(
+            suppression_note("email_validation"),
+            "Indirizzo non valido secondo Nightmail"
+        );
+        assert_eq!(suppression_note("suppressed"), "Bloccato da Nightmail");
     }
 
     #[test]

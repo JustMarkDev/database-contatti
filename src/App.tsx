@@ -230,12 +230,17 @@ export default function App() {
   const updateReviewCount = useCallback((value: number) => setReviewCount(value), []);
   const reloadContacts = useCallback(() => setDatabaseRefreshKey((value) => value + 1), []);
   useEffect(() => {
-    syncEmailSuppressions().then(
-      (result) => {
-        if (result?.added) reloadContacts();
-      },
-      () => undefined,
-    );
+    const sync = () => {
+      syncEmailSuppressions().then(
+        (result) => {
+          if (result?.added) reloadContacts();
+        },
+        () => undefined,
+      );
+    };
+    sync();
+    const timer = window.setInterval(sync, 5 * 60_000);
+    return () => window.clearInterval(timer);
   }, [reloadContacts]);
   const updateExport = useCallback((value: ExportReport) => {
     toast.success(`Esportazione completata: ${value.rows_written.toLocaleString("it-IT")} righe`, {
@@ -334,7 +339,11 @@ export default function App() {
               <Suspense
                 fallback={activePage === "email" ? <PageLoading name="delle email" /> : null}
               >
-                <EmailPage active={activePage === "email"} onContactsChanged={reloadContacts} />
+                <EmailPage
+                  active={activePage === "email"}
+                  onContactsChanged={reloadContacts}
+                  onOpenSettings={() => activatePage("settings")}
+                />
               </Suspense>
             )}
             {loadedPages.has("excluded") && (

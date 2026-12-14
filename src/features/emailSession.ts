@@ -1,22 +1,35 @@
-import type { CampaignAudience, CampaignPlan, EmailContent, EmailImage } from "../types";
+import type {
+  AudienceGroup,
+  CampaignAudience,
+  CampaignPlan,
+  EmailContent,
+  EmailImage,
+  EmailSelection,
+} from "../types";
 
 const SESSION_KEY = "email.session.v1";
 const AUDIENCES_KEY = "email.audiences.v1";
 const PASTED_MESSAGE_CHARS = 280;
 
 export const AUDIENCE_KEYS = ["category", "subcategory", "macroarea", "regione"] as const;
+type AudienceKey = (typeof AUDIENCE_KEYS)[number];
 
-export const emptyAudience = (): CampaignAudience => ({
+export const emptyGroup = (): AudienceGroup => ({
   category: { include: [], exclude: [] },
   subcategory: { include: [], exclude: [] },
   macroarea: { include: [], exclude: [] },
   regione: { include: [], exclude: [] },
   includeUnknownArea: false,
+  excludeUnknownArea: false,
 });
 
+export const emptyAudience = (): CampaignAudience => ({ groups: [emptyGroup()] });
+
 export function hasAnyFilter(audience: CampaignAudience) {
-  return AUDIENCE_KEYS.some(
-    (key) => audience[key].include.length > 0 || audience[key].exclude.length > 0,
+  return audience.groups.some(
+    (group) =>
+      group.excludeUnknownArea ||
+      AUDIENCE_KEYS.some((key) => group[key].include.length > 0 || group[key].exclude.length > 0),
   );
 }
 
@@ -71,12 +84,42 @@ function isSelection(value: unknown) {
   );
 }
 
-export function isAudience(value: unknown): value is CampaignAudience {
+function isGroup(value: unknown): value is AudienceGroup {
   return (
     isObject(value) &&
     typeof value.includeUnknownArea === "boolean" &&
+    typeof value.excludeUnknownArea === "boolean" &&
     AUDIENCE_KEYS.every((key) => isSelection(value[key]))
   );
+}
+
+function legacyGroup(value: Record<string, unknown>): AudienceGroup | null {
+  if (typeof value.includeUnknownArea !== "boolean") return null;
+  if (!AUDIENCE_KEYS.every((key) => isSelection(value[key]))) return null;
+  const selection = (key: AudienceKey) => value[key] as EmailSelection;
+  return {
+    category: selection("category"),
+    subcategory: selection("subcategory"),
+    macroarea: selection("macroarea"),
+    regione: selection("regione"),
+    includeUnknownArea: value.includeUnknownArea,
+    excludeUnknownArea: false,
+  };
+}
+
+export function parseAudience(value: unknown): CampaignAudience | null {
+  if (!isObject(value)) return null;
+  if (Array.isArray(value.groups)) {
+    if (!value.groups.every(isGroup)) return null;
+    const groups = value.groups as AudienceGroup[];
+    return { groups: groups.length > 0 ? groups : [emptyGroup()] };
+  }
+  const group = legacyGroup(value);
+  return group ? { groups: [group] } : null;
+}
+
+export function isAudience(value: unknown): value is CampaignAudience {
+  return parseAudience(value) !== null;
 }
 
 function isContent(value: unknown): value is EmailContent {
@@ -100,7 +143,9 @@ function isSession(value: unknown): value is EmailSession {
 
 export function loadSession(): EmailSession | null {
   const value = readJson(SESSION_KEY);
-  return isSession(value) ? value : null;
+  if (!isSession(value)) return null;
+  const audience = parseAudience(value.plan.audience);
+  return audience ? { ...value, plan: { ...value.plan, audience } } : null;
 }
 
 export function saveSession(session: EmailSession | null) {
@@ -110,12 +155,13 @@ export function saveSession(session: EmailSession | null) {
 function audiences(): Record<string, SavedAudience> {
   const value = readJson(AUDIENCES_KEY);
   if (!isObject(value)) return {};
-  return Object.fromEntries(
-    Object.entries(value).filter(
-      ([, saved]) =>
-        isObject(saved) && isAudience(saved.audience) && typeof saved.summary === "string",
-    ),
-  ) as Record<string, SavedAudience>;
+  const entries: [string, SavedAudience][] = [];
+  for (const [id, saved] of Object.entries(value)) {
+    if (!isObject(saved) || typeof saved.summary !== "string") continue;
+    const audience = parseAudience(saved.audience);
+    if (audience) entries.push([id, { audience, summary: saved.summary }]);
+  }
+  return Object.fromEntries(entries);
 }
 
 export function rememberAudience(id: string, saved: SavedAudience) {
