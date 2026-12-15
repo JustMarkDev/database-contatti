@@ -289,19 +289,19 @@ fn app_performance_build_scale_database() {
     );
 }
 
-fn scatter_hash(value: u64) -> u64 {
+fn scatter_mix(value: u64) -> u64 {
     let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
 
-fn scatter_id(kind: u64, index: usize, salt: usize) -> String {
-    let seed = (kind << 56) ^ ((salt as u64) << 40) ^ index as u64;
+fn scatter_id(kind: u64, index: usize, variant: usize) -> String {
+    let seed = (kind << 56) ^ ((variant as u64) << 40) ^ index as u64;
     format!(
         "{:016x}{:016x}",
-        scatter_hash(seed),
-        scatter_hash(seed ^ 0xA5A5_A5A5)
+        scatter_mix(seed),
+        scatter_mix(seed ^ 0xA5A5_A5A5)
     )
 }
 
@@ -316,7 +316,7 @@ fn scatter_order(count: usize, pass: usize) -> impl Iterator<Item = usize> {
         1_000_039,
         996_323,
     ][pass % 8];
-    let offset = scatter_hash(pass as u64) as usize % count.max(1);
+    let offset = scatter_mix(pass as u64) as usize % count.max(1);
     (0..count).map(move |position| (position.wrapping_mul(step).wrapping_add(offset)) % count)
 }
 
