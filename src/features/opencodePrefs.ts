@@ -5,10 +5,13 @@ export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 
 export type OpenCodePrefs = { model: string | null; effort: string | null };
 
+const textOrNull = (value: unknown) =>
+  typeof value === "string" && value.length > 0 ? value : null;
+
 export function loadOpenCodePrefs(): OpenCodePrefs {
   try {
     const parsed = JSON.parse(localStorage.getItem(KEY) ?? "{}");
-    return { model: parsed.model || null, effort: parsed.effort || null };
+    return { model: textOrNull(parsed.model), effort: textOrNull(parsed.effort) };
   } catch {
     return { model: null, effort: null };
   }

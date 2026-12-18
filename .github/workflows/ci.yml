@@ -36,6 +36,8 @@ jobs:
               - 'index.html'
               - 'package.json'
               - 'bun.lock'
+              - 'patches/**'
+              - 'verification/**'
               - 'tsconfig*.json'
               - 'vite.config.ts'
               - 'src-tauri/tauri.conf.json'
@@ -67,6 +69,8 @@ jobs:
         run: bun run check:js
       - name: Test frontend
         run: bun run test:js
+      - name: Verify formal models
+        run: bun run formal
       - name: Build frontend
         run: bun run build
       - name: Audit Bun dependencies
