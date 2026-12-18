@@ -1,6 +1,6 @@
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/vitest";
-import { expect } from "vite-plus/test";
+import { expect, it } from "vite-plus/test";
 import {
   formatClassification,
   formatClassificationMethod,
@@ -27,8 +27,29 @@ propTest(
 
 propTest(
   "unknown methods and kinds are shown as they are",
-  property(gen.constantFrom("Scuola", "x_y", "", "sconosciuto", "Comune"), (value: string) => {
-    expect(formatClassificationMethod(value)).toBe(value);
-    expect(formatContactKind(value)).toBe(value);
-  }),
+  property(
+    gen.constantFrom(
+      "Scuola",
+      "x_y",
+      "",
+      "sconosciuto",
+      "Comune",
+      "constructor",
+      "__proto__",
+      "toString",
+      "valueOf",
+      "hasOwnProperty",
+    ),
+    (value: string) => {
+      expect(formatClassificationMethod(value)).toBe(value);
+      expect(formatContactKind(value)).toBe(value);
+    },
+  ),
 );
+
+it("never treats object prototype keys as untrusted classification states", () => {
+  for (const value of ["constructor", "__proto__", "toString", "valueOf", "hasOwnProperty"]) {
+    expect(isUntrustedClassification(value)).toBe(false);
+    expect(formatClassification("ai", value)).toBe("IA");
+  }
+});

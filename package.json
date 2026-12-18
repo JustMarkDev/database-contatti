@@ -21,6 +21,7 @@
     "test:rust": "cargo nextest run --manifest-path src-tauri/Cargo.toml --locked",
     "test:e2e": "bash e2e/ardia/run.sh",
     "test:tear": "tear test src/features/explorePrefs.tear.ts src/features/emailSession.tear.ts src/features/opencodePrefs.tear.ts --runs 200",
+    "formal": "tla \"verification/tla/*.tla.ts\" -noTE",
     "test:corpus": "cargo test --release --manifest-path src-tauri/Cargo.toml corpus_extraction_matches_committed_baseline -- --ignored --nocapture",
     "test:cascade": "cargo test --release --manifest-path src-tauri/Cargo.toml cascade_snap_luna_live_benchmark -- --ignored --nocapture --test-threads=1",
     "test:snap-tuning": "cargo test --release --manifest-path src-tauri/Cargo.toml snap_tuning_live_benchmark -- --ignored --nocapture --test-threads=1",
@@ -59,6 +60,7 @@
     "@voidzero-dev/vite-plus-core": "^1.5.1",
     "jsdom": "^31.0.1",
     "tailwindcss": "^4.3.5",
+    "tla": "0.0.22",
     "tw-animate-css": "^1.4.0",
     "typescript": "~7.0.2",
     "vite": "npm:@voidzero-dev/vite-plus-core@1.5.1",
@@ -75,5 +77,8 @@
       "version": "1.4.4",
       "onFail": "download"
     }
+  },
+  "patchedDependencies": {
+    "tla@0.0.22": "patches/tla@0.0.22.patch"
   }
 }
