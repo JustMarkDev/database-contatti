@@ -36,6 +36,7 @@ const MAX_GAP_SEEDS = 500;
 type Props = {
   active: boolean;
   embedded?: boolean;
+  onChanged?: () => void;
 };
 
 function coverageLabel(entry: LeadDirectory) {
@@ -93,7 +94,7 @@ function SectionCard({
   );
 }
 
-export function SourcesPage({ active, embedded = false }: Props) {
+export function SourcesPage({ active, embedded = false, onChanged }: Props) {
   const [directories, setDirectories] = useState<LeadDirectory[] | null>(null);
   const [seedLists, setSeedLists] = useState<SeedListView[]>([]);
   const [totals, setTotals] = useState<SourceTotals | null>(null);
@@ -195,6 +196,7 @@ export function SourcesPage({ active, embedded = false }: Props) {
       const message = await action();
       toast.success(message);
       refresh();
+      onChanged?.();
     } catch (error) {
       toast.error(String(error));
     } finally {

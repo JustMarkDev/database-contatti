@@ -870,10 +870,10 @@ export function SettingsPage({
     try {
       const today = new Date().toISOString().slice(0, 10);
       const path = await platform.saveFile({
-        defaultPath: `copia-contatti-${today}.zip`,
+        defaultPath: `copia-contatti-${today}.sqlite3.zst`,
         filters: [
-          { name: "Copia di sicurezza (.zip)", extensions: ["zip"] },
-          { name: "Database SQLite (.sqlite3, .db)", extensions: ["sqlite3", "db"] },
+          { name: "Copia di sicurezza compressa (.zst)", extensions: ["zst"] },
+          { name: "Database SQLite non compresso (.sqlite3, .db)", extensions: ["sqlite3", "db"] },
         ],
       });
       if (!path) return;
@@ -904,7 +904,7 @@ export function SettingsPage({
     try {
       const selected = await platform.openFiles({
         multiple: false,
-        filters: [{ name: "Copia di sicurezza", extensions: ["zip", "sqlite3", "db"] }],
+        filters: [{ name: "Copia di sicurezza", extensions: ["zst", "zip", "sqlite3", "db"] }],
       });
       if (!selected) return;
       const filePath = Array.isArray(selected) ? selected[0] : selected;
@@ -988,7 +988,10 @@ export function SettingsPage({
         {tab === "search" && <SearchSettingsTab active={active} />}
         {tab === "data" && (
           <SettingsGroup title="Copia di sicurezza">
-            <p className="settings-note">Un unico file .zip con contatti, esclusi e storico.</p>
+            <p className="settings-note">
+              Un unico file compresso (.zst) con contatti, esclusi e storico. Le vecchie copie .zip
+              si importano ancora.
+            </p>
             <div className="flex flex-wrap gap-2">
               <Button type="button" onClick={() => void handleExportBackup()} disabled={busy}>
                 <Icon name="download" size={16} className="size-4" />

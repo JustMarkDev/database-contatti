@@ -1022,7 +1022,7 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
       />
 
       {view === "fonti" ? (
-        <SourcesPage active={active} embedded />
+        <SourcesPage active={active} embedded onChanged={refresh} />
       ) : (
         <div className="search-layout">
           <aside className="search-chat" aria-label="Assistente">

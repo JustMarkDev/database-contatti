@@ -2871,17 +2871,36 @@ async fn run_new_count(app: &tauri::AppHandle, run_id: &str) -> i64 {
         .unwrap_or(0)
 }
 
-async fn fetch_directory_bytes(url: &str, limit: usize) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
+fn directory_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(timeout_secs))
         .user_agent("database-contatti/1.0")
         .build()
-        .map_err(|error| format!("Elenco non raggiungibile: {error}"))?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| format!("Elenco non raggiungibile: {error}"))?;
+        .map_err(directory_error)
+}
+
+fn directory_error(error: reqwest::Error) -> String {
+    let host = error
+        .url()
+        .and_then(|url| url.host_str())
+        .map(str::to_owned);
+    let reason = if error.is_timeout() || error.is_connect() {
+        "il server non risponde, riprova più tardi"
+    } else if error.is_decode() || error.is_body() {
+        "download interrotto"
+    } else {
+        "richiesta non riuscita"
+    };
+    match host {
+        Some(host) => format!("Elenco non raggiungibile ({host}): {reason}"),
+        None => format!("Elenco non raggiungibile: {reason}"),
+    }
+}
+
+async fn fetch_directory_bytes(url: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let client = directory_client(300)?;
+    let response = client.get(url).send().await.map_err(directory_error)?;
     if !response.status().is_success() {
         return Err(format!(
             "Elenco non raggiungibile: HTTP {}",
@@ -2894,10 +2913,7 @@ async fn fetch_directory_bytes(url: &str, limit: usize) -> Result<Vec<u8>, Strin
     {
         return Err("Elenco troppo grande".to_owned());
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("Elenco non leggibile: {error}"))?;
+    let bytes = response.bytes().await.map_err(directory_error)?;
     if bytes.len() > limit {
         return Err("Elenco troppo grande".to_owned());
     }
@@ -2905,16 +2921,8 @@ async fn fetch_directory_bytes(url: &str, limit: usize) -> Result<Vec<u8>, Strin
 }
 
 async fn fetch_directory_csv(url: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .user_agent("database-contatti/1.0")
-        .build()
-        .map_err(|error| format!("Elenco non raggiungibile: {error}"))?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| format!("Elenco non raggiungibile: {error}"))?;
+    let client = directory_client(60)?;
+    let response = client.get(url).send().await.map_err(directory_error)?;
     if !response.status().is_success() {
         return Err(format!(
             "Elenco non raggiungibile: HTTP {}",
@@ -2927,10 +2935,7 @@ async fn fetch_directory_csv(url: &str) -> Result<String, String> {
     {
         return Err("Elenco troppo grande".to_owned());
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("Elenco non leggibile: {error}"))?;
+    let bytes = response.bytes().await.map_err(directory_error)?;
     if bytes.len() > MAX_DIRECTORY_CSV_BYTES {
         return Err("Elenco troppo grande".to_owned());
     }
@@ -3030,6 +3035,7 @@ fn directory_leads_from_csv(
             let lower = email.to_ascii_lowercase();
             if !crate::parsing::is_valid_email_syntax(&email)
                 || PLACEHOLDERS.contains(&lower.as_str())
+                || crate::parsing::non_contact_mailbox_reason(&email).is_some()
             {
                 continue;
             }
