@@ -1,7 +1,7 @@
 use crate::imports::publish_export;
 use crate::parsing::{
     clean_email, decode_html_entities, email_comparison_key, is_pec_email, is_valid_email_syntax,
-    normalize_obfuscated_email_text_with_method,
+    non_contact_mailbox_reason, normalize_obfuscated_email_text_with_method,
 };
 use crate::{
     EMAIL_RE, ExportReport, FieldFilter, MAX_PAGE_SIZE, SearchLeadList, SearchLeadView,
@@ -733,7 +733,9 @@ fn is_placeholder_email(email: &str) -> bool {
 }
 
 fn usable_email(email: &str) -> bool {
-    is_valid_email_syntax(email) && !is_placeholder_email(email)
+    is_valid_email_syntax(email)
+        && !is_placeholder_email(email)
+        && non_contact_mailbox_reason(email).is_none()
 }
 
 fn decode_cfemail(hex: &str) -> Option<String> {
@@ -2329,5 +2331,14 @@ mod tests {
         );
         assert!(is_placeholder_email("x@o12.ingest.sentry.io"));
         assert!(!is_placeholder_email("info@email.it"));
+    }
+
+    #[test]
+    fn automated_mailboxes_are_not_usable_leads() {
+        assert!(!usable_email("noreply@comune.test"));
+        assert!(!usable_email("no-reply@comune.test"));
+        assert!(!usable_email("mailer-daemon@comune.test"));
+        assert!(usable_email("info@comune.test"));
+        assert!(usable_email("noreplyto.mario@comune.test"));
     }
 }

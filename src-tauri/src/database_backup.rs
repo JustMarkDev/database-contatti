@@ -3,13 +3,23 @@ use crate::schema::migrate_database;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use tauri::Manager;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::ZipArchive;
 
 const MAX_RESTORE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+const ZSTD_LEVEL: i32 = 3;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const ZIP_MAGIC: [u8; 2] = *b"PK";
+const IO_BUFFER: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupFormat {
+    Zstd,
+    Zip,
+    Raw,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct BackupReport {
@@ -131,9 +141,26 @@ fn carry_over_secrets(from_live: &Path, into: &Path) {
     }
 }
 
-fn is_zip_path(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+fn is_plain_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["sqlite3", "sqlite", "db"]
+            .iter()
+            .any(|plain| ext.eq_ignore_ascii_case(plain))
+    })
+}
+
+fn detect_format(path: &Path) -> Result<BackupFormat, String> {
+    let mut head = [0_u8; 4];
+    let read = File::open(path)
+        .and_then(|mut file| file.read(&mut head))
+        .map_err(|e| format!("Impossibile leggere il file di backup: {e}"))?;
+    Ok(if read >= 4 && head == ZSTD_MAGIC {
+        BackupFormat::Zstd
+    } else if read >= 2 && head[..2] == ZIP_MAGIC {
+        BackupFormat::Zip
+    } else {
+        BackupFormat::Raw
+    })
 }
 
 fn count(db: &Connection, sql: &str) -> usize {
@@ -165,15 +192,10 @@ pub(crate) fn export_database_backup_impl(
     );
     let blacklist_count = count(db, "SELECT COUNT(*) FROM blacklist");
 
-    let written = if is_zip_path(&dest_path) {
-        write_zip_backup(db, dir, &partial)
+    let written = if is_plain_path(&dest_path) {
+        snapshot_database(db, &partial)
     } else {
-        db.execute(
-            "VACUUM INTO ?1",
-            rusqlite::params![partial.to_string_lossy().to_string()],
-        )
-        .map_err(|e| format!("Errore durante l'esportazione diretta del database: {e}"))
-        .and_then(|_| strip_secrets(&partial))
+        write_compressed_backup(db, dir, &partial)
     };
     let published = written.and_then(|()| {
         std::fs::rename(&partial, &dest_path)
@@ -193,44 +215,107 @@ pub(crate) fn export_database_backup_impl(
     })
 }
 
-fn write_zip_backup(db: &Connection, dir: &Path, zip_path: &Path) -> Result<(), String> {
-    let snapshot = dir.join(format!("backup_temp_{}.sqlite3", uuid::Uuid::new_v4()));
+fn snapshot_database(db: &Connection, target: &Path) -> Result<(), String> {
     let result = (|| {
-        db.execute(
-            "VACUUM INTO ?1",
-            rusqlite::params![snapshot.to_string_lossy().to_string()],
-        )
-        .map_err(|e| format!("Errore durante la creazione dello snapshot del database: {e}"))?;
-        strip_secrets(&snapshot)?;
-        let zip_file = File::create(zip_path)
-            .map_err(|e| format!("Impossibile creare il file zip {zip_path:?}: {e}"))?;
-        let mut zip = ZipWriter::new(BufWriter::new(zip_file));
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .large_file(true);
-        zip.start_file("contatti.sqlite3", options)
-            .map_err(|e| format!("Errore scrittura zip: {e}"))?;
-        let mut source = BufReader::with_capacity(
-            1024 * 1024,
-            File::open(&snapshot)
-                .map_err(|e| format!("Impossibile leggere file temporaneo: {e}"))?,
-        );
-        std::io::copy(&mut source, &mut zip)
-            .map_err(|e| format!("Errore compressione zip: {e}"))?;
-        zip.finish()
-            .map_err(|e| format!("Errore finalizzazione archivio zip: {e}"))?;
-        Ok(())
+        let mut snapshot = Connection::open(target)
+            .map_err(|e| format!("Impossibile creare lo snapshot del database: {e}"))?;
+        {
+            let backup = rusqlite::backup::Backup::new(db, &mut snapshot)
+                .map_err(|e| format!("Errore durante la creazione dello snapshot: {e}"))?;
+            loop {
+                match backup
+                    .step(-1)
+                    .map_err(|e| format!("Errore durante la creazione dello snapshot: {e}"))?
+                {
+                    rusqlite::backup::StepResult::Done => break,
+                    _ => std::thread::sleep(std::time::Duration::from_millis(250)),
+                }
+            }
+        }
+        snapshot
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|e| format!("Errore durante la finalizzazione dello snapshot: {e}"))?;
+        drop(snapshot);
+        strip_secrets(target)
     })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(target);
+    }
+    result
+}
+
+fn write_compressed_backup(db: &Connection, dir: &Path, out_path: &Path) -> Result<(), String> {
+    let snapshot = dir.join(format!("backup_temp_{}.sqlite3", uuid::Uuid::new_v4()));
+    let result = snapshot_database(db, &snapshot).and_then(|()| {
+        let source = File::open(&snapshot)
+            .map_err(|e| format!("Impossibile leggere file temporaneo: {e}"))?;
+        let target = File::create(out_path)
+            .map_err(|e| format!("Impossibile creare il file di backup {out_path:?}: {e}"))?;
+        let mut encoder = zstd::stream::write::Encoder::new(
+            BufWriter::with_capacity(IO_BUFFER, target),
+            ZSTD_LEVEL,
+        )
+        .map_err(|e| format!("Errore avvio compressione: {e}"))?;
+        encoder
+            .include_checksum(true)
+            .map_err(|e| format!("Errore avvio compressione: {e}"))?;
+        let workers = std::thread::available_parallelism().map_or(1, |count| count.get() as u32);
+        encoder
+            .multithread(workers)
+            .map_err(|e| format!("Errore avvio compressione: {e}"))?;
+        std::io::copy(
+            &mut BufReader::with_capacity(IO_BUFFER, source),
+            &mut encoder,
+        )
+        .map_err(|e| format!("Errore di compressione: {e}"))?;
+        let mut finished = encoder
+            .finish()
+            .map_err(|e| format!("Errore finalizzazione backup: {e}"))?;
+        finished
+            .flush()
+            .map_err(|e| format!("Errore scrittura backup: {e}"))
+    });
     let _ = std::fs::remove_file(&snapshot);
     result
 }
 
-fn extract_database(source_path: &Path, target: &Path) -> Result<(), String> {
-    if !is_zip_path(source_path) {
-        return std::fs::copy(source_path, target)
-            .map(|_| ())
-            .map_err(|e| format!("Impossibile copiare il database sorgente: {e}"));
+fn copy_limited(reader: impl Read, target: &Path) -> Result<(), String> {
+    let mut out_file =
+        File::create(target).map_err(|e| format!("Impossibile estrarre il database: {e}"))?;
+    let written = std::io::copy(
+        &mut BufReader::with_capacity(IO_BUFFER, reader).take(MAX_RESTORE_BYTES + 1),
+        &mut BufWriter::with_capacity(IO_BUFFER, &mut out_file),
+    )
+    .map_err(|e| format!("Errore durante l'estrazione: {e}"))?;
+    if written > MAX_RESTORE_BYTES {
+        return Err("Il database nel backup supera il limite di dimensione.".to_owned());
     }
+    Ok(())
+}
+
+fn extract_database(source_path: &Path, target: &Path) -> Result<BackupFormat, String> {
+    let format = detect_format(source_path)?;
+    match format {
+        BackupFormat::Raw => {
+            std::fs::copy(source_path, target)
+                .map_err(|e| format!("Impossibile copiare il database sorgente: {e}"))?;
+        }
+        BackupFormat::Zstd => {
+            let file = File::open(source_path)
+                .map_err(|e| format!("Impossibile aprire il backup: {e}"))?;
+            let decoder = zstd::stream::read::Decoder::new(file)
+                .map_err(|e| format!("Backup non valido: {e}"))?;
+            copy_limited(decoder, target)
+                .map_err(|e| format!("{e} (backup incompleto o danneggiato?)"))?;
+        }
+        BackupFormat::Zip => extract_zip_database(source_path, target)?,
+    }
+    Ok(format)
+}
+
+fn extract_zip_database(source_path: &Path, target: &Path) -> Result<(), String> {
     let zip_file =
         File::open(source_path).map_err(|e| format!("Impossibile aprire l'archivio ZIP: {e}"))?;
     let mut archive = ZipArchive::new(BufReader::new(zip_file))
@@ -257,24 +342,24 @@ fn extract_database(source_path: &Path, target: &Path) -> Result<(), String> {
     let file_in_zip = archive
         .by_index(target_index)
         .map_err(|e| format!("Impossibile leggere il file dall'archivio: {e}"))?;
-    let mut out_file =
-        File::create(target).map_err(|e| format!("Impossibile estrarre il database: {e}"))?;
-    let written = std::io::copy(&mut file_in_zip.take(MAX_RESTORE_BYTES + 1), &mut out_file)
-        .map_err(|e| format!("Errore durante l'estrazione: {e}"))?;
-    if written > MAX_RESTORE_BYTES {
-        return Err("Il database nell'archivio supera il limite di dimensione.".to_owned());
-    }
-    Ok(())
+    copy_limited(file_in_zip, target)
 }
 
-fn verify_database(path: &Path) -> Result<RestoreReport, String> {
+fn verify_database(path: &Path, format: BackupFormat) -> Result<RestoreReport, String> {
     let mut conn = Connection::open(path)
         .map_err(|e| format!("Impossibile aprire il file di database ripristinato: {e}"))?;
-    let check: String = conn
-        .query_row("PRAGMA quick_check(1);", [], |row| row.get(0))
-        .map_err(|e| format!("Controllo integrità fallito: {e}"))?;
-    if !check.eq_ignore_ascii_case("ok") {
-        return Err(format!("Database corrotto: {check}"));
+    if format == BackupFormat::Zstd {
+        conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(|e| format!("Database non valido: {e}"))?;
+    } else {
+        let check: String = conn
+            .query_row("PRAGMA quick_check(1);", [], |row| row.get(0))
+            .map_err(|e| format!("Controllo integrità fallito: {e}"))?;
+        if !check.eq_ignore_ascii_case("ok") {
+            return Err(format!("Database corrotto: {check}"));
+        }
     }
     migrate_database(&mut conn, Some(path), false).map_err(|e| {
         format!("Impossibile applicare le migrazioni al database ripristinato: {e}")
@@ -337,7 +422,7 @@ pub(crate) fn import_database_backup_impl(
 
     let temp_import_path = dir.join(format!("import_temp_{}.sqlite3", uuid::Uuid::new_v4()));
     let outcome = extract_database(&source_path, &temp_import_path)
-        .and_then(|()| verify_database(&temp_import_path))
+        .and_then(|format| verify_database(&temp_import_path, format))
         .and_then(|report| {
             carry_over_secrets(&live_path(dir, "", false), &temp_import_path);
             swap_live_database(dir, &temp_import_path).map(|()| report)
@@ -392,16 +477,17 @@ mod tests {
     }
 
     #[test]
-    fn zip_export_and_restore_round_trip_keeps_the_previous_database() {
+    fn compressed_export_and_restore_round_trip_keeps_the_previous_database() {
         let source = work_dir("backup_source");
         let live = work_dir("backup_live");
         create_sample_db(&source.join("contatti.sqlite3"), "nuovo@example.test");
         create_sample_db(&live.join("contatti.sqlite3"), "vecchio@example.test");
 
         let db = Connection::open(source.join("contatti.sqlite3")).expect("open");
-        let zip = source.join("backup.zip");
+        let zip = source.join("backup.sqlite3.zst");
         let report =
             export_database_backup_impl(&db, &source, zip.to_str().unwrap()).expect("export");
+        assert_eq!(detect_format(&zip).unwrap(), BackupFormat::Zstd);
         assert_eq!((report.contact_count, report.blacklist_count), (1, 1));
         drop(db);
         assert_eq!(
@@ -420,6 +506,75 @@ mod tests {
             email_in(&live.join("contatti.sqlite3.pre-restore")),
             "vecchio@example.test"
         );
+    }
+
+    #[test]
+    fn legacy_zip_backups_still_restore() {
+        let source = work_dir("legacy_zip_source");
+        let live = work_dir("legacy_zip_live");
+        create_sample_db(&source.join("contatti.sqlite3"), "zip@example.test");
+        create_sample_db(&live.join("contatti.sqlite3"), "vecchio@example.test");
+        let zip_path = source.join("legacy.zip");
+        {
+            let mut zip = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            zip.start_file(
+                "contatti.sqlite3",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+            zip.write_all(&std::fs::read(source.join("contatti.sqlite3")).unwrap())
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        assert_eq!(detect_format(&zip_path).unwrap(), BackupFormat::Zip);
+        import_database_backup_impl(&live, zip_path.to_str().unwrap()).unwrap();
+        assert_eq!(email_in(&live.join("contatti.sqlite3")), "zip@example.test");
+    }
+
+    #[test]
+    fn truncated_compressed_backup_is_rejected_and_leaves_live_untouched() {
+        let source = work_dir("truncated_source");
+        let live = work_dir("truncated_live");
+        create_sample_db(&source.join("contatti.sqlite3"), "nuovo@example.test");
+        create_sample_db(&live.join("contatti.sqlite3"), "vecchio@example.test");
+        let db = Connection::open(source.join("contatti.sqlite3")).unwrap();
+        let backup = source.join("backup.sqlite3.zst");
+        export_database_backup_impl(&db, &source, backup.to_str().unwrap()).unwrap();
+        let bytes = std::fs::read(&backup).unwrap();
+        std::fs::write(&backup, &bytes[..bytes.len() - 8]).unwrap();
+
+        assert!(import_database_backup_impl(&live, backup.to_str().unwrap()).is_err());
+        assert_eq!(
+            email_in(&live.join("contatti.sqlite3")),
+            "vecchio@example.test"
+        );
+    }
+
+    #[test]
+    fn compressed_backup_carries_no_api_keys() {
+        let source = work_dir("zst_secrets");
+        let path = source.join("contatti.sqlite3");
+        create_sample_db(&path, "a@example.test");
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO app_settings(key,value,updated_at) VALUES(?1,'segreta',1)",
+            [crate::ai_subq::SUBQ_SETTINGS_KEY],
+        )
+        .unwrap();
+        let backup = source.join("backup.sqlite3.zst");
+        export_database_backup_impl(&db, &source, backup.to_str().unwrap()).unwrap();
+        let restored = source.join("restored.sqlite3");
+        extract_database(&backup, &restored).unwrap();
+        let keys: i64 = Connection::open(&restored)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM app_settings WHERE key=?1",
+                [crate::ai_subq::SUBQ_SETTINGS_KEY],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(keys, 0);
     }
 
     #[test]

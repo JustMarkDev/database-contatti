@@ -176,6 +176,28 @@ describe("SourcesPage", () => {
     );
   });
 
+  it("notifies the host after a successful import", async () => {
+    const onChanged = vi.fn();
+    render(<SourcesPage active={true} embedded onChanged={onChanged} />);
+    await screen.findByText("AVIS: tutte le sedi in Italia");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Aggiungi contatti da AVIS: tutte le sedi in Italia" }),
+    );
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it("does not notify the host when the import fails", async () => {
+    const onChanged = vi.fn();
+    exploreDirectory.mockRejectedValueOnce("Elenco non raggiungibile");
+    render(<SourcesPage active={true} embedded onChanged={onChanged} />);
+    await screen.findByText("AVIS: tutte le sedi in Italia");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Aggiungi contatti da AVIS: tutte le sedi in Italia" }),
+    );
+    await waitFor(() => expect(exploreDirectory).toHaveBeenCalled());
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
   it("offers direct contact import only for dataset lists", async () => {
     await renderPage();
     expect(

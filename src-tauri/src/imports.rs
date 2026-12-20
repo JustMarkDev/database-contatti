@@ -1731,7 +1731,7 @@ pub(crate) async fn refresh_dashboard(
         let filtered = load_contacts(&db, &filters, limit, offset.unwrap_or(0))?;
         let database_total = db
             .query_row(
-                "SELECT COUNT(*) FROM contacts WHERE status='valid' AND coalesce(suppression_status,'active')='active'",
+                "SELECT COUNT(*) FROM contacts WHERE is_exportable=1",
                 [],
                 |row| Ok(row.get::<_, i64>(0)? as usize),
             )

@@ -135,7 +135,9 @@ struct LeadSink<'a> {
 impl LeadSink<'_> {
     fn push(&mut self, raw_email: &str, pec: bool, context: &LeadContext) {
         let email = crate::parsing::clean_email(raw_email);
-        if !crate::parsing::is_valid_email_syntax(&email) {
+        if !crate::parsing::is_valid_email_syntax(&email)
+            || crate::parsing::non_contact_mailbox_reason(&email).is_some()
+        {
             return;
         }
         if !self
@@ -682,6 +684,21 @@ scu_x\tScuola Esempio\tBergamo\t\t\t24121\tBG\tLombardia\t\t\t\tIstituti di Istr
             ]
         );
         assert_eq!(leads[0].context.provincia.as_deref(), Some("Verona"));
+    }
+
+    #[test]
+    fn dataset_skips_automated_mailboxes() {
+        let json = r#"{"biblioteche":[{"denominazioni":{"ufficiale":"Biblioteca X"},"indirizzo":{"comune":{"nome":"Agrigento"},"provincia":{"sigla":"AG"},"regione":"SICILIA"},"contatti":[{"tipo":"E-mail","valore":"noreply@comune.agrigento.it"},{"tipo":"E-mail","valore":"biblioteca@comune.agrigento.it"}]}]}"#;
+        let leads = leads_from_dataset(
+            Dataset::IccuBiblioteche,
+            json.as_bytes(),
+            "https://x.test",
+            &geography(),
+            "now",
+        )
+        .unwrap();
+        assert_eq!(leads.len(), 1);
+        assert_eq!(leads[0].email(), "biblioteca@comune.agrigento.it");
     }
 
     #[test]
