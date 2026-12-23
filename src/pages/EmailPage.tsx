@@ -851,7 +851,7 @@ function Composer({
     if (ready?.verdict === "ramp_required") setPacingMode("recommended");
   }, [ready?.verdict]);
   const revise = useCallback(
-    async (instruction: string, problems: string[], label: string, polish = false) => {
+    async (instruction: string, label: string) => {
       if (!content) return false;
       setAiBusy(label);
       try {
@@ -862,9 +862,8 @@ function Composer({
           html: content.html,
           images: images.map(({ src, name }) => ({ src, name })),
           instruction,
-          problems,
+          problems: [],
           audience: plan?.summary ?? "",
-          polish,
         });
         const next = {
           ...content,
@@ -889,14 +888,6 @@ function Composer({
       }
     },
     [content, images, currentScore, nightmail.draftId],
-  );
-
-  const fixable = useMemo(
-    () =>
-      nightmail.review?.check?.findings.filter(
-        (finding) => finding.fixable && finding.severity !== "info",
-      ) ?? [],
-    [nightmail.review],
   );
 
   const clear = useCallback(() => {
@@ -1020,20 +1011,10 @@ function Composer({
     setContent((current) => current && { ...current, ...patch });
   }
 
-  async function improve() {
-    const notes = [
-      ...(nightmail.contentError ? [nightmail.contentError] : []),
-      ...fixable.map((finding) => finding.hint),
-    ];
-    setHtmlView(false);
-    setAi(null);
-    await revise("", [...new Set(notes)], "Miglioro l'email…", true);
-  }
-
   async function askAi(instruction: string) {
     if (!instruction.trim()) return;
     setHtmlView(false);
-    if (await revise(instruction, [], "Applico la modifica…")) setAsk("");
+    if (await revise(instruction, "Applico la modifica…")) setAsk("");
   }
 
   async function addImage() {
@@ -1465,12 +1446,6 @@ function Composer({
 
             <div className="email-studio-stage">
               <nav className="email-toolrail" aria-label="Strumenti di modifica">
-                <RailButton
-                  icon="sparkle"
-                  label="Migliora con l'IA"
-                  disabled={working || !nightmail.draftId}
-                  onClick={() => void improve()}
-                />
                 <RailButton
                   icon="file"
                   label={htmlView ? "Anteprima" : "HTML"}

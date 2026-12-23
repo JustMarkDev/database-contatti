@@ -238,7 +238,7 @@ export function EmailPreview({
         {overlay && (
           <div className="email-busy-overlay" role="status" aria-live="polite">
             <span className="email-spinner" aria-hidden />
-            <strong>{overlay === "Miglioro l'email…" ? "Miglioramento…" : overlay}</strong>
+            <strong>{overlay}</strong>
           </div>
         )}
       </div>

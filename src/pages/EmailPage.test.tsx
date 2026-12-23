@@ -297,7 +297,7 @@ describe("EmailPage", () => {
     expect(screen.getByRole("img", { name: "Voto non disponibile" })).toBeVisible();
   });
 
-  it("improves everything with a single Migliora button", async () => {
+  it("has no improve-everything shortcut but keeps the AI edit bar", async () => {
     backend({ findings: [{ ...finding, severity: "warning", fixable: true }] });
     render(<EmailPage active onContactsChanged={() => undefined} />);
     await prepare();
@@ -314,18 +314,16 @@ describe("EmailPage", () => {
         theme: "light",
       }),
     );
-    const improve = screen.getByRole("button", { name: "Migliora con l'IA" });
-    await waitFor(() => expect(improve).toBeEnabled());
-    await userEvent.click(improve);
+    expect(screen.queryByRole("button", { name: "Migliora con l'IA" })).not.toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText("Modifica da chiedere all'IA"), "accorcia");
+    const apply = screen.getByRole("button", { name: "Applica" });
+    await waitFor(() => expect(apply).toBeEnabled());
+    await userEvent.click(apply);
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(
         "revise_email_campaign",
         expect.objectContaining({
-          input: expect.objectContaining({
-            campaignId: "c1",
-            polish: true,
-            problems: expect.arrayContaining(["Remove spammy wording"]),
-          }),
+          input: expect.objectContaining({ campaignId: "c1", instruction: "accorcia" }),
         }),
       ),
     );
