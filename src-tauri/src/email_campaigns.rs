@@ -24,7 +24,7 @@ const SAMPLE_SIZE: usize = 5;
 const SYNC_PAGE_LIMIT: usize = 200;
 const CONSENT_EVIDENCE: &str = "Indirizzi email istituzionali pubblicati dagli enti stessi su fonti pubbliche (siti ufficiali e registri della pubblica amministrazione), usati per comunicazioni professionali pertinenti alla loro attività.";
 const UPLOAD_EVIDENCE: &str = "Elenco di destinatari caricato dal mittente, che ha confermato di poter scrivere a questi indirizzi.";
-const UNSUBSCRIBE_NOTE: &str = "Se preferisce non ricevere più nostre comunicazioni, può usare il link «Unsubscribe» qui sotto.";
+const LEGACY_UNSUBSCRIBE_NOTE: &str = "Se preferisce non ricevere più nostre comunicazioni, può usare il link «Unsubscribe» qui sotto.";
 pub(crate) const MACROAREAS: [&str; 4] = ["Nord", "Centro", "Sud", "Isole"];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -376,19 +376,8 @@ pub(crate) fn body_html(text: &str) -> String {
         .join("\n")
 }
 
-fn note_html() -> String {
-    format!(
-        "\n<p align=\"center\" style=\"font-size:13px;color:#6b6b6b\">{}</p>",
-        escape_html(UNSUBSCRIBE_NOTE)
-    )
-}
-
-pub(crate) fn with_note(html: &str) -> String {
-    let html = safe_styles(&without_note(html));
-    if html.trim().is_empty() {
-        return String::new();
-    }
-    format!("{}{}", html.trim_end(), note_html())
+pub(crate) fn campaign_html(html: &str) -> String {
+    safe_styles(&without_note(html)).trim().to_owned()
 }
 
 static STYLE_ATTR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -600,14 +589,11 @@ pub(crate) fn safe_styles(html: &str) -> String {
 }
 
 pub(crate) fn without_note(html: &str) -> String {
-    let note = note_html();
     let trimmed = html.trim_end();
-    let note_text = escape_html(UNSUBSCRIBE_NOTE);
-    if let Some(stripped) = trimmed.strip_suffix(&note) {
-        return stripped.to_owned();
-    }
     match trimmed.rfind("<p") {
-        Some(start) if trimmed[start..].contains(&note_text) && trimmed.ends_with("</p>") => {
+        Some(start)
+            if trimmed[start..].contains(LEGACY_UNSUBSCRIBE_NOTE) && trimmed.ends_with("</p>") =>
+        {
             trimmed[..start].trim_end().to_owned()
         }
         _ => trimmed.to_owned(),
@@ -2236,7 +2222,7 @@ impl DraftContent {
             },
             subject,
             preview_text: self.preview_text.trim().chars().take(200).collect(),
-            html: with_note(&self.html),
+            html: campaign_html(&self.html),
             attachments: self.attachments.clone(),
         }
     }
@@ -4099,7 +4085,7 @@ mod live_tests {
             name: "Prova HTML IA".to_owned(),
             subject: subject.to_owned(),
             preview_text: preview.to_owned(),
-            html: with_note(html),
+            html: campaign_html(html),
             attachments: Vec::new(),
         };
         let saved = save_draft(
@@ -4197,7 +4183,7 @@ mod live_tests {
             name: "Prova automatica simulatori".to_owned(),
             subject: "Prova del collegamento con il database contatti".to_owned(),
             preview_text: "Nessuna azione richiesta".to_owned(),
-            html: with_note(
+            html: campaign_html(
                 "<section style=\"background-color:#f3efe6;padding:24px\"><h1>Prova</h1><p>Buongiorno,</p><p>questa è una prova automatica dell'invio campagne, nessuna azione richiesta. Serve soltanto a controllare che bozza, anteprima e voto funzionino come previsto.</p><p>Grazie</p></section>",
             ),
             attachments: Vec::new(),
@@ -4422,7 +4408,7 @@ mod tests {
         );
         let kept = r#"<a data-button href="https://example.com" style="background-color:#8a1c1c;color:#ffffff;border-radius:6px;padding:12px 24px">Vai</a>"#;
         assert_eq!(safe_styles(kept), kept);
-        assert!(with_note(r#"<hr style="margin:4px">"#).starts_with("<hr>"));
+        assert!(campaign_html(r#"<hr style="margin:4px">"#).starts_with("<hr>"));
         assert_eq!(
             safe_styles(
                 r#"<p align="center"><a data-button href="https://example.com" align="center">Vai</a></p><p>Ciao <strong style="color:#000">Sergio</strong> <a href="https://example.com" style="color:#8a1c1c">sito</a></p>"#
@@ -4597,18 +4583,18 @@ mod tests {
     }
 
     #[test]
-    fn unsubscribe_note_is_added_once_and_stripped() {
-        let html = with_note("<h1>Ciao</h1>\n<p>Grazie</p>");
-        assert!(html.starts_with("<h1>Ciao</h1>"));
-        assert!(html.ends_with("qui sotto.</p>"));
-        assert_eq!(with_note(&html), html);
-        assert_eq!(without_note(&html), "<h1>Ciao</h1>\n<p>Grazie</p>");
-        let canonical = html.replace(
+    fn legacy_unsubscribe_note_is_removed_and_never_added() {
+        let body = "<h1>Ciao</h1>\n<p>Grazie</p>";
+        assert_eq!(campaign_html(body), body);
+        for attributes in [
             "align=\"center\" style=\"font-size:13px;color:#6b6b6b\"",
             "style=\"font-size: 13px\" align=\"center\"",
-        );
-        assert_eq!(without_note(&canonical), "<h1>Ciao</h1>\n<p>Grazie</p>");
-        assert_eq!(with_note("  "), "");
+        ] {
+            let previous = format!("{body}\n<p {attributes}>{LEGACY_UNSUBSCRIBE_NOTE}</p>");
+            assert_eq!(without_note(&previous), body);
+            assert_eq!(campaign_html(&previous), body);
+        }
+        assert_eq!(campaign_html("  "), "");
     }
 
     #[test]
@@ -4631,7 +4617,7 @@ mod tests {
             "draft": {
                 "name": "N",
                 "subject": "S",
-                "html": with_note("<p>Testo</p>"),
+                "html": format!("<p>Testo</p>\n<p align=\"center\">{LEGACY_UNSUBSCRIBE_NOTE}</p>"),
                 "attachments": ["attachment_1"],
             },
         }));
