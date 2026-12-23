@@ -394,9 +394,15 @@ pub(crate) fn parse_workbook(file: &ImportFile) -> Result<ParsedFile, String> {
                     .rows()
                     .map(|row| row.iter().map(cell_to_string).collect())
                     .collect();
+                drop(range);
                 parsed_rows += rows.len();
                 let parsed = parse_rows_with_diagnostics(file, Some(sheet_name.clone()), &rows);
-                contacts.extend(parsed.contacts);
+                drop(rows);
+                if contacts.is_empty() {
+                    contacts = parsed.contacts;
+                } else {
+                    contacts.extend(parsed.contacts);
+                }
                 row_errors.extend(parsed.row_errors);
                 rows_without_candidates += parsed.rows_without_candidates;
                 source_rows.extend(parsed.source_rows);
@@ -663,31 +669,120 @@ pub(crate) fn parse_rows_with_diagnostics(
             display_name(file)
         );
     }
+    let (file_provincia, file_regione) = infer_geography_from_filename(&file.name);
+    let context = RowContext {
+        file,
+        header_index: headers.as_ref().map(|headers| headers.index),
+        columns: column_keys(headers.as_ref(), rows),
+        sheet: sheet.as_ref(),
+        source_file: std::sync::Arc::from(display_name(file)),
+        file_provincia,
+        file_regione,
+        paese: infer_country(file),
+        contact_kind: if normalize_key(&display_name(file)).contains("contattipersonali") {
+            "personale"
+        } else {
+            "istituzionale"
+        },
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_PARSE_WORKERS)
+        .min(rows.len() / MIN_ROWS_PER_WORKER)
+        .max(1);
+    let chunk_size = rows.len().div_ceil(workers).max(1);
+    let chunks = if workers == 1 {
+        vec![extract_rows(&context, 0, rows)]
+    } else {
+        std::thread::scope(|scope| {
+            let context = &context;
+            let handles = rows
+                .chunks(chunk_size)
+                .enumerate()
+                .map(|(chunk, rows)| {
+                    scope.spawn(move || extract_rows(context, chunk * chunk_size, rows))
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        })
+    };
+    let mut chunks = chunks.into_iter();
+    let mut extracted = chunks.next().unwrap_or_default();
+    extracted.contacts.reserve_exact(
+        chunks
+            .as_slice()
+            .iter()
+            .map(|chunk| chunk.contacts.len())
+            .sum(),
+    );
+    extracted.source_rows.reserve_exact(
+        chunks
+            .as_slice()
+            .iter()
+            .map(|chunk| chunk.source_rows.len())
+            .sum(),
+    );
+    for chunk in chunks {
+        extracted.contacts.extend(chunk.contacts);
+        extracted.source_rows.extend(chunk.source_rows);
+        extracted.rows_without_candidates += chunk.rows_without_candidates;
+    }
+
+    ParsedRows {
+        contacts: extracted.contacts,
+        warnings,
+        row_errors: Vec::new(),
+        rows_without_candidates: extracted.rows_without_candidates,
+        source_rows: extracted.source_rows,
+    }
+}
+
+const MAX_PARSE_WORKERS: usize = 4;
+const MIN_ROWS_PER_WORKER: usize = 1_000;
+
+struct RowContext<'a> {
+    file: &'a ImportFile,
+    header_index: Option<usize>,
+    columns: Vec<ColumnKeys>,
+    sheet: Option<&'a String>,
+    source_file: std::sync::Arc<str>,
+    file_provincia: Option<String>,
+    file_regione: Option<String>,
+    paese: &'static str,
+    contact_kind: &'static str,
+}
+
+#[derive(Default)]
+struct ExtractedRows {
+    contacts: Vec<ImportContact>,
+    source_rows: Vec<ParsedSourceRow>,
+    rows_without_candidates: usize,
+}
+
+fn extract_rows(
+    context: &RowContext<'_>,
+    first_index: usize,
+    rows: &[Vec<String>],
+) -> ExtractedRows {
     let mut contacts = Vec::new();
     let mut rows_without_candidates = 0usize;
     let mut source_rows = Vec::with_capacity(rows.len());
-    let (file_provincia, file_regione) = infer_geography_from_filename(&file.name);
-    let paese = infer_country(file);
-    let contact_kind = if normalize_key(&display_name(file)).contains("contattipersonali") {
-        "personale"
-    } else {
-        "istituzionale"
-    };
-    let source_file: std::sync::Arc<str> = std::sync::Arc::from(display_name(file));
-    let paese_shared: std::sync::Arc<str> = std::sync::Arc::from(paese);
-    let contact_kind_shared: std::sync::Arc<str> = std::sync::Arc::from(contact_kind);
 
-    for (index, row) in rows.iter().enumerate() {
-        let raw_fields = map_raw_fields_detailed(headers.as_ref(), row);
+    for (index, row) in (first_index..).zip(rows) {
+        let raw_fields = map_raw_fields_detailed(&context.columns, row);
         let raw_context: std::sync::Arc<str> = std::sync::Arc::from(
             serde_json::to_string(&raw_fields).unwrap_or_else(|_| "{}".to_owned()),
         );
-        if headers
-            .as_ref()
-            .is_some_and(|headers| headers.index == index)
-        {
+        if context.header_index == Some(index) {
             source_rows.push(ParsedSourceRow {
-                sheet: sheet.clone(),
+                sheet: context.sheet.cloned(),
                 source_row: index + 1,
                 raw_context,
                 parse_status: "header".to_owned(),
@@ -700,8 +795,7 @@ pub(crate) fn parse_rows_with_diagnostics(
         let row_contact_start = contacts.len();
         let mut candidates = Vec::new();
         for raw_cell in row {
-            let (normalized_cell, cell_method) =
-                normalize_obfuscated_email_text_with_method(raw_cell);
+            let (normalized_cell, cell_method) = normalize_obfuscated_email_text(raw_cell);
             let mut raw_search_cursor = 0usize;
             for matched in EMAIL_RE.find_iter(&normalized_cell) {
                 let extracted_email = clean_email(matched.as_str());
@@ -710,7 +804,7 @@ pub(crate) fn parse_rows_with_diagnostics(
                         .unwrap_or_else(|| {
                             (
                                 extracted_email.clone(),
-                                cell_method.clone(),
+                                cell_method.to_owned(),
                                 raw_search_cursor,
                             )
                         });
@@ -737,16 +831,16 @@ pub(crate) fn parse_rows_with_diagnostics(
         }
         if !candidates.is_empty() {
             let (category, subcategory, method, confidence, evidence) =
-                deterministic_classification(file, &raw_fields);
+                deterministic_classification(context.file, &raw_fields);
             let raw_email_kind = infer_field(&raw_fields, &["tipo_mail", "tipo mail"]);
             let comune = infer_field(&raw_fields, &["comune", "descrizionecomune"])
                 .and_then(|value| normalize_extracted_comune(&value));
             let provincia = infer_field(&raw_fields, &["provincia", "prov"])
                 .map(normalize_extracted_province)
-                .or_else(|| file_provincia.clone());
+                .or_else(|| context.file_provincia.clone());
             let regione = infer_field(&raw_fields, &["regione"])
                 .and_then(|value| normalize_extracted_regione(&value))
-                .or_else(|| file_regione.clone());
+                .or_else(|| context.file_regione.clone());
             let website = infer_website(&raw_fields);
             let source_url = infer_source_url(&raw_fields);
             let macroarea = regione
@@ -773,11 +867,11 @@ pub(crate) fn parse_rows_with_diagnostics(
                     email_tld,
                     status: EmailStatus::DomainUnverified,
                     validation_notes: Vec::new(),
-                    source_file: source_file.clone(),
+                    source_file: context.source_file.clone(),
                     category: category.clone(),
                     subcategory: subcategory.clone(),
-                    contact_kind: contact_kind_shared.to_string(),
-                    paese: paese_shared.to_string(),
+                    contact_kind: context.contact_kind.to_owned(),
+                    paese: context.paese.to_owned(),
                     is_pec: is_pec_from_kind(raw_email_kind.as_deref(), &normalized_email),
                     comune: comune.clone(),
                     provincia: provincia.clone(),
@@ -785,7 +879,7 @@ pub(crate) fn parse_rows_with_diagnostics(
                     macroarea: macroarea.clone(),
                     website: website.clone(),
                     source_url: source_url.clone(),
-                    source_sheet: sheet.clone(),
+                    source_sheet: context.sheet.cloned(),
                     source_row: index + 1,
                     raw_context: raw_context.clone(),
                     classification_method: method.clone(),
@@ -798,7 +892,7 @@ pub(crate) fn parse_rows_with_diagnostics(
             rows_without_candidates += 1;
         }
         source_rows.push(ParsedSourceRow {
-            sheet: sheet.clone(),
+            sheet: context.sheet.cloned(),
             source_row: index + 1,
             raw_context,
             parse_status: if contacts.len() > row_contact_start {
@@ -812,12 +906,10 @@ pub(crate) fn parse_rows_with_diagnostics(
         });
     }
 
-    ParsedRows {
+    ExtractedRows {
         contacts,
-        warnings,
-        row_errors: Vec::new(),
-        rows_without_candidates,
         source_rows,
+        rows_without_candidates,
     }
 }
 
@@ -1343,37 +1435,42 @@ fn detect_headers_detailed(rows: &[Vec<String>]) -> Option<DetectedHeaders> {
         .map(|(_, headers)| headers)
 }
 
-fn map_raw_fields_detailed(
-    headers: Option<&DetectedHeaders>,
-    row: &[String],
-) -> BTreeMap<String, String> {
+struct ColumnKeys {
+    name: String,
+    role: Option<String>,
+}
+
+fn column_keys(headers: Option<&DetectedHeaders>, rows: &[Vec<String>]) -> Vec<ColumnKeys> {
+    let width = rows.iter().map(Vec::len).max().unwrap_or_default();
+    (0..width)
+        .map(|index| ColumnKeys {
+            name: headers
+                .and_then(|headers| headers.values.get(index))
+                .filter(|header| !header.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("colonna_{}", index + 1)),
+            role: headers
+                .and_then(|headers| headers.roles.get(index).copied().flatten())
+                .map(|role| format!("__role_{}_{}", role.key(), index + 1)),
+        })
+        .collect()
+}
+
+fn map_raw_fields_detailed(columns: &[ColumnKeys], row: &[String]) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::new();
-    for (index, value) in row.iter().enumerate() {
+    for (index, (value, column)) in row.iter().zip(columns).enumerate() {
         let trimmed = value.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let key = headers
-            .and_then(|headers| headers.values.get(index))
-            .filter(|header| !header.trim().is_empty())
-            .cloned()
-            .unwrap_or_else(|| format!("colonna_{}", index + 1));
-
-        let key = if fields.contains_key(&key) {
-            format!("{key} ({})", index + 1)
+        let key = if fields.contains_key(&column.name) {
+            format!("{} ({})", column.name, index + 1)
         } else {
-            key
+            column.name.clone()
         };
         fields.insert(key, trimmed.to_owned());
-        if let Some(role) = headers
-            .and_then(|headers| headers.roles.get(index))
-            .copied()
-            .flatten()
-        {
-            fields.insert(
-                format!("__role_{}_{}", role.key(), index + 1),
-                trimmed.to_owned(),
-            );
+        if let Some(role) = &column.role {
+            fields.insert(role.clone(), trimmed.to_owned());
         }
     }
     fields
@@ -2180,13 +2277,12 @@ fn raw_candidate_fragment(
                 .saturating_add(label_offset)
                 .saturating_add(final_label.len());
             let fragment = original.get(start..end)?;
-            let (normalized_fragment, method) =
-                normalize_obfuscated_email_text_with_method(fragment);
+            let (normalized_fragment, method) = normalize_obfuscated_email_text(fragment);
             let matches_extracted = EMAIL_RE
                 .find_iter(&normalized_fragment)
                 .any(|candidate| clean_email(candidate.as_str()) == extracted);
             if matches_extracted {
-                return Some((fragment.to_owned(), method, end));
+                return Some((fragment.to_owned(), method.to_owned(), end));
             }
             end_cursor = end;
         }
@@ -2195,9 +2291,9 @@ fn raw_candidate_fragment(
     None
 }
 
-pub(crate) fn normalize_obfuscated_email_text_with_method(value: &str) -> (String, String) {
+pub(crate) fn normalize_obfuscated_email_text(value: &str) -> (Cow<'_, str>, &'static str) {
     if !OBFUSCATION_HINT_RE.is_match(value) {
-        return (value.to_owned(), "literal".to_owned());
+        return (Cow::Borrowed(value), "literal");
     }
     let with_entities = decode_html_entities(value);
     let mut method = if with_entities != value {
@@ -2229,7 +2325,7 @@ pub(crate) fn normalize_obfuscated_email_text_with_method(value: &str) -> (Strin
     if normalized != with_words {
         method = "spaced_at";
     }
-    (normalized, method.to_owned())
+    (Cow::Owned(normalized), method)
 }
 
 pub(crate) fn file_stem_category(file: &ImportFile) -> Option<String> {
@@ -2328,6 +2424,7 @@ enum FieldMatch {
 }
 
 struct InferKeys {
+    keys: Vec<String>,
     role_prefixes: Vec<String>,
     normalized: Vec<String>,
     headers: std::cell::RefCell<HashMap<String, FieldMatch>>,
@@ -2340,6 +2437,7 @@ impl InferKeys {
             .filter_map(|key| header_role(key))
             .collect::<HashSet<_>>();
         Self {
+            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
             role_prefixes: roles
                 .iter()
                 .map(|role| format!("__role_{}_", role.key()))
@@ -2379,29 +2477,35 @@ impl InferKeys {
 }
 
 thread_local! {
-    static INFER_KEYS: std::cell::RefCell<HashMap<String, std::rc::Rc<InferKeys>>> =
+    static INFER_KEYS: std::cell::RefCell<Vec<std::rc::Rc<InferKeys>>> =
         Default::default();
 }
 
 pub(crate) fn infer_field(raw_fields: &BTreeMap<String, String>, keys: &[&str]) -> Option<String> {
-    let cache_key = keys.join("\u{1f}");
-    let prepared = INFER_KEYS.with(|cache| {
-        std::rc::Rc::clone(
-            cache
-                .borrow_mut()
-                .entry(cache_key)
-                .or_insert_with(|| std::rc::Rc::new(InferKeys::new(keys))),
-        )
+    let prepared = INFER_KEYS.with_borrow_mut(|cache| {
+        if let Some(found) = cache.iter().find(|entry| entry.keys == keys) {
+            return std::rc::Rc::clone(found);
+        }
+        let created = std::rc::Rc::new(InferKeys::new(keys));
+        cache.push(std::rc::Rc::clone(&created));
+        created
     });
-    let pick = |wanted: FieldMatch| {
-        raw_fields.iter().find_map(|(key, value)| {
-            (prepared.classify(key) == wanted)
-                .then(|| value.trim())
-                .filter(|value| !is_missing_value(value))
-                .map(str::to_owned)
-        })
-    };
-    pick(FieldMatch::Role).or_else(|| pick(FieldMatch::Name))
+    let mut by_name = None;
+    for (key, value) in raw_fields {
+        let found = prepared.classify(key);
+        if found == FieldMatch::None || (found == FieldMatch::Name && by_name.is_some()) {
+            continue;
+        }
+        let value = value.trim();
+        if is_missing_value(value) {
+            continue;
+        }
+        if found == FieldMatch::Role {
+            return Some(value.to_owned());
+        }
+        by_name = Some(value);
+    }
+    by_name.map(str::to_owned)
 }
 
 pub(crate) fn infer_source_url(raw_fields: &BTreeMap<String, String>) -> Option<String> {
@@ -2611,5 +2715,66 @@ pub(crate) fn display_name(file: &ImportFile) -> String {
         file.name.clone()
     } else {
         file.relative_path.clone()
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    #[test]
+    fn large_files_parse_like_a_single_pass() {
+        let mut text = String::from("Denominazione;Comune;Provincia;Email\n");
+        let count = MIN_ROWS_PER_WORKER * 5 + 7;
+        for index in 0..count {
+            match index % 4 {
+                0 => text.push_str(&format!("Ente {index};Torino;TO;ufficio{index}@ente.it\n")),
+                1 => text.push_str(&format!(
+                    "Scuola {index};Milano;MI;a{index}@s.it b{index}@s.it\n"
+                )),
+                2 => text.push_str(&format!("Vuoto {index};Roma;RM;\n")),
+                _ => text.push_str(&format!(
+                    "Parrocchia {index};;;p{index} (at) parrocchia.it\n"
+                )),
+            }
+        }
+        let file = ImportFile {
+            path: None,
+            name: "elenco.txt".to_owned(),
+            relative_path: "elenco.txt".to_owned(),
+            bytes: text.clone().into_bytes(),
+        };
+        let rows = text
+            .lines()
+            .map(|line| line.split(';').map(str::to_owned).collect())
+            .collect::<Vec<Vec<String>>>();
+        let headers = detect_headers_detailed(&rows);
+        assert!(headers.is_some());
+        let context = RowContext {
+            file: &file,
+            header_index: headers.as_ref().map(|headers| headers.index),
+            columns: column_keys(headers.as_ref(), &rows),
+            sheet: None,
+            source_file: std::sync::Arc::from(display_name(&file)),
+            file_provincia: None,
+            file_regione: None,
+            paese: "Italia",
+            contact_kind: "istituzionale",
+        };
+        let single = extract_rows(&context, 0, &rows);
+        let parsed = parse_file(&file).unwrap();
+        assert_eq!(parsed.source_rows.len(), count + 1);
+        assert_eq!(
+            parsed.rows_without_candidates,
+            single.rows_without_candidates
+        );
+        assert_eq!(
+            format!("{:?}", parsed.contacts),
+            format!("{:?}", single.contacts)
+        );
+        assert_eq!(
+            format!("{:?}", parsed.source_rows),
+            format!("{:?}", single.source_rows)
+        );
     }
 }

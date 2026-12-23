@@ -30,6 +30,12 @@ release. Add a tool name to select part of the graph. For example, run
 
 <!--VITE PLUS END-->
 
+## Checks
+
+- `vp install` after pulling changes.
+- `vp check --fix` formats, lints and applies safe fixes.
+- After edits run `vp test run --since-last-run`; before finishing run `vp test run` (full suite) and `vpr check:js`. Run `bun run check` and `bun run test` when `src-tauri/` changed.
+
 ## Commenti
 
 Non aggiungere commenti nel codice. Niente commenti esplicativi, TODO o note inline; lascia solo direttive tecniche indispensabili già presenti.

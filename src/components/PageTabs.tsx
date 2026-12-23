@@ -25,7 +25,9 @@ export function PageTabs<T extends string>({
           onClick={() => onChange(tab.value)}
         >
           {tab.label}
-          {tab.count != null && <span>{tab.count.toLocaleString("it-IT")}</span>}
+          {tab.count !== null && tab.count !== undefined && (
+            <span>{tab.count.toLocaleString("it-IT")}</span>
+          )}
         </button>
       ))}
     </div>

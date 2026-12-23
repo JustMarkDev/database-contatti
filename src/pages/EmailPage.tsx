@@ -2055,7 +2055,7 @@ function CampaignList({
                   </span>
                 )}
                 {note && <span className="settings-note email-campaign-note">{note}</span>}
-                {campaign.pacing?.perDay != null && (
+                {campaign.pacing?.perDay !== null && campaign.pacing?.perDay !== undefined && (
                   <span className="settings-note">
                     Rallentata: massimo {number(campaign.pacing.perDay)} al giorno
                     {campaign.pacing.windowExpanded > 0

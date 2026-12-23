@@ -809,6 +809,7 @@ pub(crate) fn promote_leads_inner(
     let transaction = db
         .unchecked_transaction()
         .map_err(|error| error.to_string())?;
+    let indexing = crate::contacts::ContactIndexing::begin(&transaction, rows.len())?;
     for lead in rows {
         let key = lead.comparison_key.to_ascii_lowercase();
         let first = counted.insert(key.clone());
@@ -1074,6 +1075,7 @@ pub(crate) fn promote_leads_inner(
             .map_err(|error| error.to_string())?;
     }
     drop(remove);
+    indexing.finish(&transaction)?;
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(PromoteSearchReport {
         added,

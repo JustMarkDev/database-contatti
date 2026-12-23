@@ -230,6 +230,7 @@ fn app_performance_import_parse_and_persist() {
     }
     const TIMED_OCCURRENCES: usize = 20_000;
     let mut db = Connection::open_in_memory().expect("benchmark database");
+    crate::database::configure_connection(&mut db, false).expect("benchmark connection");
     setup_schema(&db).expect("benchmark schema");
     let tx = db.transaction().expect("benchmark transaction");
     let mut cache = ContactImportCache::default();
@@ -304,6 +305,7 @@ fn app_performance_list_search_export_scale() {
     print_host_banner();
     const CONTACT_COUNT: usize = 100_000;
     let mut db = Connection::open_in_memory().expect("benchmark database");
+    crate::database::configure_connection(&mut db, false).expect("benchmark connection");
     setup_schema(&db).expect("benchmark schema");
 
     let seed_started = Instant::now();

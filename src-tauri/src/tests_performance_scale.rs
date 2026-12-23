@@ -1015,17 +1015,21 @@ fn app_performance_scale_explain() {
 fn import_benchmark(db: &mut Connection, import_count: usize) {
     time_once(&format!("import_persist_{import_count}"), || {
         let tx = db.transaction().unwrap();
-        let bulk_rebuild = match std::env::var("DBC_SCALE_IMPORT_MODE").as_deref() {
-            Ok("bulk") => true,
-            Ok("live") => false,
-            _ => bulk_rebuild_is_cheaper(&tx, import_count).unwrap(),
-        };
-        if bulk_rebuild {
-            suspend_contact_triggers(&tx).unwrap();
+        let indexing = match std::env::var("DBC_SCALE_IMPORT_MODE").as_deref() {
+            Ok("bulk") => ContactIndexing::begin_rebuild(&tx),
+            Ok("deferred") => ContactIndexing::begin_deferred(&tx),
+            Ok("live") => Ok(ContactIndexing::Live),
+            _ => ContactIndexing::begin(&tx, import_count),
         }
+        .unwrap();
         let mut cache = ContactImportCache::default();
+        let reimport = std::env::var("DBC_SCALE_REIMPORT").is_ok();
         for index in 0..import_count {
-            let email = format!("importato{index}@comune{}.it", index / 4);
+            let email = if reimport {
+                format!("ufficio{index}@ente{}.it", index / 3)
+            } else {
+                format!("importato{index}@comune{}.it", index / 4)
+            };
             let (local, domain, tld) = crate::parsing::email_parts(&email);
             let contact = ImportContact {
                 raw_email: email.clone(),
@@ -1068,9 +1072,7 @@ fn import_benchmark(db: &mut Connection, import_count: usize) {
             .unwrap();
         }
         flush_contact_import_cache(&tx, &mut cache, "2026-12-01T00:00:00Z").unwrap();
-        if bulk_rebuild {
-            resume_contact_triggers(&tx).unwrap();
-        }
+        indexing.finish(&tx).unwrap();
         tx.commit().unwrap();
     });
 }

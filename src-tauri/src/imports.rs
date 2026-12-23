@@ -893,10 +893,7 @@ pub(crate) async fn import_contact_files_inner(
             let mut counts = PersistCounts::default();
             let mut updated_contact_ids = HashSet::new();
             let mut contact_cache = crate::contacts::ContactImportCache::default();
-            let bulk_rebuild = crate::contacts::bulk_rebuild_is_cheaper(&tx, parser_contacts.len())?;
-            if bulk_rebuild {
-                crate::contacts::suspend_contact_triggers(&tx)?;
-            }
+            let indexing = crate::contacts::ContactIndexing::begin(&tx, parser_contacts.len())?;
             let mut current_source_row = (String::new(), usize::MAX, String::new());
             let mut occurrence_indexes = HashMap::<String, usize>::new();
             let mut insert_candidate = tx.prepare_cached(
@@ -1010,9 +1007,7 @@ pub(crate) async fn import_contact_files_inner(
                 crate::contacts::flush_contact_import_cache(&tx, &mut contact_cache, &now)?;
             counts.existing_contacts_updated = updated_contact_ids.len();
             crate::contacts::recompute_imported_classifications(&tx, &import_id_for_db)?;
-            if bulk_rebuild {
-                crate::contacts::resume_contact_triggers(&tx)?;
-            }
+            indexing.finish(&tx)?;
             let persisted_rows: usize = tx.query_row(
                 "SELECT COUNT(*) FROM source_rows WHERE import_id=?1",
                 params![import_id_for_db], |row| Ok(row.get::<_, i64>(0)? as usize),

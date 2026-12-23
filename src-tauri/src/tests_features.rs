@@ -4089,6 +4089,178 @@ fn bulk_import_trigger_suspension_restores_exportable_flags_and_fts() {
     assert_eq!(hits, 1);
 }
 
+type IndexedContact = (String, String, Option<String>, i64, Option<i64>);
+
+#[derive(Debug, PartialEq)]
+struct IndexedState {
+    contacts: Vec<IndexedContact>,
+    hits: Vec<Vec<String>>,
+    triggers: Vec<(String, String)>,
+}
+
+fn indexed_state(db: &Connection) -> IndexedState {
+    db.execute(
+        "INSERT INTO contacts_fts(contacts_fts, rank) VALUES('integrity-check', 1)",
+        [],
+    )
+    .unwrap();
+    let rows = |sql: &str| {
+        db.prepare(sql)
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<(String, String)>, _>>()
+            .unwrap()
+    };
+    IndexedState {
+        contacts: db
+            .prepare(
+                "SELECT email,category,comune,is_exportable,quality_score FROM contacts ORDER BY email",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        hits: ["torino", "milano", "cultura", "varie", "esistente1"]
+            .into_iter()
+            .map(|term| {
+                db.prepare(
+                    "SELECT email FROM contacts WHERE rowid IN
+                     (SELECT rowid FROM contacts_fts WHERE contacts_fts MATCH ?1) ORDER BY email",
+                )
+                .unwrap()
+                .query_map([term], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            })
+            .collect(),
+        triggers: rows("SELECT name,sql FROM sqlite_master WHERE type='trigger' ORDER BY name")
+            .into_iter()
+            .map(|(name, sql)| (name, sql.split_whitespace().collect::<Vec<_>>().join(" ")))
+            .collect(),
+    }
+}
+
+fn import_with_indexing(
+    begin: impl FnOnce(&rusqlite::Transaction<'_>) -> crate::contacts::ContactIndexing,
+    commit: bool,
+) -> (IndexedState, IndexedState) {
+    let mut db = migrated_db();
+    for index in 0..4 {
+        let email = format!("esistente{index}@example.test");
+        insert_plain_contact(&db, &format!("old-{index}"), &email, Some(&email));
+    }
+    db.execute(
+        "INSERT INTO blacklist(normalized_email,source_file,imported_at)
+         VALUES ('bloccato@example.test','b.csv','2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let before = indexed_state(&db);
+    let tx = db.transaction().unwrap();
+    let indexing = begin(&tx);
+    let mut cache = crate::contacts::ContactImportCache::default();
+    for (email, category, comune) in [
+        ("nuovo@example.test", "Varie", None),
+        ("noreply@example.test", "Varie", Some("Torino")),
+        ("bloccato@example.test", "Varie", Some("Torino")),
+        ("esistente1@example.test", "Cultura", Some("Milano")),
+        ("nuovo@example.test", "Cultura", Some("Torino")),
+        ("esistente1@example.test", "Cultura", Some("Milano")),
+    ] {
+        let (local, domain, tld) = crate::parsing::email_parts(email);
+        let contact = ImportContact {
+            raw_email: email.to_owned(),
+            normalized_email: email.to_owned(),
+            comparison_key: email.to_owned(),
+            normalization_method: "canonical".to_owned(),
+            email_local_part: local,
+            email_domain: domain,
+            email_tld: tld,
+            status: EmailStatus::Valid,
+            validation_notes: Vec::new(),
+            source_file: std::sync::Arc::from("nuovo.csv"),
+            category: category.to_owned(),
+            subcategory: None,
+            contact_kind: "istituzionale".to_owned(),
+            paese: "Italia".to_owned(),
+            is_pec: false,
+            comune: comune.map(str::to_owned),
+            provincia: None,
+            regione: None,
+            macroarea: None,
+            website: None,
+            source_url: None,
+            source_sheet: None,
+            source_row: 1,
+            raw_context: std::sync::Arc::from("{}"),
+            classification_method: "column".to_owned(),
+            classification_confidence: 0.9,
+            classification_evidence: Vec::new(),
+        };
+        crate::contacts::save_contact_for_import(
+            &tx,
+            &contact,
+            "",
+            None,
+            None,
+            "2026-01-01T00:00:00Z",
+            &mut cache,
+        )
+        .unwrap();
+    }
+    crate::contacts::flush_contact_import_cache(&tx, &mut cache, "2026-01-01T00:00:00Z").unwrap();
+    tx.execute(
+        "UPDATE contacts SET comune='Milano' WHERE email IN
+         ('nuovo@example.test','esistente2@example.test')",
+        [],
+    )
+    .unwrap();
+    if commit {
+        indexing.finish(&tx).unwrap();
+        tx.commit().unwrap();
+    } else {
+        tx.rollback().unwrap();
+    }
+    (before, indexed_state(&db))
+}
+
+#[test]
+fn bulk_contact_indexing_matches_live_triggers() {
+    use crate::contacts::ContactIndexing;
+    let (before, live) = import_with_indexing(|_| ContactIndexing::Live, true);
+    let (_, deferred) =
+        import_with_indexing(|tx| ContactIndexing::begin_deferred(tx).unwrap(), true);
+    let (_, rebuilt) = import_with_indexing(|tx| ContactIndexing::begin_rebuild(tx).unwrap(), true);
+    assert_eq!(live.contacts.len(), 7);
+    assert!(live.contacts.iter().all(|contact| contact.4.is_some()));
+    assert_eq!(live.triggers, before.triggers);
+    assert_eq!(deferred, live);
+    assert_eq!(rebuilt, live);
+}
+
+#[test]
+fn rolled_back_bulk_indexing_leaves_the_database_untouched() {
+    use crate::contacts::ContactIndexing;
+    for begin in [
+        ContactIndexing::begin_deferred,
+        ContactIndexing::begin_rebuild,
+    ] {
+        let (before, after) = import_with_indexing(|tx| begin(tx).unwrap(), false);
+        assert_eq!(after, before);
+    }
+}
+
 #[test]
 fn a_second_import_is_rejected_while_one_is_running() {
     let first = crate::imports::acquire_import_slot_for_test().expect("slot is free");

@@ -54,27 +54,59 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
-          bun-version: 1.4.4
-      - name: Cache Bun downloads
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+          fetch-depth: 0
+      - uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
         with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-      - name: Install locked dependencies
-        run: bun install --frozen-lockfile
+          cache: true
+          run-install: |
+            - args: ['--frozen-lockfile']
+      - name: Install Playwright Chromium
+        run: bunx playwright install --with-deps chromium
+      - name: Restore Vite task cache
+        id: vite-task-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.vite/task-cache
+          key: vite-task-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            vite-task-${{ runner.os }}-${{ runner.arch }}-
       - name: Check
-        run: bun run check:js
+        run: vp run --cache check:js
       - name: Test frontend
-        run: bun run test:js
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+            vp run --cache test:js
+            exit 0
+          fi
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            vp test run
+            exit 0
+          fi
+          base="$(git merge-base "$BASE_SHA" HEAD)"
+          out="$(mktemp)"
+          if ! vp test run --changed "$base" --passWithNoTests 2>&1 | tee "$out"; then
+            exit 1
+          fi
+          if grep -qE 'No changed files found|No affected test files found' "$out"; then
+            echo "No tests selected by --changed; running the full suite."
+            vp test run
+          fi
       - name: Verify formal models
         run: bun run formal
       - name: Build frontend
-        run: bun run build
+        run: vp run --cache build
       - name: Audit Bun dependencies
         run: bun audit
+      - name: Save Vite task cache
+        if: success()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.vite/task-cache
+          key: ${{ steps.vite-task-cache.outputs.cache-primary-key }}
 
   # The crate only compiles for Windows and macOS, and the app ships for
   # Windows only. One Windows runner replaces the old Windows + macOS matrix.

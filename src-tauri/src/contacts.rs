@@ -2,7 +2,7 @@ use crate::{
     ContactList, ContactRecord, ContactView, EmailStatus, FilterOption, ImportContact, ListFilters,
     MAX_PAGE_SIZE,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) fn suppress_non_contact_mailbox(
@@ -398,6 +398,60 @@ pub(crate) fn bulk_rebuild_is_cheaper(db: &Connection, incoming: usize) -> Resul
         .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
         .map_err(|error| error.to_string())?;
     Ok((incoming as i64).saturating_mul(4) >= existing)
+}
+
+const DEFERRED_INDEXING_MIN_CONTACTS: usize = 20;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ContactIndexing {
+    Live,
+    DeferNew { last_existing: i64 },
+    Rebuild,
+}
+
+impl ContactIndexing {
+    pub(crate) fn begin(tx: &Transaction<'_>, incoming: usize) -> Result<Self, String> {
+        if bulk_rebuild_is_cheaper(tx, incoming)? {
+            Self::begin_rebuild(tx)
+        } else if incoming >= DEFERRED_INDEXING_MIN_CONTACTS {
+            Self::begin_deferred(tx)
+        } else {
+            Ok(Self::Live)
+        }
+    }
+
+    pub(crate) fn begin_rebuild(tx: &Transaction<'_>) -> Result<Self, String> {
+        suspend_contact_triggers(tx)?;
+        tx.execute_batch(&crate::schema::track_rescored_contacts_sql())
+            .map_err(|error| error.to_string())?;
+        Ok(Self::Rebuild)
+    }
+
+    pub(crate) fn begin_deferred(tx: &Transaction<'_>) -> Result<Self, String> {
+        let last_existing = tx
+            .query_row("SELECT coalesce(max(rowid),0) FROM contacts", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())?;
+        suspend_contact_triggers(tx)?;
+        tx.execute_batch(&crate::schema::existing_contact_triggers_sql(last_existing))
+            .map_err(|error| error.to_string())?;
+        Ok(Self::DeferNew { last_existing })
+    }
+
+    pub(crate) fn finish(self, tx: &Transaction<'_>) -> Result<(), String> {
+        match self {
+            Self::Live => Ok(()),
+            Self::DeferNew { last_existing } => {
+                suspend_contact_triggers(tx)?;
+                crate::schema::index_contacts_after(tx, last_existing)
+            }
+            Self::Rebuild => {
+                crate::schema::rescore_tracked_contacts(tx)?;
+                resume_contact_triggers(tx)
+            }
+        }
+    }
 }
 
 pub(crate) fn suspend_contact_triggers(db: &Connection) -> Result<(), String> {

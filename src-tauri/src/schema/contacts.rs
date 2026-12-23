@@ -344,19 +344,82 @@ pub(crate) const CONTACTS_FTS_TRIGGERS: &str = "
     END;";
 
 pub(crate) fn contact_exportable_triggers_sql() -> String {
+    guarded_exportable_triggers_sql("")
+}
+
+fn guarded_exportable_triggers_sql(guard: &str) -> String {
     let exportable = crate::contacts::exportable_contact_sql("contacts");
     let new_exportable = crate::contacts::exportable_contact_sql("new");
     format!(
         "CREATE TRIGGER IF NOT EXISTS contacts_exportable_ai AFTER INSERT ON contacts
-         WHEN new.is_exportable IS NOT ({new_exportable}) BEGIN
+         WHEN {guard}new.is_exportable IS NOT ({new_exportable}) BEGIN
              UPDATE contacts SET is_exportable=({exportable}) WHERE rowid=new.rowid;
          END;
          CREATE TRIGGER IF NOT EXISTS contacts_exportable_au AFTER UPDATE OF
              email, status, suppression_status, email_comparison_key ON contacts
-         WHEN new.is_exportable IS NOT ({new_exportable}) BEGIN
+         WHEN {guard}new.is_exportable IS NOT ({new_exportable}) BEGIN
              UPDATE contacts SET is_exportable=({exportable}) WHERE rowid=new.rowid;
          END;"
     )
+}
+
+const FTS_COLUMNS: &str = "email, source_file, category, subcategory, contact_kind, \
+    paese, macroarea, comune, provincia, regione";
+
+pub(crate) fn existing_contact_triggers_sql(last_existing: i64) -> String {
+    let prefixed = |prefix: &str| {
+        FTS_COLUMNS
+            .split(", ")
+            .map(|column| format!("{prefix}.{column}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (old, new) = (prefixed("old"), prefixed("new"));
+    let guard = format!("new.rowid<={last_existing} AND ");
+    let exportable = guarded_exportable_triggers_sql(&guard);
+    let score = guarded_score_triggers_sql(&guard);
+    format!(
+        "CREATE TRIGGER contacts_fts_ad AFTER DELETE ON contacts
+         WHEN old.rowid<={last_existing} BEGIN
+             INSERT INTO contacts_fts(contacts_fts, rowid, {FTS_COLUMNS})
+             VALUES ('delete', old.rowid, {old});
+         END;
+         CREATE TRIGGER contacts_fts_au AFTER UPDATE OF {FTS_COLUMNS} ON contacts
+         WHEN {guard}({old}) IS NOT ({new}) BEGIN
+             INSERT INTO contacts_fts(contacts_fts, rowid, {FTS_COLUMNS})
+             VALUES ('delete', old.rowid, {old});
+             INSERT INTO contacts_fts(rowid, {FTS_COLUMNS}) VALUES (new.rowid, {new});
+         END;
+         {exportable}
+         {score}"
+    )
+}
+
+pub(crate) fn index_contacts_after(db: &Connection, last_existing: i64) -> Result<(), String> {
+    let exportable = crate::contacts::exportable_contact_sql("contacts");
+    let score = crate::contacts::contact_score_sql("contacts");
+    db.execute(
+        &format!(
+            "UPDATE contacts SET is_exportable=({exportable}), quality_score=({score})
+             WHERE rowid>?1"
+        ),
+        [last_existing],
+    )
+    .map_err(|error| error.to_string())?;
+    db.execute(
+        &format!(
+            "INSERT INTO contacts_fts(rowid, {FTS_COLUMNS})
+             SELECT rowid, {FTS_COLUMNS} FROM contacts WHERE rowid>?1 ORDER BY rowid"
+        ),
+        [last_existing],
+    )
+    .map_err(|error| error.to_string())?;
+    let exportable_triggers = contact_exportable_triggers_sql();
+    let score_triggers = contact_score_triggers_sql();
+    db.execute_batch(&format!(
+        "{CONTACTS_FTS_TRIGGERS}\n{exportable_triggers}\n{score_triggers}"
+    ))
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn refresh_stale_exportable_flags(db: &Connection) -> Result<usize, String> {
@@ -777,19 +840,48 @@ pub(crate) fn migrate_canonical_province_names(db: &Connection) -> Result<(), St
 }
 
 pub(crate) fn contact_score_triggers_sql() -> String {
+    guarded_score_triggers_sql("")
+}
+
+fn guarded_score_triggers_sql(guard: &str) -> String {
     let score = crate::contacts::contact_score_sql("contacts");
     let new_score = crate::contacts::contact_score_sql("new");
     let inputs = crate::contacts::CONTACT_SCORE_INPUTS;
     format!(
         "CREATE TRIGGER IF NOT EXISTS contacts_score_ai AFTER INSERT ON contacts
-         WHEN new.quality_score IS NOT ({new_score}) BEGIN
+         WHEN {guard}new.quality_score IS NOT ({new_score}) BEGIN
              UPDATE contacts SET quality_score=({score}) WHERE rowid=new.rowid;
          END;
          CREATE TRIGGER IF NOT EXISTS contacts_score_au AFTER UPDATE OF {inputs} ON contacts
-         WHEN new.quality_score IS NOT ({new_score}) BEGIN
+         WHEN {guard}new.quality_score IS NOT ({new_score}) BEGIN
              UPDATE contacts SET quality_score=({score}) WHERE rowid=new.rowid;
          END;"
     )
+}
+
+pub(crate) fn track_rescored_contacts_sql() -> String {
+    let inputs = crate::contacts::CONTACT_SCORE_INPUTS;
+    format!(
+        "DROP TRIGGER IF EXISTS temp.track_rescored_contacts;
+         DROP TABLE IF EXISTS temp.rescored_contacts;
+         CREATE TEMP TABLE rescored_contacts(contact INTEGER PRIMARY KEY);
+         CREATE TEMP TRIGGER track_rescored_contacts AFTER UPDATE OF {inputs} ON main.contacts
+         WHEN old.quality_score IS NOT NULL BEGIN
+             INSERT OR IGNORE INTO rescored_contacts VALUES (new.rowid);
+         END;"
+    )
+}
+
+pub(crate) fn rescore_tracked_contacts(db: &Connection) -> Result<(), String> {
+    let score = crate::contacts::contact_score_sql("contacts");
+    db.execute_batch(&format!(
+        "DROP TRIGGER temp.track_rescored_contacts;
+         UPDATE contacts SET quality_score=({score})
+         WHERE rowid IN (SELECT contact FROM temp.rescored_contacts)
+           AND quality_score IS NOT ({score});
+         DROP TABLE temp.rescored_contacts;"
+    ))
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn score_unscored_contacts(db: &Connection) -> Result<usize, String> {

@@ -1,7 +1,7 @@
 use crate::imports::publish_export;
 use crate::parsing::{
     clean_email, decode_html_entities, email_comparison_key, is_pec_email, is_valid_email_syntax,
-    non_contact_mailbox_reason, normalize_obfuscated_email_text_with_method,
+    non_contact_mailbox_reason, normalize_obfuscated_email_text,
 };
 use crate::{
     EMAIL_RE, ExportReport, FieldFilter, MAX_PAGE_SIZE, SearchLeadList, SearchLeadView,
@@ -524,7 +524,7 @@ fn context_from_html(html: &str, start: usize, end: usize) -> String {
 
 pub(crate) fn parse_page(base_url: &str, html: &str) -> ParsedPage {
     let text = html_to_text(html);
-    let normalized = normalize_obfuscated_email_text_with_method(&text).0;
+    let normalized = normalize_obfuscated_email_text(&text).0;
     let mut emails: Vec<EmailHit> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 

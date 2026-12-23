@@ -61,6 +61,32 @@ fn clean_canton_name(name: &str) -> &str {
     s
 }
 
+type OrderedNames = HashMap<String, (usize, &'static str)>;
+
+fn first_by_key(names: impl Iterator<Item = &'static str>) -> OrderedNames {
+    let mut keys = OrderedNames::new();
+    for (index, name) in names.enumerate() {
+        keys.entry(norm(name)).or_insert((index, name));
+    }
+    keys
+}
+
+static PROVINCE_KEYS: LazyLock<OrderedNames> = LazyLock::new(|| {
+    first_by_key(
+        crate::parsing::PROVINCE_REGIONS
+            .iter()
+            .map(|(name, _)| *name),
+    )
+});
+
+static REGION_KEYS: LazyLock<OrderedNames> = LazyLock::new(|| {
+    first_by_key(
+        crate::parsing::PROVINCE_REGIONS
+            .iter()
+            .map(|(_, name)| *name),
+    )
+});
+
 fn clean_province_name(name: &str) -> &str {
     let mut s = name;
     for prefix in [
@@ -91,12 +117,12 @@ fn clean_province_name(name: &str) -> &str {
             break;
         }
     }
-    for (prov, _) in crate::parsing::PROVINCE_REGIONS {
-        if norm(s) == norm(prov) || norm(name) == norm(prov) {
-            return prov;
-        }
+    let key = norm(s);
+    let known = [PROVINCE_KEYS.get(&key), PROVINCE_KEYS.get(&norm(name))];
+    if let Some((_, province)) = known.into_iter().flatten().min() {
+        return province;
     }
-    match norm(s).as_str() {
+    match key.as_str() {
         "florence" => "Firenze",
         "roma capitale" => "Roma",
         "aquila" => "L'Aquila",
@@ -111,12 +137,7 @@ fn clean_region_name(name: &str) -> &str {
         .strip_prefix("Regione Autonoma ")
         .or_else(|| name.strip_prefix("Regione "))
         .unwrap_or(name);
-    for (_, reg) in crate::parsing::PROVINCE_REGIONS {
-        if norm(s) == norm(reg) {
-            return reg;
-        }
-    }
-    s
+    REGION_KEYS.get(&norm(s)).map_or(s, |(_, region)| region)
 }
 
 fn display_name(name: &str) -> String {
