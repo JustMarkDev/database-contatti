@@ -717,7 +717,9 @@ export type AudienceGroup = {
   excludeUnknownArea: boolean;
 };
 
-export type CampaignAudience = { groups: AudienceGroup[] };
+export type RecipientList = { id: string; name: string; skipRecent: boolean };
+
+export type CampaignAudience = { groups: AudienceGroup[]; list?: RecipientList };
 
 export type AudienceChange = { audience: CampaignAudience; summary: string };
 
@@ -754,6 +756,13 @@ export type AudiencePreview = {
   byArea: { name: string; count: number }[];
   sample: string[];
   recentlyMailed: number;
+  list?: {
+    uploaded: number;
+    blacklisted: number;
+    pec: number;
+    recent: number;
+    inDatabase: number;
+  };
 };
 
 export type CampaignPlan = {
@@ -839,7 +848,7 @@ export type EmailImage = { attachmentId: string; src: string; name: string };
 
 export type EmailDocument = {
   name: string;
-  kind: "html" | "text";
+  kind: "html" | "text" | "layout";
   content: string;
 };
 

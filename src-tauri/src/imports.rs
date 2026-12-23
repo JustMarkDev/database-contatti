@@ -403,7 +403,7 @@ fn collect_import_files(
     Ok(())
 }
 
-fn is_supported_import_file(path: &Path) -> bool {
+pub(crate) fn is_supported_import_file(path: &Path) -> bool {
     let extension = format!(
         ".{}",
         path.extension()
@@ -1938,6 +1938,8 @@ pub(crate) fn clear_database_connection(db: &mut Connection) -> Result<usize, St
              DELETE FROM organizations;
              DELETE FROM import_attempts;
              DELETE FROM domain_verification_cache;
+             DROP TABLE IF EXISTS email_recipient_list_items;
+             DROP TABLE IF EXISTS email_recipient_lists;
              DELETE FROM suppressions WHERE reason<>'blacklist';",
         )
         .map_err(|err| err.to_string())?;

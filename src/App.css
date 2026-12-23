@@ -2178,11 +2178,6 @@
   justify-content: space-between;
   gap: 12px;
 }
-.email-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
 .email-field-label {
   font-size: 0.8125rem;
   font-weight: 600;
@@ -2740,6 +2735,33 @@
   .email-start-message img[data-loading] {
     animation: email-pulse 0.9s ease-in-out infinite alternate;
   }
+}
+.email-start-message[data-page] {
+  background: #ffffff;
+  color: #1c1c1c;
+}
+.email-start-message[data-page] section {
+  margin-bottom: 0.6em;
+  border-radius: 6px;
+}
+.email-start-message [data-columns] {
+  display: flex;
+  gap: 16px;
+  margin-bottom: 0.6em;
+}
+.email-start-message [data-column] {
+  flex: 1;
+  min-width: 0;
+}
+.email-audience-groups[hidden],
+.email-inline-ask[hidden] {
+  display: none;
+}
+.email-list-recent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8125rem;
 }
 .email-start-foot {
   display: flex;

@@ -3,7 +3,7 @@ use futures::future::BoxFuture;
 use serde::Serialize;
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -177,6 +177,30 @@ fn list_models(binary: &PathBuf) -> Result<Vec<OpenCodeModelInfo>, String> {
     last_error.map_or_else(|| Ok(Vec::new()), Err)
 }
 
+const MODELS_TTL: Duration = Duration::from_secs(30 * 60);
+
+type ModelCache = Option<(PathBuf, std::time::Instant, Vec<OpenCodeModelInfo>)>;
+
+static MODEL_CACHE: Mutex<ModelCache> = Mutex::new(None);
+
+fn cached_models(binary: &PathBuf) -> Option<Vec<OpenCodeModelInfo>> {
+    let cache = MODEL_CACHE.lock().ok()?;
+    let (path, stored, models) = cache.as_ref()?;
+    (path == binary && stored.elapsed() < MODELS_TTL).then(|| models.clone())
+}
+
+fn remember_models(binary: &Path, models: &[OpenCodeModelInfo]) {
+    if !models.is_empty()
+        && let Ok(mut cache) = MODEL_CACHE.lock()
+    {
+        *cache = Some((
+            binary.to_path_buf(),
+            std::time::Instant::now(),
+            models.to_vec(),
+        ));
+    }
+}
+
 fn check_authenticated(binary: &PathBuf) -> bool {
     opencode_command(binary)
         .args(["auth", "list", "--standalone"])
@@ -216,7 +240,10 @@ fn inspect_opencode() -> OpenCodeStatus {
     };
     let version = read_version(&binary);
     let (models, models_error) = match list_models(&binary) {
-        Ok(models) => (models, None),
+        Ok(models) => {
+            remember_models(&binary, &models);
+            (models, None)
+        }
         Err(error) => (Vec::new(), Some(error)),
     };
     let authenticated = check_authenticated(&binary);
@@ -294,15 +321,27 @@ impl OpenCodeProvider {
         effort: Option<&str>,
         timeout: Duration,
     ) -> Result<Self, String> {
-        let status = inspect_opencode();
-        if !status.available {
-            return Err(status
-                .error
-                .unwrap_or_else(|| "OpenCode non disponibile".to_owned()));
+        let binary = binary_path()
+            .ok_or_else(|| "OpenCode non è installato nel profilo personale".to_owned())?;
+        let model_input = model.trim();
+        let models = match cached_models(&binary) {
+            Some(models) => models,
+            None if model_input.contains('/') => Vec::new(),
+            None => {
+                let models = list_models(&binary)?;
+                remember_models(&binary, &models);
+                models
+            }
+        };
+        let fallback = default_model(&models);
+        let model_input = if model_input.is_empty() {
+            fallback.as_str()
+        } else {
+            model_input
+        };
+        if model_input.is_empty() {
+            return Err("Nessun modello OpenCode disponibile".to_owned());
         }
-        let model_input = Some(model.trim())
-            .filter(|model| !model.is_empty())
-            .unwrap_or(status.selected_model.as_str());
         let model_bare = {
             let stripped =
                 crate::ai_selection::strip_provider_prefix(OPENCODE_PROVIDER_ID, model_input);
@@ -318,8 +357,8 @@ impl OpenCodeProvider {
                 || crate::ai_selection::strip_provider_prefix(OPENCODE_PROVIDER_ID, entry_id)
                     == model_bare
         };
-        let selected = status.models.iter().find(|entry| model_matches(&entry.id));
-        if selected.is_none() {
+        let selected = models.iter().find(|entry| model_matches(&entry.id));
+        if selected.is_none() && !models.is_empty() {
             return Err(format!("Modello OpenCode non disponibile: {model_cli}"));
         }
         let effort = effort.map(str::trim).filter(|value| !value.is_empty());
@@ -333,7 +372,6 @@ impl OpenCodeProvider {
                 ));
             }
         }
-        let binary = binary_path().ok_or_else(|| "Eseguibile OpenCode non trovato".to_owned())?;
         Ok(Self {
             binary,
             model: model_cli,

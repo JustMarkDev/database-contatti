@@ -15,6 +15,7 @@ import type {
   EmailPacing,
   EmailSetup,
   LoadedDraft,
+  RecipientList,
   Revision,
   SenderStatus,
 } from "../types";
@@ -30,8 +31,14 @@ export const saveEmailProfile = (profile: {
 export const getSenderStatus = () => invoke<SenderStatus>("get_sender_status");
 export const previewCampaignAudience = (audience: CampaignAudience) =>
   invoke<AudiencePreview>("preview_campaign_audience", { audience });
-export const planEmailCampaign = (request: string, message: string | null = null) =>
-  invoke<CampaignPlan>("plan_email_campaign", { request, message, ...aiChoice() });
+export const planEmailCampaign = (input: {
+  request: string;
+  message: string | null;
+  keepLayout: boolean;
+  recipients: RecipientList | null;
+}) => invoke<CampaignPlan>("plan_email_campaign", { ...input, ...aiChoice() });
+export const loadEmailRecipients = (paths: string[]) =>
+  invoke<RecipientList>("load_email_recipients", { paths });
 export const changeEmailAudience = (input: {
   audience: CampaignAudience;
   summary: string;

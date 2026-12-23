@@ -74,6 +74,26 @@ fn docx_text(bytes: &[u8]) -> Result<String, String> {
     Ok(text)
 }
 
+pub(crate) fn document_text(extension: &str, bytes: &[u8]) -> Result<String, String> {
+    match extension {
+        "pdf" => crate::pdf_text::extract_text(bytes),
+        _ => docx_text(bytes),
+    }
+}
+
+fn formatted(extension: &str, bytes: &[u8]) -> Result<(String, String), String> {
+    let html = match extension {
+        "pdf" => crate::pdf_layout::pdf_html(bytes),
+        _ => crate::docx_layout::docx_html(bytes),
+    };
+    match html {
+        Ok(html) => Ok(("layout".to_owned(), html)),
+        Err(error) => document_text(extension, bytes)
+            .map(|text| ("text".to_owned(), text))
+            .map_err(|_| error),
+    }
+}
+
 fn plain_text(bytes: &[u8]) -> Result<String, String> {
     let text = String::from_utf8_lossy(bytes);
     let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
@@ -85,8 +105,7 @@ fn plain_text(bytes: &[u8]) -> Result<String, String> {
 
 fn extract(name: String, extension: String, bytes: &[u8]) -> Result<EmailDocument, String> {
     let (kind, content) = match extension.as_str() {
-        "pdf" => ("text".to_owned(), crate::pdf_text::extract_text(bytes)?),
-        "docx" => ("text".to_owned(), docx_text(bytes)?),
+        "pdf" | "docx" => formatted(&extension, bytes)?,
         "html" | "htm" => ("html".to_owned(), plain_text(bytes)?),
         "txt" | "md" | "markdown" => ("text".to_owned(), plain_text(bytes)?),
         _ => {
@@ -136,6 +155,29 @@ mod tests {
         assert!(text.contains("Proposta & programma"), "{text}");
         assert!(text.contains("Seconda riga"), "{text}");
         assert!(text.lines().count() >= 2, "{text}");
+    }
+
+    #[test]
+    fn docx_proposals_keep_their_layout() {
+        let bytes = crate::docx_layout::tests::docx(
+            r#"<w:p><w:pPr><w:pStyle w:val="Titolo1"/></w:pPr><w:r><w:t>Proposta</w:t></w:r></w:p>"#,
+        );
+        let document = extract("p.docx".to_owned(), "docx".to_owned(), &bytes).unwrap();
+        assert_eq!(document.kind, "layout");
+        assert!(document.content.contains("color:#c00000"));
+        assert_eq!(document_text("docx", &bytes).unwrap(), "Proposta");
+    }
+
+    #[test]
+    #[ignore = "legge il documento indicato da DOCUMENT_PATH e scrive l'HTML in DOCUMENT_OUT"]
+    fn local_document_layout() {
+        let path = std::env::var("DOCUMENT_PATH").expect("DOCUMENT_PATH");
+        let out = std::env::var("DOCUMENT_OUT").expect("DOCUMENT_OUT");
+        let extension = path.rsplit('.').next().unwrap_or_default().to_owned();
+        let bytes = std::fs::read(&path).unwrap();
+        let document = extract(path, extension, &bytes).unwrap();
+        assert_eq!(document.kind, "layout");
+        std::fs::write(out, crate::email_campaigns::safe_styles(&document.content)).unwrap();
     }
 
     #[test]

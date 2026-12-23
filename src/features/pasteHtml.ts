@@ -49,17 +49,47 @@ function inlineWrap(element: Element, inner: string) {
   return out;
 }
 
-function children(node: Node): string {
-  return Array.from(node.childNodes).map(convert).join("");
+const KEPT_STYLES = [
+  "color",
+  "background-color",
+  "font-size",
+  "font-weight",
+  "line-height",
+  "letter-spacing",
+  "padding",
+  "border-radius",
+];
+
+function layoutAttrs(element: Element) {
+  const style = (element.getAttribute("style") ?? "")
+    .split(";")
+    .map((declaration) => declaration.split(":").map((part) => part.trim()))
+    .filter(
+      ([property, value]) =>
+        KEPT_STYLES.includes(property.toLowerCase()) && value && !value.includes("("),
+    )
+    .map(([property, value]) => `${property.toLowerCase()}:${value}`)
+    .join(";");
+  const align = element.getAttribute("align") ?? "";
+  return `${/^(left|center|right)$/.test(align) ? ` align="${align}"` : ""}${
+    style ? ` style="${escapeAttr(style)}"` : ""
+  }`;
 }
 
-function convert(node: Node): string {
+function children(node: Node, layout: boolean): string {
+  return Array.from(node.childNodes)
+    .map((child) => convert(child, layout))
+    .join("");
+}
+
+function convert(node: Node, layout: boolean): string {
   if (node.nodeType === 3) return escapeText(node.textContent ?? "");
   if (node.nodeType !== 1) return "";
   const element = node as Element;
   const tag = element.tagName.toUpperCase();
   if (DROP.has(tag)) return "";
-  const inner = () => children(element);
+  const inner = () => children(element, layout);
+  const attrs = layout ? layoutAttrs(element) : "";
   switch (tag) {
     case "BR":
       return "<br>";
@@ -69,7 +99,9 @@ function convert(node: Node): string {
       const src = element.getAttribute("src") ?? "";
       if (!/^(https?:\/\/|data:image\/)/i.test(src)) return "";
       const alt = element.getAttribute("alt") ?? "";
-      return `<img src="${escapeAttr(src)}" alt="${escapeAttr(alt)}">`;
+      const width = element.getAttribute("width") ?? "";
+      const size = layout && /^\d+%?$/.test(width) ? ` width="${width}"` : "";
+      return `<img src="${escapeAttr(src)}" alt="${escapeAttr(alt)}"${size}${attrs}>`;
     }
     case "A": {
       const href = element.getAttribute("href") ?? "";
@@ -81,7 +113,7 @@ function convert(node: Node): string {
     case "H1":
     case "H2":
     case "H3":
-      return `<${tag.toLowerCase()}>${inner()}</${tag.toLowerCase()}>`;
+      return `<${tag.toLowerCase()}${attrs}>${inner()}</${tag.toLowerCase()}>`;
     case "H4":
     case "H5":
     case "H6":
@@ -90,7 +122,7 @@ function convert(node: Node): string {
     case "OL":
     case "LI":
     case "BLOCKQUOTE":
-      return `<${tag.toLowerCase()}>${inner()}</${tag.toLowerCase()}>`;
+      return `<${tag.toLowerCase()}${attrs}>${inner()}</${tag.toLowerCase()}>`;
     case "B":
     case "STRONG": {
       const body = inner();
@@ -119,7 +151,14 @@ function convert(node: Node): string {
     case "HEADER":
     case "FOOTER":
     case "MAIN":
-      return hasBlockChild(element) ? inner() : `<p>${inner()}</p>`;
+      if (layout && tag === "SECTION") return `<section${attrs}>${inner()}</section>`;
+      if (layout && element.hasAttribute("data-columns")) {
+        return `<div data-columns="${element.children.length}">${inner()}</div>`;
+      }
+      if (layout && element.hasAttribute("data-column")) {
+        return `<div data-column>${inner()}</div>`;
+      }
+      return hasBlockChild(element) ? inner() : `<p${attrs}>${inner()}</p>`;
     default:
       return inner();
   }
@@ -127,9 +166,28 @@ function convert(node: Node): string {
 
 export function cleanPastedHtml(html: string): string {
   const doc = new DOMParser().parseFromString(html, "text/html");
-  return children(doc.body)
+  return children(doc.body, false)
     .replace(/<p>(\s|&nbsp;|<br>)*<\/p>/g, "")
     .replace(/\s+/g, (space) => (space.includes("\n") ? "\n" : " "))
+    .trim();
+}
+
+export function cleanDocumentHtml(html: string): string {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  let loose: HTMLElement | null = null;
+  for (const node of Array.from(doc.body.childNodes)) {
+    if (node.nodeType === 1 && BLOCK.has((node as Element).tagName)) {
+      loose = null;
+    } else {
+      if (!loose) {
+        loose = doc.createElement("p");
+        node.before(loose);
+      }
+      loose.append(node);
+    }
+  }
+  return children(doc.body, true)
+    .replace(/<(p|h[1-3])[^>]*>(\s|&nbsp;|\u00a0|<br>)*<\/\1>/g, "")
     .trim();
 }
 
