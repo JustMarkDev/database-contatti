@@ -185,6 +185,57 @@ describe("EmailPage", () => {
     expect(sentMessage).not.toContain("Destinatari:");
   });
 
+  it("keeps a DOCX layout and sends it to an uploaded list", async () => {
+    backend();
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const list = { id: "l1", name: "risposte.csv", skipRecent: true };
+    const layout = '<h1 style="color:#c00000">Proposta</h1><p>Testo della proposta</p>';
+    const original = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "extract_email_document") {
+        return { name: "proposta.docx", kind: "layout", content: layout };
+      }
+      if (command === "load_email_recipients") return list;
+      if (command === "plan_email_campaign") {
+        return { ...plan, html: args?.message, audience: { ...plan.audience, list } };
+      }
+      if (command === "preview_campaign_audience") {
+        return {
+          total: 8,
+          byArea: [],
+          sample: [],
+          recentlyMailed: 2,
+          list: { uploaded: 11, blacklisted: 1, pec: 0, recent: 2, inDatabase: 3 },
+        };
+      }
+      return original?.(command, args);
+    });
+    render(<EmailPage active onContactsChanged={vi.fn()} />);
+    vi.mocked(open).mockResolvedValue(["risposte.csv"] as never);
+    await userEvent.click(await screen.findByRole("button", { name: "Carica elenco" }));
+    expect(await screen.findByText("risposte.csv")).toBeVisible();
+    vi.mocked(open).mockResolvedValue("proposta.docx" as never);
+    await userEvent.click(screen.getByRole("button", { name: "Carica proposta" }));
+    expect(await screen.findByText("Testo della proposta")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Prepara l'email" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "plan_email_campaign",
+        expect.objectContaining({ message: layout, keepLayout: true, recipients: list }),
+      ),
+    );
+    await userEvent.click(await screen.findByRole("tab", { name: /Invia/ }));
+    expect(await screen.findByText(/11 indirizzi nell'elenco/)).toBeVisible();
+    await userEvent.click(screen.getByRole("checkbox", { name: /Salta 2 già contattati/ }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("preview_campaign_audience", {
+        audience: expect.objectContaining({ list: { ...list, skipRecent: false } }),
+      }),
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Togli elenco" }));
+    expect(screen.getByText("Parrocchie")).toBeVisible();
+  });
+
   beforeEach(() => {
     invoke.mockReset();
     localStorage.clear();

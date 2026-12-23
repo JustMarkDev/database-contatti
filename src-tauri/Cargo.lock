@@ -914,6 +914,7 @@ dependencies = [
  "futures",
  "hickory-resolver",
  "lopdf",
+ "png",
  "proptest",
  "quick-xml",
  "regex",

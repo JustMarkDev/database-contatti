@@ -5,6 +5,7 @@ import type {
   EmailContent,
   EmailImage,
   EmailSelection,
+  RecipientList,
 } from "../types";
 
 const SESSION_KEY = "email.session.v1";
@@ -26,10 +27,13 @@ export const emptyGroup = (): AudienceGroup => ({
 export const emptyAudience = (): CampaignAudience => ({ groups: [emptyGroup()] });
 
 export function hasAnyFilter(audience: CampaignAudience) {
-  return audience.groups.some(
-    (group) =>
-      group.excludeUnknownArea ||
-      AUDIENCE_KEYS.some((key) => group[key].include.length > 0 || group[key].exclude.length > 0),
+  return (
+    audience.list !== undefined ||
+    audience.groups.some(
+      (group) =>
+        group.excludeUnknownArea ||
+        AUDIENCE_KEYS.some((key) => group[key].include.length > 0 || group[key].exclude.length > 0),
+    )
   );
 }
 
@@ -107,12 +111,23 @@ function legacyGroup(value: Record<string, unknown>): AudienceGroup | null {
   };
 }
 
+function isRecipientList(value: unknown): value is RecipientList {
+  return (
+    isObject(value) &&
+    typeof value.id === "string" &&
+    typeof value.name === "string" &&
+    typeof value.skipRecent === "boolean"
+  );
+}
+
 export function parseAudience(value: unknown): CampaignAudience | null {
   if (!isObject(value)) return null;
   if (Array.isArray(value.groups)) {
     if (!value.groups.every(isGroup)) return null;
     const groups = value.groups as AudienceGroup[];
-    return { groups: groups.length > 0 ? groups : [emptyGroup()] };
+    const audience: CampaignAudience = { groups: groups.length > 0 ? groups : [emptyGroup()] };
+    if (value.list === undefined || value.list === null) return audience;
+    return isRecipientList(value.list) ? { ...audience, list: value.list } : null;
   }
   const group = legacyGroup(value);
   return group ? { groups: [group] } : null;

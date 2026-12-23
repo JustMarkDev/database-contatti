@@ -787,8 +787,11 @@ pub mod database;
 pub mod database_backup;
 pub mod deterministic_rules;
 mod discovery;
+mod document_layout;
+mod docx_layout;
 mod email_campaigns;
 mod email_documents;
+mod email_recipients;
 pub mod gazetteer;
 pub mod imports;
 mod lead_ai;
@@ -797,6 +800,7 @@ mod lead_crawl;
 mod lead_directories;
 mod mcp;
 pub mod parsing;
+mod pdf_layout;
 mod pdf_text;
 mod public_datasets;
 pub mod schema;
@@ -977,6 +981,7 @@ pub fn run() {
             blacklist::get_blacklist_stats,
             email_campaigns::get_email_setup,
             email_documents::extract_email_document,
+            email_recipients::load_email_recipients,
             email_campaigns::set_nightmail_api_key,
             email_campaigns::save_email_profile,
             email_campaigns::preview_campaign_audience,

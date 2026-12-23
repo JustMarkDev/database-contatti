@@ -5,7 +5,6 @@ import {
   useRef,
   useState,
   type ClipboardEvent as ReactClipboardEvent,
-  type ReactNode,
 } from "react";
 import {
   attachEmailAudience,
@@ -20,6 +19,7 @@ import {
   launchEmailCampaign,
   listEmailCampaigns,
   loadEmailDraft,
+  loadEmailRecipients,
   planEmailCampaign,
   previewCampaignAudience,
   reviewEmailDraft,
@@ -41,7 +41,12 @@ import {
   rememberAudience,
   saveSession,
 } from "../features/emailSession";
-import { cleanPastedHtml, needsRichMessage, plainTextToHtml } from "../features/pasteHtml";
+import {
+  cleanDocumentHtml,
+  cleanPastedHtml,
+  needsRichMessage,
+  plainTextToHtml,
+} from "../features/pasteHtml";
 import { EmailPreview, gradeTone } from "../components/EmailPreview";
 import { EmailHtmlEditor } from "../components/EmailHtmlEditor";
 import { Icon, type IconName } from "../components/Icon";
@@ -64,6 +69,7 @@ import type {
   EmailPacing,
   EmailSelection,
   EmailSetup,
+  RecipientList,
   SenderStatus,
 } from "../types";
 
@@ -89,6 +95,32 @@ const AUDIENCE_GROUPS: {
   { key: "regione", label: "Regione" },
 ];
 
+const RECIPIENT_EXTENSIONS = [
+  "txt",
+  "csv",
+  "tsv",
+  "xlsx",
+  "xlsm",
+  "xlsb",
+  "ods",
+  "odt",
+  "docx",
+  "pdf",
+];
+
+const RECIPIENT_NOTE =
+  "Partono anche indirizzi fuori dal database o con più categorie. Caricando l'elenco confermi di poter scrivere a queste persone.";
+
+async function pickRecipients(): Promise<RecipientList | null> {
+  const selected = await platform.openFiles({
+    multiple: true,
+    filters: [{ name: "Elenco destinatari", extensions: RECIPIENT_EXTENSIONS }],
+  });
+  const paths = Array.isArray(selected) ? selected : selected ? [selected] : [];
+  if (paths.length === 0) return null;
+  return loadEmailRecipients(paths);
+}
+
 const number = (value: number) => value.toLocaleString("it-IT");
 
 function durationLabel(hours: number | null) {
@@ -113,16 +145,6 @@ function daysLabel(days: number | null) {
 
 function errorText(error: unknown) {
   return typeof error === "string" ? error : error instanceof Error ? error.message : String(error);
-}
-
-function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
-  return (
-    <label className="email-field">
-      <span className="email-field-label">{label}</span>
-      {children}
-      {hint && <span className="settings-note">{hint}</span>}
-    </label>
-  );
 }
 
 function SelectionChips({
@@ -377,10 +399,12 @@ function MessageEditor({
   onChange,
   onLoading,
   loaded,
+  page,
 }: {
   onChange: (message: { text: string; html: string }) => void;
   onLoading: (count: number) => void;
   loaded?: { html: string; nonce: number } | null;
+  page?: boolean;
 }) {
   const editor = useRef<HTMLDivElement>(null);
   const loading = useRef(0);
@@ -501,6 +525,7 @@ function MessageEditor({
       suppressContentEditableWarning
       className="native-textarea email-start-message"
       data-empty={empty}
+      data-page={page || undefined}
       data-placeholder="Due righe sull'idea, oppure incolla l'email già pronta, anche da Google Docs con le immagini."
       onInput={sync}
       onPaste={paste}
@@ -513,8 +538,16 @@ function StartForm({
   onPrepare,
 }: {
   busy: boolean;
-  onPrepare: (who: string, message: string) => void;
+  onPrepare: (
+    who: string,
+    message: string,
+    keepLayout: boolean,
+    recipients: RecipientList | null,
+  ) => void;
 }) {
+  const [recipients, setRecipients] = useState<RecipientList | null>(null);
+  const [recipientsLoading, setRecipientsLoading] = useState(false);
+  const [keepLayout, setKeepLayout] = useState(false);
   const [who, setWho] = useState("");
   const [message, setMessage] = useState({ text: "", html: "" });
   const [loading, setLoading] = useState(0);
@@ -531,12 +564,26 @@ function StartForm({
     : loading
       ? "Copio le immagini…"
       : documentName
-        ? `Proposta caricata da ${documentName}: l'IA la impagina senza cambiare le parole.`
+        ? keepLayout
+          ? `Proposta caricata da ${documentName}: titoli, colori e immagini restano com'erano, l'IA scrive solo l'oggetto.`
+          : `Proposta caricata da ${documentName}: l'IA la impagina senza cambiare le parole.`
         : images
           ? `${images === 1 ? "1 immagine" : `${images} immagini`} incluse. L'IA impagina senza cambiare le parole.`
           : rich
             ? "Testo incollato: l'IA lo impagina senza cambiare le parole."
             : "";
+
+  async function loadRecipients() {
+    setRecipientsLoading(true);
+    try {
+      const list = await pickRecipients();
+      if (list) setRecipients(list);
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setRecipientsLoading(false);
+    }
+  }
 
   async function loadDocument() {
     const selected = await platform.openFiles({
@@ -556,10 +603,13 @@ function StartForm({
       const html =
         document.kind === "html"
           ? cleanPastedHtml(document.content)
-          : plainTextToHtml(document.content);
+          : document.kind === "layout"
+            ? cleanDocumentHtml(document.content)
+            : plainTextToHtml(document.content);
       if (!html.trim()) throw new Error("La proposta non contiene testo leggibile.");
       setLoadedDocument({ html, nonce: Date.now() });
       setDocumentName(document.name);
+      setKeepLayout(document.kind === "layout");
       toast.success("Proposta caricata", { description: document.name });
     } catch (error) {
       toast.error(errorText(error));
@@ -579,17 +629,53 @@ function StartForm({
           onSubmit={(event) => {
             event.preventDefault();
             const asHtml = rich || Boolean(documentName);
-            onPrepare(who, asHtml ? cleanPastedHtml(message.html) : message.text.trim());
+            const body = keepLayout
+              ? cleanDocumentHtml(message.html)
+              : asHtml
+                ? cleanPastedHtml(message.html)
+                : message.text.trim();
+            onPrepare(who, body, keepLayout, recipients);
           }}
         >
-          <Field label="A chi?">
-            <Input
-              aria-label="A chi la mandi"
-              value={who}
-              onChange={(event) => setWho(event.target.value)}
-              placeholder="Es. parrocchie del Nord"
-            />
-          </Field>
+          <div className="email-source">
+            <div className="email-source-head">
+              <span className="email-field-label">A chi?</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void loadRecipients()}
+                disabled={recipientsLoading || busy}
+              >
+                <Icon name="upload" size={16} className="size-4 text-faint" />
+                {recipientsLoading ? "Leggo…" : "Carica elenco"}
+              </Button>
+            </div>
+            {recipients ? (
+              <>
+                <div className="email-chips">
+                  <RecipientChip
+                    list={recipients}
+                    disabled={busy}
+                    onRemove={() => setRecipients(null)}
+                  />
+                </div>
+                <span className="email-source-hint">{RECIPIENT_NOTE}</span>
+              </>
+            ) : (
+              <>
+                <Input
+                  aria-label="A chi la mandi"
+                  value={who}
+                  onChange={(event) => setWho(event.target.value)}
+                  placeholder="Es. parrocchie del Nord"
+                />
+                <span className="email-source-hint">
+                  Oppure carica i tuoi indirizzi: TXT, CSV, Excel, ODS, DOCX o PDF.
+                </span>
+              </>
+            )}
+          </div>
           <div className="email-source">
             <div className="email-source-head">
               <span className="email-field-label">Cosa vuoi dire?</span>
@@ -604,7 +690,12 @@ function StartForm({
                 {documentLoading ? "Leggo…" : "Carica proposta"}
               </Button>
             </div>
-            <MessageEditor onChange={setMessage} onLoading={setLoading} loaded={loadedDocument} />
+            <MessageEditor
+              onChange={setMessage}
+              onLoading={setLoading}
+              loaded={loadedDocument}
+              page={keepLayout}
+            />
             <span className="email-source-hint">
               PDF, DOCX, HTML o testo già pronti. Se hai già l'HTML definitivo, caricalo qui.
             </span>
@@ -613,7 +704,10 @@ function StartForm({
             <span className="settings-note" aria-live="polite">
               {note}
             </span>
-            <Button type="submit" disabled={!who.trim() || !ready || busy || loading > 0}>
+            <Button
+              type="submit"
+              disabled={(!who.trim() && !recipients) || !ready || busy || loading > 0}
+            >
               <Icon name="sparkle" size={16} className="size-4" />
               {busy ? "Preparo l'email…" : "Prepara l'email"}
             </Button>
@@ -621,6 +715,25 @@ function StartForm({
         </form>
       </CardContent>
     </Card>
+  );
+}
+
+function RecipientChip({
+  list,
+  disabled,
+  onRemove,
+}: {
+  list: RecipientList;
+  disabled?: boolean;
+  onRemove: () => void;
+}) {
+  return (
+    <span className="email-chip" title="Elenco caricato">
+      <strong>{list.name}</strong>
+      <button type="button" disabled={disabled} aria-label="Togli elenco" onClick={onRemove}>
+        &times;
+      </button>
+    </span>
   );
 }
 
@@ -836,7 +949,12 @@ function Composer({
     };
   }, [resumeId, resumeNonce, clear, nightmail.adopt, onResumed]);
 
-  async function prepare(who: string, what: string) {
+  async function prepare(
+    who: string,
+    what: string,
+    keepLayout: boolean,
+    recipients: RecipientList | null,
+  ) {
     setBusy("plan");
     try {
       let body = what;
@@ -853,8 +971,9 @@ function Composer({
           );
         }
       }
-      const { request, message } = planRequest(who, body);
-      const next = await planEmailCampaign(request, message);
+      const audience = recipients ? `elenco caricato «${recipients.name}»` : who;
+      const { request, message } = planRequest(audience, body);
+      const next = await planEmailCampaign({ request, message, keepLayout, recipients });
       nightmail.adopt(null);
       setPreview(null);
       setReady(null);
@@ -1100,6 +1219,32 @@ function Composer({
     }
   }
 
+  const setRecipients = (list: RecipientList | null) => {
+    setReady(null);
+    setPreview(null);
+    setPlan((current) =>
+      current
+        ? {
+            ...current,
+            summary: list ? `Elenco caricato: ${list.name}` : "",
+            audience: list ? { ...current.audience, list } : { groups: current.audience.groups },
+          }
+        : current,
+    );
+  };
+
+  async function replaceRecipients() {
+    setBusy("audience");
+    try {
+      const list = await pickRecipients();
+      if (list) setRecipients(list);
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setBusy(null);
+    }
+  }
+
   const updateAudienceGroup = (index: number, patch: Partial<AudienceGroup>) => {
     setReady(null);
     setPlan((current) =>
@@ -1134,7 +1279,7 @@ function Composer({
     return (
       <StartForm
         busy={busy === "plan" || busy === "resume"}
-        onPrepare={(who, what) => void prepare(who, what)}
+        onPrepare={(...input) => void prepare(...input)}
       />
     );
   }
@@ -1150,6 +1295,7 @@ function Composer({
       : null;
   const locked = busy === "attach" || busy === "launch";
   const filtered = hasAnyFilter(plan.audience);
+  const recipientList = plan.audience.list;
   const total = ready?.eligible ?? preview?.total ?? 0;
   const perDayValue = Number(perDay);
   const validPerDay = Number.isInteger(perDayValue) && perDayValue >= 100;
@@ -1422,7 +1568,19 @@ function Composer({
         {studioTab === "send" && (
           <div className="email-studio-panel">
             <section className="email-block" aria-label="Destinatari">
-              <h3 className="email-block-title">Destinatari</h3>
+              <div className="email-source-head">
+                <h3 className="email-block-title">Destinatari</h3>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy !== null}
+                  onClick={() => void replaceRecipients()}
+                >
+                  <Icon name="upload" size={14} className="size-3.5" />
+                  Carica elenco
+                </Button>
+              </div>
               {filtered ? (
                 <>
                   <p className="email-count">
@@ -1438,7 +1596,46 @@ function Composer({
                       </span>
                     )}
                   </p>
-                  <div className="email-audience-groups">
+                  {recipientList && (
+                    <>
+                      <div className="email-chips">
+                        <RecipientChip
+                          list={recipientList}
+                          disabled={busy !== null}
+                          onRemove={() => setRecipients(null)}
+                        />
+                      </div>
+                      {preview?.list && (
+                        <p className="settings-note">
+                          {[
+                            `${number(preview.list.uploaded)} indirizzi nell'elenco`,
+                            `${number(preview.list.inDatabase)} già nel database`,
+                            preview.list.blacklisted
+                              ? `${number(preview.list.blacklisted)} esclusi perché in blacklist`
+                              : "",
+                            preview.list.pec ? `${number(preview.list.pec)} PEC escluse` : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </p>
+                      )}
+                      {preview?.list && preview.list.recent > 0 && (
+                        <label className="email-list-recent">
+                          <input
+                            type="checkbox"
+                            checked={recipientList.skipRecent}
+                            disabled={busy !== null}
+                            onChange={(event) =>
+                              setRecipients({ ...recipientList, skipRecent: event.target.checked })
+                            }
+                          />
+                          Salta {number(preview.list.recent)} già contattati negli ultimi 30 giorni
+                        </label>
+                      )}
+                      <p className="settings-note">{RECIPIENT_NOTE}</p>
+                    </>
+                  )}
+                  <div className="email-audience-groups" hidden={recipientList !== undefined}>
                     {plan.audience.groups.map((group, index) => (
                       <div className="email-audience-group" key={index}>
                         {plan.audience.groups.length > 1 && (
@@ -1507,6 +1704,7 @@ function Composer({
               )}
               <form
                 className="email-inline-ask"
+                hidden={recipientList !== undefined}
                 onSubmit={(event) => {
                   event.preventDefault();
                   void changeAudience(audienceAsk);
