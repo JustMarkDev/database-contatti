@@ -987,7 +987,10 @@ fn base_url() -> String {
     std::env::var("NIGHTMAIL_BASE_URL")
         .ok()
         .map(|value| value.trim().trim_end_matches('/').to_owned())
-        .filter(|value| value.starts_with("https://"))
+        .filter(|value| {
+            value.starts_with("https://")
+                || cfg!(debug_assertions) && value.starts_with("http://127.0.0.1:")
+        })
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned())
 }
 
@@ -3299,14 +3302,24 @@ pub(crate) async fn import_email_images(
     let (nightmail, _) = client(&app).await?;
     let mut swapped = BTreeMap::new();
     let mut images = Vec::new();
+    let mut refused = None;
     for (index, src) in sources.iter().enumerate() {
         let Ok((bytes, content_type)) = image_source_bytes(&unescape_attr(src)).await else {
             continue;
         };
         let name = format!("immagine-{}.{}", index + 1, image_extension(content_type));
-        let image = upload_image_bytes(&nightmail, name, content_type, &bytes).await?;
-        swapped.insert(src.clone(), image.src.clone());
-        images.push(image);
+        match upload_image_bytes(&nightmail, name, content_type, &bytes).await {
+            Ok(image) => {
+                swapped.insert(src.clone(), image.src.clone());
+                images.push(image);
+            }
+            Err(error) => refused = Some(error),
+        }
+    }
+    if images.is_empty()
+        && let Some(error) = refused
+    {
+        return Err(error);
     }
     Ok(ImportedImages {
         html: swap_image_sources(&html, &swapped),

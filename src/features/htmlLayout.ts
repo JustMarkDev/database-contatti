@@ -6,6 +6,9 @@ const NARROW_CELL = 0.2;
 const UNSAFE = "script,noscript,iframe,object,embed,base,link,template,meta[http-equiv]";
 const SAFE_HREF = /^(https?:|mailto:|tel:)/i;
 const INVISIBLE = /\u00ad|\u034f|[\u200b-\u200f\u2060\ufeff]/g;
+const LAZY_SOURCES = ["data-src", "data-original", "data-lazy-src", "data-lazy"];
+const LAZY_SETS = ["data-srcset", "data-lazy-srcset"];
+const PLACEHOLDER = /^data:image\/[^,]{1,60},.{0,1000}$/is;
 const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/i;
 
 type Rgb = [number, number, number];
@@ -35,7 +38,7 @@ type Block = { html: string; box: Box | null; area: Edges; bleed: boolean };
 
 type Context = { box: Box | null; column: Element | null; fill: Rgb | null };
 
-export type HtmlLayout = { html: string; title: string; previewText: string };
+export type HtmlLayout = { html: string; title: string; previewText: string; page: string };
 
 const WHITE: Rgb = [255, 255, 255];
 
@@ -112,6 +115,7 @@ class LayoutReader {
       html: this.render(this.blocks),
       title: cleanText(this.document.title),
       previewText: this.preheader,
+      page: documentHtml(this.document),
     };
   }
 
@@ -829,12 +833,20 @@ class LayoutReader {
 
 export function safeDocument(html: string) {
   const parsed = new DOMParser().parseFromString(html, "text/html");
+  if (parsed.querySelector("script")) parsed.documentElement.dataset.scripted = "true";
   for (const node of Array.from(parsed.querySelectorAll(UNSAFE))) node.remove();
   const firstSrcsetUrl = (value: string) => {
     const token = value.trim().split(/\s+/)[0] ?? "";
     return token.startsWith("data:") ? token : token.replace(/,+$/, "");
   };
   for (const image of Array.from(parsed.querySelectorAll("img"))) {
+    const src = image.getAttribute("src") ?? "";
+    if (!src || PLACEHOLDER.test(src)) {
+      const lazy =
+        LAZY_SOURCES.map((name) => image.getAttribute(name)).find(Boolean) ??
+        firstSrcsetUrl(LAZY_SETS.map((name) => image.getAttribute(name)).find(Boolean) ?? "");
+      if (lazy) image.setAttribute("src", lazy);
+    }
     if (!image.getAttribute("src")) {
       const srcset = image.getAttribute("srcset") ?? "";
       const first = srcset ? firstSrcsetUrl(srcset) : "";
@@ -855,6 +867,30 @@ export function safeDocument(html: string) {
 
 export const documentHtml = (parsed: Document) =>
   `<!doctype html>${parsed.documentElement.outerHTML}`;
+
+function reveal(inside: Document) {
+  const view = inside.defaultView;
+  if (!view) return;
+  const scripted = inside.documentElement.dataset.scripted === "true";
+  const waiting = Array.from(inside.body.querySelectorAll<HTMLElement>("*")).filter((element) => {
+    const style = view.getComputedStyle(element);
+    const faded = style.opacity === "0" || (scripted && style.visibility === "hidden");
+    if (!faded || style.display === "none") return false;
+    if ([style.maxHeight, style.height, style.maxWidth].some((size) => /^[01]px$/.test(size))) {
+      return false;
+    }
+    const animated = style.animationName !== "" && style.animationName !== "none";
+    return scripted || animated || element.matches("img") || element.querySelector("img") !== null;
+  });
+  const still = inside.createElement("style");
+  still.textContent = "*,*::before,*::after{animation:none!important;transition:none!important}";
+  inside.head.append(still);
+  for (const element of waiting) {
+    element.style.setProperty("opacity", "1", "important");
+    element.style.setProperty("visibility", "visible", "important");
+    element.style.setProperty("transform", "none", "important");
+  }
+}
 
 function pictureReady(image: HTMLImageElement) {
   if (image.complete) return Promise.resolve();
@@ -877,6 +913,7 @@ export async function readHtmlLayout(html: string): Promise<HtmlLayout> {
     inside.open();
     inside.write(html);
     inside.close();
+    reveal(inside);
     await Promise.race([
       Promise.all(Array.from(inside.images).map(pictureReady)),
       new Promise((resolve) => {

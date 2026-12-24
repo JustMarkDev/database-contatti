@@ -10,7 +10,7 @@ const MAX_PAGES: usize = 40;
 const MAX_FORM_DEPTH: usize = 6;
 const MAX_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = crate::email_documents::MAX_PICTURE_BYTES as usize;
 const MAX_IMAGES: usize = 60;
 const MAX_PIECES: usize = 200_000;
 const MAX_COLUMNS: usize = 4;
@@ -323,6 +323,7 @@ struct Page<'a> {
     rules: Vec<Area>,
     dots: Vec<Area>,
     pictures: Vec<Picture>,
+    skipped: usize,
 }
 
 fn device_color(values: &[f64]) -> Option<String> {
@@ -458,8 +459,6 @@ fn raster(document: &Document, stream: &Stream) -> Option<Vec<u8>> {
 fn picture_source(document: &Document, stream: &Stream) -> Option<String> {
     let filters = stream.filters().unwrap_or_default();
     let bytes = if filters == [b"DCTDecode".as_slice()] {
-        let space = entry(document, &stream.dict, b"ColorSpace")?;
-        components(document, space)?;
         stream.content.clone()
     } else {
         raster(document, stream)?
@@ -571,6 +570,8 @@ impl<'a> Page<'a> {
         }
         if let Some(src) = picture_source(self.document, stream) {
             self.pictures.push(Picture { area, src, id });
+        } else {
+            self.skipped += 1;
         }
     }
 
@@ -1345,6 +1346,7 @@ fn page_elements(
     id: ObjectId,
     seen_text: &mut HashSet<String>,
     seen_pictures: &mut BTreeMap<ObjectId, usize>,
+    skipped: &mut usize,
 ) -> Option<Vec<Element>> {
     let bytes = document
         .get_page_content_with_limit(id, MAX_CONTENT_BYTES)
@@ -1365,6 +1367,7 @@ fn page_elements(
         rules: Vec::new(),
         dots: Vec::new(),
         pictures: Vec::new(),
+        skipped: 0,
     };
     page.interpret(
         &bytes,
@@ -1383,6 +1386,7 @@ fn page_elements(
         },
         0,
     );
+    *skipped += page.skipped;
     let area = page_area(document, id);
     for (link, href) in page_links(document, id) {
         for piece in &mut page.pieces {
@@ -1465,7 +1469,7 @@ fn continue_paragraph(blocks: &mut [Block], next: &mut Vec<Block>) {
     next.remove(0);
 }
 
-pub(crate) fn pdf_html(bytes: &[u8]) -> Result<String, String> {
+pub(crate) fn pdf_layout(bytes: &[u8]) -> Result<(String, usize), String> {
     let document = Document::load_mem(bytes).map_err(|error| error.to_string())?;
     if document.is_encrypted() {
         return Err("PDF protetto da password".to_owned());
@@ -1473,22 +1477,33 @@ pub(crate) fn pdf_html(bytes: &[u8]) -> Result<String, String> {
     let mut seen_text = HashSet::new();
     let mut seen_pictures = BTreeMap::new();
     let mut blocks: Vec<Block> = Vec::new();
+    let mut skipped = 0;
     for id in document.get_pages().into_values().take(MAX_PAGES) {
-        let Some(elements) = page_elements(&document, id, &mut seen_text, &mut seen_pictures)
-        else {
+        let Some(elements) = page_elements(
+            &document,
+            id,
+            &mut seen_text,
+            &mut seen_pictures,
+            &mut skipped,
+        ) else {
             continue;
         };
         let mut next = page_blocks(elements, page_area(&document, id));
         continue_paragraph(&mut blocks, &mut next);
         blocks.extend(next);
     }
-    render(blocks).ok_or_else(|| "PDF senza testo (immagini)".to_owned())
+    let html = render(blocks).ok_or("PDF senza testo (immagini)")?;
+    Ok((html, skipped))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lopdf::dictionary;
+
+    fn pdf_html(bytes: &[u8]) -> Result<String, String> {
+        pdf_layout(bytes).map(|(html, _)| html)
+    }
 
     fn pdf(contents: &[&str]) -> Vec<u8> {
         let mut document = Document::with_version("1.5");

@@ -20,6 +20,7 @@
     "test:js": "vp test run",
     "test:rust": "cargo nextest run --manifest-path src-tauri/Cargo.toml --locked",
     "test:e2e": "bash e2e/ardia/run.sh",
+    "test:e2e:proposals": "bun run tauri build --debug --no-bundle --config e2e/desktop/tauri.conf.json && node e2e/desktop/proposals.mjs",
     "test:tear": "tear test src/features/explorePrefs.tear.ts src/features/emailSession.tear.ts src/features/opencodePrefs.tear.ts --runs 200",
     "formal": "tla \"verification/tla/*.tla.ts\" -noTE",
     "test:corpus": "cargo test --release --manifest-path src-tauri/Cargo.toml corpus_extraction_matches_committed_baseline -- --ignored --nocapture",
