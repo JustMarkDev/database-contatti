@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const KEY_SETTING: &str = "nightmail_api_key";
+pub(crate) const KEY_SETTING: &str = "nightmail_api_key";
 const SENDER_SETTING: &str = "nightmail_sender";
 const DEFAULT_BASE_URL: &str = "https://nightmail.dev";
 const USER_AGENT: &str = concat!("database-contatti/", env!("CARGO_PKG_VERSION"));

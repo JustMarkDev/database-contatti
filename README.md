@@ -120,8 +120,8 @@ Il database è `contatti.sqlite3`, nella cartella dati
 `com.mark.database-contatti`. Il percorso completo è nel log di avvio.
 
 Crea e ripristina le copie dalle **Impostazioni**. Le copie non contengono le
-chiavi di SubQ e context.dev, ma **contengono quella di Nightmail**: conservale
-in un posto sicuro. Prima di un ripristino l'app salva il database
+chiavi API; quelle salvate con versioni precedenti possono contenere la chiave di
+Nightmail. Prima di un ripristino l'app salva il database
 attivo come `contatti.sqlite3.pre-restore`.
 
 Fai una copia prima di aggiornare: non tutte le migrazioni ne creano una. Se una

@@ -101,10 +101,11 @@ pub(crate) fn operation_in_progress(db: &Connection) -> Result<Option<&'static s
     Ok(None)
 }
 
-const SECRET_SETTINGS: [&str; 3] = [
+const SECRET_SETTINGS: [&str; 4] = [
     crate::ai_subq::SUBQ_SETTINGS_KEY,
     crate::ai_subq::LEGACY_TYPESAFE_SETTINGS_KEY,
     crate::contextdev::SETTINGS_KEY,
+    crate::email_campaigns::KEY_SETTING,
 ];
 
 fn strip_secrets(path: &Path) -> Result<(), String> {
@@ -625,6 +626,53 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kept, "chiave-attiva");
+    }
+
+    #[test]
+    fn nightmail_key_stays_out_of_backups_and_survives_restore() {
+        let set_key = |dir: &Path, value: &str| {
+            let path = dir.join("contatti.sqlite3");
+            create_sample_db(&path, "a@example.test");
+            let db = Connection::open(&path).unwrap();
+            db.execute(
+                "INSERT INTO app_settings(key,value,updated_at) VALUES('nightmail_api_key',?1,1)",
+                [value],
+            )
+            .unwrap();
+            db
+        };
+        let read_keys = |path: &Path| -> Vec<String> {
+            Connection::open(path)
+                .unwrap()
+                .prepare("SELECT value FROM app_settings WHERE key='nightmail_api_key'")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let source = work_dir("nightmail_source");
+        let db = set_key(&source, "chiave-sorgente");
+        for name in ["backup.sqlite3", "backup.sqlite3.zst"] {
+            let live = work_dir(&format!("nightmail_live_{name}"));
+            drop(set_key(&live, "chiave-attiva"));
+            let backup = source.join(name);
+            export_database_backup_impl(&db, &source, backup.to_str().unwrap()).unwrap();
+            let extracted = source.join(format!("{name}.extracted"));
+            if name.ends_with(".zst") {
+                extract_database(&backup, &extracted).unwrap();
+            } else {
+                std::fs::copy(&backup, &extracted).unwrap();
+            }
+            assert!(read_keys(&extracted).is_empty(), "{name}");
+
+            import_database_backup_impl(&live, backup.to_str().unwrap()).unwrap();
+            assert_eq!(
+                read_keys(&live.join("contatti.sqlite3")),
+                ["chiave-attiva"],
+                "{name}"
+            );
+        }
     }
 
     #[test]
