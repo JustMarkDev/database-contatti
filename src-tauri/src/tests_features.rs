@@ -2327,7 +2327,8 @@ fn contact_list_sorts_by_column_with_empty_values_last() {
             .unwrap()
             .join(" / ");
         assert!(
-            plan.contains("USING INDEX") && !plan.contains("TEMP B-TREE"),
+            (plan.contains("USING INDEX") || plan.contains("USING COVERING INDEX"))
+                && !plan.contains("TEMP B-TREE"),
             "{column} {direction}: {plan}"
         );
     }
