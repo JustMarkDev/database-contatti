@@ -830,9 +830,25 @@ class LayoutReader {
 export function safeDocument(html: string) {
   const parsed = new DOMParser().parseFromString(html, "text/html");
   for (const node of Array.from(parsed.querySelectorAll(UNSAFE))) node.remove();
+  const firstSrcsetUrl = (value: string) => {
+    const token = value.trim().split(/\s+/)[0] ?? "";
+    return token.startsWith("data:") ? token : token.replace(/,+$/, "");
+  };
   for (const image of Array.from(parsed.querySelectorAll("img"))) {
+    if (!image.getAttribute("src")) {
+      const srcset = image.getAttribute("srcset") ?? "";
+      const first = srcset ? firstSrcsetUrl(srcset) : "";
+      if (first) image.setAttribute("src", first);
+    }
     image.removeAttribute("srcset");
     image.removeAttribute("loading");
+  }
+  for (const source of Array.from(parsed.querySelectorAll("picture source[srcset]"))) {
+    const image = source.parentElement?.querySelector("img");
+    if (image && !image.getAttribute("src")) {
+      const first = firstSrcsetUrl(source.getAttribute("srcset") ?? "");
+      if (first) image.setAttribute("src", first);
+    }
   }
   return parsed;
 }

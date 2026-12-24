@@ -632,7 +632,7 @@ async function inlineImages(page: Document) {
   await Promise.all(
     Array.from(page.querySelectorAll("img")).map(async (image) => {
       const src = image.getAttribute("src") ?? "";
-      if (src.startsWith("data:image/")) return;
+      if (/^data:image\//i.test(src)) return;
       try {
         if (!/^(https?:)?\/\//i.test(src)) throw new Error("immagine locale");
         image.setAttribute("src", await fetchEmailImage(src.replace(/^\/\//, "https://")));
@@ -652,7 +652,7 @@ async function inlineImages(page: Document) {
     .filter(
       (src) =>
         src !== "" &&
-        !src.startsWith("data:image/") &&
+        !/^data:image\//i.test(src) &&
         !src.startsWith("cid:") &&
         /^(https?:)?\/\//i.test(src),
     );

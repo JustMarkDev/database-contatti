@@ -109,16 +109,115 @@ static CSS_URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| 
         .expect("valid css url regex")
 });
 
+static SRCSET_VALUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?is)\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("valid srcset regex")
+});
+
+fn inline_srcset(value: &str, folder: &Path, budget: &mut usize) -> String {
+    use base64::Engine;
+    if value.to_ascii_lowercase().contains("data:") {
+        return value.to_owned();
+    }
+    value
+        .split(',')
+        .filter_map(|candidate| {
+            let candidate = candidate.trim();
+            if candidate.is_empty() {
+                return None;
+            }
+            let mut parts = candidate.split_whitespace();
+            let url = parts.next()?;
+            let descriptor = parts.collect::<Vec<_>>().join(" ");
+            let inlined = linked_file(folder, url, budget)
+                .and_then(|bytes| {
+                    let kind = crate::email_campaigns::sniff_image(&bytes)?;
+                    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    Some(format!("data:{kind};base64,{data}"))
+                })
+                .unwrap_or_else(|| url.to_owned());
+            Some(if descriptor.is_empty() {
+                inlined
+            } else {
+                format!("{inlined} {descriptor}")
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn with_srcset_files(html: &str, folder: &Path, budget: &mut usize) -> String {
+    SRCSET_VALUE
+        .replace_all(html, |captures: &regex::Captures| {
+            let whole = &captures[0];
+            let value = match captures.get(1) {
+                Some(value) => value.as_str(),
+                None => &captures[2],
+            };
+            let inlined = inline_srcset(value, folder, budget);
+            if inlined == value {
+                return whole.to_owned();
+            }
+            let from = whole.find(value).unwrap_or(whole.len());
+            let mut out = String::with_capacity(whole.len());
+            out.push_str(&whole[..from]);
+            out.push_str(&inlined);
+            out.push_str(&whole[from + value.len()..]);
+            out
+        })
+        .into_owned()
+}
+
+fn has_scheme(reference: &str) -> bool {
+    let mut chars = reference.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    for ch in chars {
+        if ch == ':' {
+            return true;
+        }
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')) {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_drive(reference: &str) -> bool {
+    let bytes = reference.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
+}
+
 fn linked_file(folder: &Path, reference: &str, budget: &mut usize) -> Option<Vec<u8>> {
-    let reference = decode_entities(reference.trim());
-    let reference = reference.split(['?', '#']).next()?;
-    if reference.is_empty() || reference.contains(':') || reference.starts_with(['/', '\\']) {
+    let decoded = crate::discovery::percent_decode(&decode_entities(reference.trim()));
+    let reference = decoded.split(['?', '#']).next()?.trim();
+    if reference.is_empty() {
         return None;
     }
-    let path = folder
-        .join(crate::discovery::percent_decode(reference))
-        .canonicalize()
-        .ok()?;
+    let reference = if reference
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        reference[5..].trim_start_matches('/')
+    } else if has_scheme(reference) && !is_drive(reference) {
+        return None;
+    } else {
+        reference
+    };
+    if reference.is_empty() {
+        return None;
+    }
+    let candidate = std::path::PathBuf::from(reference);
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        folder.join(candidate)
+    };
+    let path = joined.canonicalize().ok()?;
     let size = usize::try_from(std::fs::metadata(&path).ok()?.len()).ok()?;
     if !path.starts_with(folder) || size > *budget {
         return None;
@@ -177,6 +276,7 @@ fn with_linked_files(html: &str, folder: &Path) -> String {
             .map_or_else(|| tag.to_owned(), |css| format!("<style>{css}</style>"))
     });
     let html = with_css_files(&html, &folder, &mut budget);
+    let html = with_srcset_files(&html, &folder, &mut budget);
     let sources: BTreeMap<String, String> = crate::email_campaigns::image_sources(&html)
         .into_iter()
         .map(|source| {
@@ -352,6 +452,39 @@ mod tests {
         assert!(html.contains("src=\"../fuori.png\""), "{html}");
         assert!(html.contains("src=\"https://a.test/c.png\""), "{html}");
         assert!(html.contains("url(../fuori.png)"), "{html}");
+    }
+
+    #[test]
+    fn html_proposals_carry_files_from_file_urls_absolute_paths_and_srcset() {
+        let root = std::env::temp_dir().join(format!("proposal-{}", uuid::Uuid::new_v4()));
+        let folder = root.join("proposta");
+        std::fs::create_dir_all(&folder).unwrap();
+        let png = [0x89, b'P', b'N', b'G', 1, 2, 3];
+        std::fs::write(folder.join("foto.png"), png).unwrap();
+        std::fs::write(root.join("fuori.png"), png).unwrap();
+        let file_url = format!(
+            "file:///{}",
+            folder.join("foto.png").to_string_lossy().replace('\\', "/")
+        );
+        let absolute = folder.join("foto.png").to_string_lossy().into_owned();
+        let outside_url = format!(
+            "file:///{}",
+            root.join("fuori.png").to_string_lossy().replace('\\', "/")
+        );
+        let html = with_linked_files(
+            &format!(
+                "<img src=\"{file_url}\"><img src=\"{absolute}\">\
+                 <img src=\"{outside_url}\">\
+                 <img srcset=\"foto.png 480w, https://a.test/b.png 800w\" alt=\"x\">\
+                 <img src=\"https://a.test/c.png\">"
+            ),
+            &folder,
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(html.matches("data:image/png;base64,").count(), 3, "{html}");
+        assert!(html.contains("https://a.test/b.png 800w"), "{html}");
+        assert!(html.contains(&format!("src=\"{outside_url}\"")), "{html}");
+        assert!(html.contains("src=\"https://a.test/c.png\""), "{html}");
     }
 
     #[test]
