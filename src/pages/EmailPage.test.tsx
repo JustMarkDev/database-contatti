@@ -98,16 +98,22 @@ function backend({
         return { total: 120, byArea: [], sample: [], recentlyMailed: 0 };
       case "plan_email_campaign":
         return plan;
-      case "change_email_audience":
+      case "change_email_audience": {
+        const input = args?.input as
+          | { audience?: { list?: unknown; combine?: boolean } }
+          | undefined;
+        const list = input?.audience?.list;
         return {
           audience: {
             groups: plan.audience.groups.map((group) => ({
               ...group,
               macroarea: { include: [], exclude: ["Isole"] },
             })),
+            ...(list ? { list, combine: input?.audience?.combine ?? true } : {}),
           },
           summary: "Parrocchie, tranne Isole",
         };
+      }
       case "save_email_draft":
         return { id: "c1", url: null, revision: 1, contentError: null };
       case "save_email_profile": {
@@ -188,7 +194,7 @@ describe("EmailPage", () => {
           name: "proposta.html",
           kind: "html",
           content:
-            '<style>h1{color:#fff}</style><script>alert(1)</script><h1>Proposta</h1><img src="https://a.test/logo.png">',
+            '<style>h1{color:#fff}</style><script>alert(1)</script><h1>Proposta</h1><img src="https://a.test/logo.png"><div style="width:300px;height:120px;background-image:url(https://a.test/sfondo.png)" aria-label="Sfondo"></div>',
         };
       }
       if (command === "fetch_email_image") return "data:image/png;base64,AAAA";
@@ -203,10 +209,32 @@ describe("EmailPage", () => {
     expect(page).toHaveAttribute("sandbox", "");
     expect(page.getAttribute("srcdoc")).toContain("h1{color:#fff}");
     expect(page.getAttribute("srcdoc")).toContain("data:image/png;base64,AAAA");
+    expect(page.getAttribute("srcdoc")).toMatch(
+      /background-image:url\((?:&quot;|")?data:image\/png;base64,AAAA/,
+    );
     expect(page.getAttribute("srcdoc")).not.toContain("alert(1)");
+    expect(invoke).toHaveBeenCalledWith("fetch_email_image", { url: "https://a.test/sfondo.png" });
 
     await userEvent.click(screen.getByRole("button", { name: "Prepara l'email" }));
     expect(await screen.findByText(/L'IA sta scrivendo l'oggetto/)).toBeVisible();
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "change_email_audience",
+        expect.objectContaining({
+          input: expect.objectContaining({ instruction: "parrocchie" }),
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "plan_email_campaign",
+        expect.objectContaining({
+          audience: expect.objectContaining({
+            groups: [expect.objectContaining({ macroarea: { include: [], exclude: ["Isole"] } })],
+          }),
+        }),
+      ),
+    );
     const subject = screen.getByLabelText("Oggetto");
     expect(subject).not.toHaveValue("");
     await waitFor(() =>
@@ -290,7 +318,7 @@ describe("EmailPage", () => {
     expect(screen.getByText("Parrocchie")).toBeVisible();
   });
 
-  it("adds personal contacts from the first screen next to an uploaded list", async () => {
+  it("adds personal contacts and parishes from the first screen next to an uploaded list", async () => {
     backend();
     const { open } = await import("@tauri-apps/plugin-dialog");
     vi.mocked(open).mockResolvedValue(["a.csv"] as never);
@@ -301,11 +329,34 @@ describe("EmailPage", () => {
       category: { include: [], exclude: [] },
       contactKind: { include: ["personale"], exclude: [] },
     };
+    const parishes = {
+      ...group,
+      contactKind: { include: [], exclude: [] },
+      macroarea: { include: ["Nord"], exclude: [] },
+    };
     const original = invoke.getMockImplementation();
+    const seen: string[] = [];
     invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
       if (command === "load_email_recipients") return list;
+      if (command === "change_email_audience") {
+        const input = args?.input as {
+          instruction: string;
+          audience: { groups: unknown[]; list?: unknown; combine?: boolean };
+        };
+        seen.push(input.instruction);
+        return {
+          audience: {
+            groups: input.instruction.includes("parrocchie") ? [personal, parishes] : [personal],
+            list,
+            combine: true,
+          },
+          summary: input.instruction.includes("parrocchie")
+            ? "Elenco caricato: a.csv; Contatti personali; Parrocchie · Nord"
+            : "Elenco caricato: a.csv; Contatti personali",
+        };
+      }
       if (command === "plan_email_campaign") {
-        return { ...plan, audience: { groups: [group, personal], list, combine: true } };
+        return { ...plan, audience: args?.audience ?? plan.audience };
       }
       if (command === "preview_campaign_audience") {
         return { total: 70, byArea: [], sample: [], recentlyMailed: 0, personal: 11 };
@@ -314,27 +365,26 @@ describe("EmailPage", () => {
     });
     render(<EmailPage active onContactsChanged={vi.fn()} />);
     await userEvent.click(await screen.findByRole("button", { name: "Carica elenco" }));
-    await userEvent.click(await screen.findByRole("button", { name: "+ Contatti personali" }));
-    expect(screen.getByRole("button", { name: "Togli contatti personali" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "+ Contatti personali" })).not.toBeInTheDocument();
     const who = screen.getByLabelText("A chi la mandi");
     const add = screen.getByRole("button", { name: "Aggiungi" });
     expect(add).toBeDisabled();
-    await userEvent.type(who, "scuole");
+    await userEvent.type(who, "aggiungi contatti personali");
     await userEvent.click(add);
+    expect(await screen.findByRole("button", { name: "Togli Contatto personale" })).toBeVisible();
     expect(who).toHaveValue("");
-    await userEvent.click(screen.getByRole("button", { name: "Togli scuole" }));
-    await userEvent.type(who, "parrocchie{Enter}");
-    expect(screen.getByRole("button", { name: "Togli parrocchie" })).toBeVisible();
+    await userEvent.type(who, "aggiungi le parrocchie del nord{Enter}");
+    expect(await screen.findByRole("button", { name: "Togli Nord" })).toBeVisible();
+    expect(seen).toEqual(["aggiungi contatti personali", "aggiungi le parrocchie del nord"]);
     await userEvent.type(screen.getByLabelText("Cosa vuoi dire"), "Nuovo spettacolo");
     await userEvent.click(screen.getByRole("button", { name: "Prepara l'email" }));
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(
         "plan_email_campaign",
         expect.objectContaining({
-          request: expect.stringContaining("Destinatari: contatti personali; parrocchie"),
           recipients: list,
           combine: true,
+          audience: { groups: [personal, parishes], list, combine: true },
         }),
       ),
     );

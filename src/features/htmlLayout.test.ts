@@ -81,6 +81,15 @@ describe("readHtmlLayout", () => {
     expect(html).not.toMatch(/javascript|<img/);
   });
 
+  it("keeps pictures inside zero-font wrappers and CSS background photos", async () => {
+    const { html } =
+      await convert(`<div style="font-size:0"><img src="${PIXEL}" width="120" height="80" alt="Foto"></div>
+      <div style="width:300px;height:120px;background-image:url('${PIXEL}');background-size:cover" aria-label="Sfondo"></div>`);
+    expect(html).toContain('alt="Foto"');
+    expect(html).toContain('alt="Sfondo"');
+    expect(html.match(/<img src="data:image\/png;base64,/g)?.length).toBeGreaterThanOrEqual(2);
+  });
+
   it("does not run scripts while reading the page", async () => {
     await readHtmlLayout("<script>parent.hacked=true</script><p onclick='x()'>Ciao</p>");
     expect((window as { hacked?: boolean }).hacked).toBeUndefined();

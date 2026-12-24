@@ -104,6 +104,11 @@ static HREF_VALUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
     regex::Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("valid href regex")
 });
 
+static CSS_URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?is)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)"#)
+        .expect("valid css url regex")
+});
+
 fn linked_file(folder: &Path, reference: &str, budget: &mut usize) -> Option<Vec<u8>> {
     let reference = decode_entities(reference.trim());
     let reference = reference.split(['?', '#']).next()?;
@@ -123,6 +128,37 @@ fn linked_file(folder: &Path, reference: &str, budget: &mut usize) -> Option<Vec
     Some(bytes)
 }
 
+fn with_css_files(html: &str, folder: &Path, budget: &mut usize) -> String {
+    use base64::Engine;
+    CSS_URL
+        .replace_all(html, |captures: &regex::Captures| {
+            let reference = captures
+                .get(1)
+                .or_else(|| captures.get(2))
+                .or_else(|| captures.get(3))
+                .map_or("", |value| value.as_str())
+                .trim();
+            if reference.is_empty()
+                || reference.starts_with("data:")
+                || reference.starts_with("http:")
+                || reference.starts_with("https:")
+                || reference.starts_with("cid:")
+                || reference.starts_with('#')
+            {
+                return captures[0].to_owned();
+            }
+            let Some(bytes) = linked_file(folder, reference, budget) else {
+                return captures[0].to_owned();
+            };
+            let Some(kind) = crate::email_campaigns::sniff_image(&bytes) else {
+                return captures[0].to_owned();
+            };
+            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            format!("url(\"data:{kind};base64,{data}\")")
+        })
+        .into_owned()
+}
+
 fn with_linked_files(html: &str, folder: &Path) -> String {
     use base64::Engine;
     let Ok(folder) = folder.canonicalize() else {
@@ -140,6 +176,7 @@ fn with_linked_files(html: &str, folder: &Path) -> String {
             .filter(|css| !css.contains("</"))
             .map_or_else(|| tag.to_owned(), |css| format!("<style>{css}</style>"))
     });
+    let html = with_css_files(&html, &folder, &mut budget);
     let sources: BTreeMap<String, String> = crate::email_campaigns::image_sources(&html)
         .into_iter()
         .map(|source| {
@@ -300,17 +337,21 @@ mod tests {
         let html = with_linked_files(
             "<link rel=\"stylesheet\" href=\"stile.css\">\
              <link rel=\"stylesheet\" href=\"https://a.test/b.css\">\
-             <img src=\"img%20uno/logo.png?v=1\"><img src=\"finta.png\">\
-             <img src=\"../fuori.png\"><img src=\"https://a.test/c.png\">",
+             <img data-src=\"img%20uno/logo.png\" src=\"img%20uno/logo.png?v=1\"><img src=\"finta.png\">\
+             <img src=\"../fuori.png\"><img src=\"https://a.test/c.png\">\
+             <style>.hero{background-image:url('img%20uno/logo.png')}</style>\
+             <div style=\"background:url(../fuori.png)\"></div>",
             &folder,
         );
         std::fs::remove_dir_all(&root).unwrap();
         assert!(html.contains("<style>h1{color:#c00000}</style>"), "{html}");
         assert!(html.contains("https://a.test/b.css"), "{html}");
-        assert_eq!(html.matches("data:image/png;base64,").count(), 1, "{html}");
+        assert_eq!(html.matches("data:image/png;base64,").count(), 2, "{html}");
+        assert!(html.contains("data-src=\"img%20uno/logo.png\""), "{html}");
         assert!(html.contains("src=\"finta.png\""), "{html}");
         assert!(html.contains("src=\"../fuori.png\""), "{html}");
         assert!(html.contains("src=\"https://a.test/c.png\""), "{html}");
+        assert!(html.contains("url(../fuori.png)"), "{html}");
     }
 
     #[test]

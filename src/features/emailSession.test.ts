@@ -6,7 +6,6 @@ import {
   emptyAudience,
   hasAnyFilter,
   isAudience,
-  joinRequests,
   looksPasted,
   parseAudience,
   planRequest,
@@ -82,11 +81,4 @@ it("opens audiences saved before the contact kind existed", () => {
   const { contactKind, ...older } = emptyAudience().groups[0];
   expect(parseAudience({ groups: [older] })).toEqual({ groups: [{ ...older, contactKind }] });
   expect(parseAudience({ groups: [{ ...older, contactKind: "personale" }] })).toBeNull();
-});
-
-it("joins the added recipients with the text still being typed", () => {
-  expect(joinRequests([], "  ")).toBe("");
-  expect(joinRequests(["contatti personali"], " parrocchie ")).toBe(
-    "contatti personali; parrocchie",
-  );
 });

@@ -6,6 +6,7 @@ const NARROW_CELL = 0.2;
 const UNSAFE = "script,noscript,iframe,object,embed,base,link,template,meta[http-equiv]";
 const SAFE_HREF = /^(https?:|mailto:|tel:)/i;
 const INVISIBLE = /\u00ad|\u034f|[\u200b-\u200f\u2060\ufeff]/g;
+const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/i;
 
 type Rgb = [number, number, number];
 
@@ -126,8 +127,9 @@ class LayoutReader {
     const clipped =
       element.tagName.toUpperCase() !== "HR" &&
       (style.overflow === "hidden" || style.overflowY === "hidden");
+    const media = element.matches("img,svg,table") || element.querySelector("img,table") !== null;
     return (
-      (style.fontSize !== "" && px(style.fontSize) <= 1 && !element.querySelector("img,table")) ||
+      (style.fontSize !== "" && px(style.fontSize) <= 1 && !media) ||
       (clipped &&
         [style.maxHeight, style.height, style.maxWidth].some((size) => /^[01]px$/.test(size)))
     );
@@ -147,6 +149,14 @@ class LayoutReader {
     return images.filter((image) => this.isPicture(image as HTMLImageElement));
   }
 
+  private backgroundSrc(element: Element) {
+    const value = this.style(element).backgroundImage;
+    if (!value || value === "none") return null;
+    const match = CSS_URL.exec(value);
+    const src = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").trim();
+    return /^(https?:|data:image\/|cid:)/i.test(src) ? src : null;
+  }
+
   private isPicture(image: HTMLImageElement) {
     if (!/^(https?:|data:image\/|cid:)/i.test(image.getAttribute("src") ?? "")) return false;
     const { width, height } = image.getBoundingClientRect();
@@ -157,7 +167,11 @@ class LayoutReader {
   }
 
   private hasContent(element: Element) {
-    return cleanText(element.textContent ?? "") !== "" || this.pictures(element).length > 0;
+    return (
+      cleanText(element.textContent ?? "") !== "" ||
+      this.pictures(element).length > 0 ||
+      this.backgroundSrc(element) !== null
+    );
   }
 
   private background(element: Element, behind: Rgb): Rgb | null {
@@ -261,6 +275,8 @@ class LayoutReader {
       return;
     }
     const context = this.entered(element, outer);
+    const background = this.backgroundSrc(element);
+    if (background) this.backgroundImage(element, background, context, out);
     const rows = this.rows(element);
     if (rows) {
       for (const row of rows) this.row(row, context, out);
@@ -330,6 +346,11 @@ class LayoutReader {
       return;
     }
     if (this.style(element).display.startsWith("inline") && !this.breaksText(element, context)) {
+      const background = this.backgroundSrc(element);
+      if (background) {
+        flush();
+        this.backgroundImage(element, background, context, out);
+      }
       this.children(element, context, out, run, flush);
       return;
     }
@@ -416,6 +437,29 @@ class LayoutReader {
     ].filter(Boolean);
     const label = this.transformed(cleanText(link.textContent ?? ""), inside.textTransform);
     return `<a data-button href="${escapeAttr(this.link(link) ?? "")}" align="${this.placed(frame)}" style="${styles.join(";")}">${escapeText(label)}</a>`;
+  }
+
+  private backgroundImage(element: Element, src: string, context: Context, out: Block[]) {
+    const rect = element.getBoundingClientRect();
+    if (rect.width < 24 || rect.height < 16) return;
+    const shown = rect.width || EMAIL_WIDTH;
+    const space = context.column
+      ? context.column.getBoundingClientRect().width || EMAIL_WIDTH
+      : EMAIL_WIDTH;
+    const width =
+      shown >= space * 0.8
+        ? "100%"
+        : String(Math.min(EMAIL_WIDTH, Math.max(16, Math.round(shown))));
+    const align = this.placed(element);
+    const alt = cleanText(element.getAttribute("aria-label") ?? "");
+    const tag = `<img src="${escapeAttr(src)}" alt="${escapeAttr(alt)}" width="${width}"${align === "left" ? "" : ` align="${align}"`}>`;
+    const frame = context.box?.element.getBoundingClientRect().width ?? 0;
+    out.push({
+      html: tag,
+      box: context.box,
+      area: rect,
+      bleed: frame > 0 && rect.width >= frame * 0.97,
+    });
   }
 
   private image(image: HTMLImageElement, context: Context, out: Block[]) {

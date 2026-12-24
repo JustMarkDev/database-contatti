@@ -37,7 +37,6 @@ import {
   emptyGroup,
   forgetAudience,
   hasAnyFilter,
-  joinRequests,
   loadSession,
   planRequest,
   recallAudience,
@@ -68,6 +67,7 @@ import { platform } from "../platform";
 import type {
   AudienceGroup,
   AudiencePreview,
+  CampaignAudience,
   CampaignPlan,
   CampaignSummary,
   DraftReview,
@@ -91,8 +91,6 @@ const STATE_LABELS: Record<string, string> = {
   failed: "Non riuscita",
   canceled: "Annullata",
 };
-
-const PERSONAL_REQUEST = "contatti personali";
 
 const contactKindLabel = (kind: string) => `Contatto ${formatContactKind(kind).toLowerCase()}`;
 
@@ -185,6 +183,90 @@ function SelectionChips({
         </span>
       ))}
     </>
+  );
+}
+
+function AudienceGroups({
+  audience,
+  disabled,
+  hidden,
+  onChange,
+}: {
+  audience: CampaignAudience;
+  disabled?: boolean;
+  hidden?: boolean;
+  onChange: (audience: CampaignAudience) => void;
+}) {
+  const updateGroup = (index: number, patch: Partial<AudienceGroup>) =>
+    onChange({
+      ...audience,
+      groups: audience.groups.map((group, position) =>
+        position === index ? { ...group, ...patch } : group,
+      ),
+    });
+  const removeGroup = (index: number) =>
+    onChange({
+      ...audience,
+      groups: audience.groups.filter((_, position) => position !== index),
+    });
+  return (
+    <div className="email-audience-groups" hidden={hidden}>
+      {audience.groups.map((group, index) => (
+        <div className="email-audience-group" key={index}>
+          {audience.groups.length > 1 && (
+            <div className="email-audience-group-head">
+              <span className="settings-note">Gruppo {index + 1}</span>
+              <button
+                type="button"
+                className="email-link"
+                disabled={disabled}
+                onClick={() => removeGroup(index)}
+              >
+                Rimuovi
+              </button>
+            </div>
+          )}
+          <div className="email-chips">
+            {AUDIENCE_KEYS.map((key) => (
+              <SelectionChips
+                key={key}
+                selection={group[key]}
+                format={key === "contactKind" ? contactKindLabel : undefined}
+                disabled={disabled}
+                onChange={(selection) => updateGroup(index, { [key]: selection })}
+              />
+            ))}
+            {group.includeUnknownArea && (
+              <span className="email-chip">
+                <strong>Anche senza zona</strong>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  aria-label="Togli anche senza zona"
+                  onClick={() => updateGroup(index, { includeUnknownArea: false })}
+                >
+                  &times;
+                </button>
+              </span>
+            )}
+            {group.excludeUnknownArea && (
+              <span className="email-chip" data-excluded="true">
+                <span className="text-faint">tranne</span>
+                <strong>Senza zona</strong>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  aria-label="Togli senza zona"
+                  onClick={() => updateGroup(index, { excludeUnknownArea: false })}
+                >
+                  &times;
+                </button>
+              </span>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -531,13 +613,19 @@ function MessageEditor({
 type Outline = { name: string; subject: string; previewText: string };
 
 type PrepareInput = {
-  who: string;
+  audience: CampaignAudience;
+  summary: string;
   message: string;
   outline: Outline | null;
-  recipients: RecipientList | null;
 };
 
 type Proposal = { name: string; page: string; html: string; outline: Outline };
+
+const CSS_IMAGE_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/gi;
+
+function cssUrl(match: { [index: number]: string | undefined }) {
+  return (match[1] ?? match[2] ?? match[3] ?? "").trim();
+}
 
 async function inlineImages(page: Document) {
   let failed = 0;
@@ -554,6 +642,39 @@ async function inlineImages(page: Document) {
       }
     }),
   );
+  const remote = new Map<string, string>();
+  const styles = Array.from(page.querySelectorAll("style"));
+  const inline = Array.from(page.querySelectorAll("[style]"));
+  const urls = Array.from([...styles, ...inline])
+    .flatMap((node) => [node.textContent ?? "", node.getAttribute("style") ?? ""])
+    .flatMap((css) => Array.from(css.matchAll(CSS_IMAGE_URL)))
+    .map(cssUrl)
+    .filter(
+      (src) =>
+        src !== "" &&
+        !src.startsWith("data:image/") &&
+        !src.startsWith("cid:") &&
+        /^(https?:)?\/\//i.test(src),
+    );
+  await Promise.all(
+    Array.from(new Set(urls)).map(async (src) => {
+      try {
+        remote.set(src, await fetchEmailImage(src.replace(/^\/\//, "https://")));
+      } catch {
+        remote.set(src, src);
+      }
+    }),
+  );
+  const replace = (css: string) =>
+    css.replace(CSS_IMAGE_URL, (whole: string, a?: string, b?: string, c?: string) => {
+      const src = (a ?? b ?? c ?? "").trim();
+      const next = remote.get(src);
+      return next && next !== src ? `url("${next}")` : whole;
+    });
+  for (const node of styles) node.textContent = replace(node.textContent ?? "");
+  for (const node of inline) {
+    node.setAttribute("style", replace(node.getAttribute("style") ?? ""));
+  }
   return failed;
 }
 
@@ -580,11 +701,12 @@ function StartForm({
   onPrepare: (input: PrepareInput) => void;
 }) {
   const [proposal, setProposal] = useState<Proposal | null>(null);
-  const [recipients, setRecipients] = useState<RecipientList | null>(null);
+  const [audience, setAudience] = useState<CampaignAudience>(emptyAudience);
+  const [summary, setSummary] = useState("");
   const [recipientsLoading, setRecipientsLoading] = useState(false);
+  const [resolving, setResolving] = useState(false);
   const [keepLayout, setKeepLayout] = useState(false);
   const [who, setWho] = useState("");
-  const [added, setAdded] = useState<string[]>([]);
   const [message, setMessage] = useState({ text: "", html: "" });
   const [loading, setLoading] = useState(0);
   const [documentName, setDocumentName] = useState<string | null>(null);
@@ -592,9 +714,11 @@ function StartForm({
   const [loadedDocument, setLoadedDocument] = useState<{ html: string; nonce: number } | null>(
     null,
   );
+  const recipients = audience.list ?? null;
+  const working = busy || resolving;
   const rich = needsRichMessage(message.text, message.html);
   const images = (message.html.match(/<img\b/gi) ?? []).length;
-  const audience = joinRequests(added, who);
+  const databaseFiltered = usesDatabase(audience) && hasAnyFilter({ groups: audience.groups });
   const ready = proposal !== null || Boolean(message.text.trim()) || images > 0;
   const note = documentLoading
     ? "Leggo la proposta…"
@@ -608,31 +732,55 @@ function StartForm({
             : `${images} immagini`
           : "";
 
-  function addRequest(request: string) {
-    const wanted = request.trim();
-    if (!wanted) return;
-    setAdded((current) =>
-      current.some((item) => item.toLowerCase() === wanted.toLowerCase())
-        ? current
-        : [...current, wanted],
-    );
+  async function applyAudience(
+    instruction: string,
+    current: CampaignAudience,
+    currentSummary: string,
+  ) {
+    const request = instruction.trim();
+    if (!request) return null;
+    setResolving(true);
+    try {
+      const next = await changeEmailAudience({
+        audience: current,
+        summary: currentSummary,
+        instruction: request,
+      });
+      setAudience(next.audience);
+      setSummary(next.summary);
+      return next;
+    } catch (error) {
+      toast.error(errorText(error));
+      return null;
+    } finally {
+      setResolving(false);
+    }
   }
 
-  function addTyped() {
-    addRequest(who);
-    setWho("");
+  async function addTyped() {
+    if (!who.trim() || working) return;
+    const next = await applyAudience(who, audience, summary);
+    if (next) setWho("");
   }
 
   async function loadRecipients() {
     setRecipientsLoading(true);
     try {
       const list = await pickRecipients(recipients);
-      if (list) setRecipients(list);
+      if (list) {
+        setAudience((current) => withRecipientList(current, list));
+        setSummary(`Elenco caricato: ${list.name}`);
+      }
     } catch (error) {
       toast.error(errorText(error));
     } finally {
       setRecipientsLoading(false);
     }
+  }
+
+  function removeRecipients() {
+    setAudience((current) => withRecipientList(current, null));
+    setSummary("");
   }
 
   async function loadDocument() {
@@ -689,8 +837,19 @@ function StartForm({
       <CardContent>
         <form
           className="email-start"
-          onSubmit={(event) => {
+          onSubmit={async (event) => {
             event.preventDefault();
+            if (working) return;
+            let chosen = audience;
+            let described = summary;
+            if (who.trim()) {
+              const next = await applyAudience(who, audience, summary);
+              if (!next) return;
+              chosen = next.audience;
+              described = next.summary;
+              setWho("");
+            }
+            if (!hasAnyFilter(chosen)) return;
             const asHtml = rich || Boolean(documentName);
             const body = keepLayout
               ? cleanDocumentHtml(message.html)
@@ -698,12 +857,12 @@ function StartForm({
                 ? cleanPastedHtml(message.html)
                 : message.text.trim();
             onPrepare({
-              who: audience,
+              audience: chosen,
+              summary: described,
               message: proposal?.html ?? body,
               outline:
                 proposal?.outline ??
                 (keepLayout ? describeLayout(body, "", documentName ?? "") : null),
-              recipients,
             });
           }}
         >
@@ -715,73 +874,52 @@ function StartForm({
                 variant="outline"
                 size="sm"
                 onClick={() => void loadRecipients()}
-                disabled={recipientsLoading || busy}
+                disabled={recipientsLoading || working}
               >
                 <Icon name="upload" size={16} className="size-4 text-faint" />
                 {recipientsLoading ? "Leggo…" : recipients ? "Aggiungi elenco" : "Carica elenco"}
               </Button>
             </div>
-            {(recipients || added.length > 0) && (
+            {recipients && (
               <div className="email-chips">
-                {recipients && (
-                  <RecipientChip
-                    list={recipients}
-                    disabled={busy}
-                    onRemove={() => setRecipients(null)}
-                  />
-                )}
-                {added.map((request) => (
-                  <span className="email-chip" key={request}>
-                    <strong>{request}</strong>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      aria-label={`Togli ${request}`}
-                      onClick={() =>
-                        setAdded((current) => current.filter((item) => item !== request))
-                      }
-                    >
-                      &times;
-                    </button>
-                  </span>
-                ))}
+                <RecipientChip list={recipients} disabled={working} onRemove={removeRecipients} />
               </div>
             )}
+            <AudienceGroups
+              audience={audience}
+              disabled={working}
+              hidden={!databaseFiltered}
+              onChange={(next) => setAudience(next)}
+            />
             <div className="email-inline-ask">
               <Input
                 aria-label="A chi la mandi"
                 value={who}
+                disabled={working}
                 onChange={(event) => setWho(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
                   event.preventDefault();
-                  addTyped();
+                  void addTyped();
                 }}
-                placeholder="Es. parrocchie del Nord"
+                placeholder={
+                  databaseFiltered
+                    ? "Es. solo Lombardia"
+                    : recipients
+                      ? "Es. contatti personali"
+                      : "Es. parrocchie del Nord"
+                }
               />
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={!who.trim() || busy}
-                onClick={addTyped}
+                disabled={!who.trim() || working}
+                onClick={() => void addTyped()}
               >
-                Aggiungi
+                {resolving ? "Aggiorno…" : "Aggiungi"}
               </Button>
             </div>
-            {!added.includes(PERSONAL_REQUEST) && (
-              <div className="email-chips">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => addRequest(PERSONAL_REQUEST)}
-                >
-                  + Contatti personali
-                </Button>
-              </div>
-            )}
           </div>
           <div className="email-source">
             <div className="email-source-head">
@@ -791,7 +929,7 @@ function StartForm({
                 variant="outline"
                 size="sm"
                 onClick={() => void loadDocument()}
-                disabled={documentLoading || busy || loading > 0}
+                disabled={documentLoading || working || loading > 0}
               >
                 <Icon name="upload" size={16} className="size-4 text-faint" />
                 {documentLoading ? "Leggo…" : "Carica proposta"}
@@ -804,7 +942,7 @@ function StartForm({
                     <strong>{proposal.name}</strong>
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={working}
                       aria-label="Togli proposta"
                       onClick={() => setProposal(null)}
                     >
@@ -834,7 +972,9 @@ function StartForm({
             </span>
             <Button
               type="submit"
-              disabled={(!audience && !recipients) || !ready || busy || loading > 0}
+              disabled={
+                (!hasAnyFilter(audience) && !who.trim()) || !ready || working || loading > 0
+              }
             >
               <Icon name="sparkle" size={16} className="size-4" />
               {busy ? "Preparo l'email…" : "Prepara l'email"}
@@ -921,7 +1061,7 @@ function Composer({
     scoreBefore: number | null;
   } | null>(null);
   const [aiBusy, setAiBusy] = useState<string | null>(null);
-  const [completing, setCompleting] = useState<{ audience: boolean } | null>(null);
+  const [completing, setCompleting] = useState(false);
   const completion = useRef(0);
   const [ask, setAsk] = useState("");
   const [audienceAsk, setAudienceAsk] = useState("");
@@ -1034,7 +1174,7 @@ function Composer({
 
   const stopCompleting = useCallback(() => {
     completion.current += 1;
-    setCompleting(null);
+    setCompleting(false);
   }, []);
 
   const clear = useCallback(() => {
@@ -1105,23 +1245,15 @@ function Composer({
     });
   }
 
-  async function complete(
-    opened: CampaignPlan,
-    request: Parameters<typeof planEmailCampaign>[0],
-    audience: boolean,
-  ) {
+  async function complete(opened: CampaignPlan, request: Parameters<typeof planEmailCampaign>[0]) {
     const current = completion.current;
-    setCompleting({ audience });
+    setCompleting(true);
     try {
       const next = await planEmailCampaign(request);
       if (current !== completion.current) return;
-      if (audience) {
-        setPlan((plan) =>
-          plan?.audience === opened.audience
-            ? { ...plan, audience: next.audience, summary: next.summary }
-            : plan,
-        );
-      }
+      setPlan((plan) =>
+        plan?.audience === opened.audience ? { ...plan, summary: next.summary } : plan,
+      );
       const pick = (key: keyof Outline, value: string) =>
         value === opened[key] && next[key].trim() ? next[key] : value;
       setContent(
@@ -1136,11 +1268,11 @@ function Composer({
     } catch (error) {
       if (current === completion.current) toast.error(errorText(error));
     } finally {
-      if (current === completion.current) setCompleting(null);
+      if (current === completion.current) setCompleting(false);
     }
   }
 
-  async function prepare({ who, message: what, outline, recipients }: PrepareInput) {
+  async function prepare({ audience, summary, message: what, outline }: PrepareInput) {
     setBusy("plan");
     try {
       let body = what;
@@ -1157,25 +1289,24 @@ function Composer({
           );
         }
       }
-      const combine = recipients !== null && who !== "";
-      const target = who || (recipients ? `elenco caricato «${recipients.name}»` : "");
+      const recipients = audience.list ?? null;
+      const target = summary || (recipients ? `elenco caricato «${recipients.name}»` : "");
       const input = {
         ...(outline ? { request: target, message: body } : planRequest(target, body)),
         keepLayout: outline !== null,
         recipients,
-        combine,
+        combine: audience.combine ?? false,
+        audience,
       };
       if (outline) {
         const opened: CampaignPlan = {
           ...outline,
           html: body,
-          audience: recipients
-            ? { groups: [emptyGroup()], list: recipients, ...(combine && { combine }) }
-            : emptyAudience(),
-          summary: recipients ? `Elenco caricato: ${recipients.name}` : who,
+          audience,
+          summary: target,
         };
         open(opened, pasted);
-        void complete(opened, input, who !== "");
+        void complete(opened, input);
         return;
       }
       open(await planEmailCampaign(input), pasted);
@@ -1430,38 +1561,6 @@ function Composer({
     }
   }
 
-  const updateAudienceGroup = (index: number, patch: Partial<AudienceGroup>) => {
-    setReady(null);
-    setPlan((current) =>
-      current
-        ? {
-            ...current,
-            audience: {
-              ...current.audience,
-              groups: current.audience.groups.map((group, position) =>
-                position === index ? { ...group, ...patch } : group,
-              ),
-            },
-          }
-        : current,
-    );
-  };
-
-  const removeAudienceGroup = (index: number) => {
-    setReady(null);
-    setPlan((current) =>
-      current && current.audience.groups.length > 1
-        ? {
-            ...current,
-            audience: {
-              ...current.audience,
-              groups: current.audience.groups.filter((_, position) => position !== index),
-            },
-          }
-        : current,
-    );
-  };
-
   if (!plan || !content) {
     return (
       <StartForm
@@ -1510,8 +1609,8 @@ function Composer({
         : null;
   const sendBlock = !setup.ready
     ? (setup.problem ?? "Scegli il mittente.")
-    : completing?.audience
-      ? "L'IA sta scegliendo i destinatari…"
+    : completing
+      ? "L'IA sta preparando l'email."
       : !filtered
         ? "Scegli i destinatari."
         : pacingBlock;
@@ -1655,9 +1754,7 @@ function Composer({
             {completing && (
               <p className="email-completing" role="status">
                 <span className="email-spinner" aria-hidden />
-                {completing.audience
-                  ? "L'IA sta scrivendo l'oggetto e scegliendo i destinatari…"
-                  : "L'IA sta scrivendo l'oggetto…"}
+                L'IA sta scrivendo l'oggetto…
               </p>
             )}
 
@@ -1830,75 +1927,19 @@ function Composer({
                   {(recipientList || Boolean(preview?.personal)) && (
                     <p className="settings-note">{RECIPIENT_NOTE}</p>
                   )}
-                  <div className="email-audience-groups" hidden={!databaseFiltered}>
-                    {plan.audience.groups.map((group, index) => (
-                      <div className="email-audience-group" key={index}>
-                        {plan.audience.groups.length > 1 && (
-                          <div className="email-audience-group-head">
-                            <span className="settings-note">Gruppo {index + 1}</span>
-                            <button
-                              type="button"
-                              className="email-link"
-                              disabled={locked}
-                              onClick={() => removeAudienceGroup(index)}
-                            >
-                              Rimuovi
-                            </button>
-                          </div>
-                        )}
-                        <div className="email-chips">
-                          {AUDIENCE_KEYS.map((key) => (
-                            <SelectionChips
-                              key={key}
-                              selection={group[key]}
-                              format={key === "contactKind" ? contactKindLabel : undefined}
-                              disabled={locked}
-                              onChange={(selection) =>
-                                updateAudienceGroup(index, { [key]: selection })
-                              }
-                            />
-                          ))}
-                          {group.includeUnknownArea && (
-                            <span className="email-chip">
-                              <strong>Anche senza zona</strong>
-                              <button
-                                type="button"
-                                disabled={locked}
-                                aria-label="Togli anche senza zona"
-                                onClick={() =>
-                                  updateAudienceGroup(index, { includeUnknownArea: false })
-                                }
-                              >
-                                &times;
-                              </button>
-                            </span>
-                          )}
-                          {group.excludeUnknownArea && (
-                            <span className="email-chip" data-excluded="true">
-                              <span className="text-faint">tranne</span>
-                              <strong>Senza zona</strong>
-                              <button
-                                type="button"
-                                disabled={locked}
-                                aria-label="Togli senza zona"
-                                onClick={() =>
-                                  updateAudienceGroup(index, { excludeUnknownArea: false })
-                                }
-                              >
-                                &times;
-                              </button>
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+                  <AudienceGroups
+                    audience={plan.audience}
+                    disabled={locked}
+                    hidden={!databaseFiltered}
+                    onChange={(next) => {
+                      setReady(null);
+                      setPlan((current) => (current ? { ...current, audience: next } : current));
+                    }}
+                  />
                 </>
               ) : (
                 <p className="settings-note">
-                  {completing?.audience
-                    ? "L'IA sta scegliendo i destinatari…"
-                    : "Nessun destinatario scelto."}
+                  {completing ? "L'IA sta preparando l'email." : "Nessun destinatario scelto."}
                 </p>
               )}
               <form
@@ -1911,7 +1952,7 @@ function Composer({
                 <Input
                   aria-label="Cambia destinatari"
                   value={audienceAsk}
-                  disabled={busy !== null || Boolean(completing?.audience)}
+                  disabled={busy !== null || completing}
                   onChange={(event) => setAudienceAsk(event.target.value)}
                   placeholder={
                     databaseFiltered

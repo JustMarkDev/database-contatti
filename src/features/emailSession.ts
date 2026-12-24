@@ -61,13 +61,6 @@ export function withRecipientList(
   };
 }
 
-export function joinRequests(added: string[], typed: string) {
-  return [...added, typed]
-    .map((request) => request.trim())
-    .filter((request) => request !== "")
-    .join("; ");
-}
-
 export function looksPasted(message: string) {
   const text = message.trim();
   return text.length > PASTED_MESSAGE_CHARS || /<[a-z][\s\S]*>/i.test(text);

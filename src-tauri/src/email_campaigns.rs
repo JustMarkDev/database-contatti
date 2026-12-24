@@ -1495,6 +1495,7 @@ pub(crate) async fn plan_email_campaign(
     keep_layout: Option<bool>,
     recipients: Option<RecipientList>,
     combine: Option<bool>,
+    audience: Option<CampaignAudience>,
     ai_model: Option<String>,
     ai_effort: Option<String>,
 ) -> Result<CampaignPlan, String> {
@@ -1502,7 +1503,7 @@ pub(crate) async fn plan_email_campaign(
     let message = message
         .map(|message| message.trim().to_owned())
         .filter(|message| !message.is_empty());
-    if request.is_empty() {
+    if request.is_empty() && audience.is_none() {
         return Err(if message.is_some() {
             "Scrivi a chi vuoi mandare il messaggio.".to_owned()
         } else {
@@ -1530,6 +1531,7 @@ pub(crate) async fn plan_email_campaign(
             keep_layout: keep_layout.unwrap_or(false),
             recipients,
             combine: combine.unwrap_or(false),
+            audience: audience.as_ref(),
         },
         ai_model.as_deref().unwrap_or(""),
         ai_effort.as_deref(),
@@ -1799,11 +1801,12 @@ pub(crate) struct PlanInput<'a> {
     keep_layout: bool,
     recipients: Option<RecipientList>,
     combine: bool,
+    audience: Option<&'a CampaignAudience>,
 }
 
 impl PlanInput<'_> {
     fn needs_filters(&self) -> bool {
-        self.recipients.is_none() || self.combine
+        self.audience.is_none() && (self.recipients.is_none() || self.combine)
     }
 }
 
@@ -1813,7 +1816,10 @@ fn finish_plan(plan: &mut CampaignPlan, input: PlanInput<'_>) {
     {
         plan.html = message.to_owned();
     }
-    if let Some(list) = input.recipients {
+    if let Some(audience) = input.audience {
+        plan.audience = audience.clone();
+        plan.summary = audience_description(&plan.audience);
+    } else if let Some(list) = input.recipients {
         plan.audience = CampaignAudience {
             groups: if input.combine {
                 std::mem::take(&mut plan.audience.groups)
@@ -3193,7 +3199,7 @@ pub(crate) async fn fetch_email_image(url: String) -> Result<String, String> {
 }
 
 static IMG_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r#"(?is)<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>"#)
+    regex::Regex::new(r#"(?is)<img\b[^>]*?\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>"#)
         .expect("valid img regex")
 });
 
@@ -3218,6 +3224,10 @@ pub(crate) fn image_sources(html: &str) -> Vec<String> {
     sources
 }
 
+static IMG_SRC_ATTR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?is)(\ssrc\s*=\s*)(?:"[^"]*"|'[^']*')"#).expect("valid src regex")
+});
+
 pub(crate) fn swap_image_sources(html: &str, swapped: &BTreeMap<String, String>) -> String {
     IMG_TAG
         .replace_all(html, |captures: &regex::Captures| {
@@ -3230,7 +3240,22 @@ pub(crate) fn swap_image_sources(html: &str, swapped: &BTreeMap<String, String>)
                 return tag.to_owned();
             }
             match swapped.get(src) {
-                Some(cid) => tag.replacen(src, cid, 1),
+                Some(target) => IMG_SRC_ATTR
+                    .replace(tag, |attr: &regex::Captures| {
+                        let original = &attr[0];
+                        let quote = if original[attr[1].len()..].starts_with('\'') {
+                            '\''
+                        } else {
+                            '"'
+                        };
+                        let value = if quote == '"' {
+                            target.replace('"', "&quot;")
+                        } else {
+                            target.replace('\'', "&#39;")
+                        };
+                        format!("{}{}{}{}", &attr[1], quote, value, quote)
+                    })
+                    .into_owned(),
                 None => String::new(),
             }
         })
@@ -4621,6 +4646,7 @@ mod live_tests {
                 keep_layout: message.is_some(),
                 recipients: None,
                 combine: false,
+                audience: None,
             },
             &model,
             effort.as_deref(),
@@ -4682,6 +4708,7 @@ mod live_tests {
                     keep_layout: true,
                     recipients: list,
                     combine: true,
+                    audience: None,
                 },
                 &model,
                 None,
@@ -4760,6 +4787,7 @@ mod live_tests {
                 keep_layout: false,
                 recipients: None,
                 combine: false,
+                audience: None,
             },
             &model,
             None,
@@ -5358,6 +5386,7 @@ mod tests {
             keep_layout: true,
             recipients: Some(list.clone()),
             combine: false,
+            audience: None,
         };
         assert!(!input.needs_filters());
         let prompt = writing_prompt("Sergio", &input);
@@ -5382,16 +5411,49 @@ mod tests {
                 keep_layout: true,
                 recipients: Some(list),
                 combine: true,
+                audience: None,
             },
         );
         assert!(both.audience.combine);
         assert_eq!(both.summary, "Elenco caricato: risposte.csv; Pro Loco");
+        let resolved = CampaignAudience {
+            groups: vec![AudienceGroup {
+                contact_kind: Selection {
+                    include: vec!["personale".to_owned()],
+                    exclude: Vec::new(),
+                },
+                ..AudienceGroup::default()
+            }],
+            list: Some(RecipientList {
+                id: "l1".to_owned(),
+                name: "risposte.csv".to_owned(),
+                skip_recent: true,
+            }),
+            combine: true,
+        };
+        let chosen = PlanInput {
+            request: "",
+            message: Some(html),
+            keep_layout: true,
+            recipients: resolved.list.clone(),
+            combine: true,
+            audience: Some(&resolved),
+        };
+        assert!(!chosen.needs_filters());
+        let mut already = parse_campaign_plan(&answer, &taxonomy(), "x");
+        finish_plan(&mut already, chosen);
+        assert_eq!(already.audience, resolved);
+        assert_eq!(
+            already.summary,
+            "Elenco caricato: risposte.csv; Contatti personali"
+        );
         let draft = PlanInput {
             request: "Pro Loco del nord",
             message: None,
             keep_layout: false,
             recipients: None,
             combine: false,
+            audience: None,
         };
         assert!(draft.needs_filters());
         assert!(writing_prompt("Sergio", &draft).contains(BLOCK_GUIDE));
@@ -5621,6 +5683,29 @@ mod tests {
         assert_eq!(
             swap_image_sources(html, &swapped),
             r#"<p>a</p><img alt="x" src="cid:img-1"><img src='cid:img-2'><img src="cid:img-9">"#
+        );
+    }
+
+    #[test]
+    fn image_sources_ignore_data_src_before_the_real_src() {
+        let html = r#"<img data-src="https://a.test/finto.png" src="https://a.test/vero.png"><img src='https://a.test/altro.png'>"#;
+        assert_eq!(
+            image_sources(html),
+            vec![
+                "https://a.test/vero.png".to_owned(),
+                "https://a.test/altro.png".to_owned(),
+            ]
+        );
+        let swapped = BTreeMap::from([
+            ("https://a.test/vero.png".to_owned(), "cid:img-1".to_owned()),
+            (
+                "https://a.test/altro.png".to_owned(),
+                "cid:img-2".to_owned(),
+            ),
+        ]);
+        assert_eq!(
+            swap_image_sources(html, &swapped),
+            r#"<img data-src="https://a.test/finto.png" src="cid:img-1"><img src='cid:img-2'>"#
         );
     }
 
