@@ -27,3 +27,15 @@ export function loadExplorePrefs(): ExplorePrefs {
 export function saveExplorePrefs(prefs: ExplorePrefs) {
   localStorage.setItem(KEY, JSON.stringify(prefs));
 }
+
+export function restoreExplorePrefs(stored: {
+  pagesPerSite: number | null;
+  pdfsPerSite: number | null;
+}) {
+  if (localStorage.getItem(KEY) !== null) return;
+  if (stored.pagesPerSite === null && stored.pdfsPerSite === null) return;
+  saveExplorePrefs({
+    pagesPerSite: stored.pagesPerSite ?? DEFAULTS.pagesPerSite,
+    pdfsPerSite: stored.pdfsPerSite ?? DEFAULTS.pdfsPerSite,
+  });
+}

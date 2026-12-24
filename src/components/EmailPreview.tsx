@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { previewEmailClient } from "../api/email";
 import type { ClientPreview, ContentCheck, DraftReview } from "../types";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 
 export function gradeTone(grade: string | null | undefined) {
   if (!grade) return "pending";
@@ -10,35 +11,130 @@ export function gradeTone(grade: string | null | undefined) {
   return "bad";
 }
 
+const CATEGORY_NOTES: Record<string, string> = {
+  authentication: "Dipende dai record DNS del dominio, non dal testo.",
+  content: "Dipende da parole, link e immagini dell'email.",
+  headers: "Dipende da disiscrizione e indirizzo postale.",
+  size: "Dipende dal peso del messaggio.",
+  rendering: "Dipende da quanto i programmi di posta supportano gli stili usati.",
+  reputation: "Dipende dallo storico degli invii: sale con pochi errori e segnalazioni.",
+};
+
+const TEXT_CATEGORIES = ["content", "size", "rendering"];
+
+const points = (value: number) => value.toLocaleString("it-IT", { maximumFractionDigits: 1 });
+
+export function scoreReasons(check: ContentCheck) {
+  const total = check.categories.reduce((sum, category) => sum + category.weight, 0) || 1;
+  const rows = check.categories
+    .map((category) => ({
+      ...category,
+      lost: (category.weight * (100 - category.score)) / total,
+      reasons: check.findings
+        .filter((finding) => finding.category === category.id && finding.severity !== "info")
+        .map(({ title, fix }) => ({ title, fix })),
+    }))
+    .sort((a, b) => b.lost - a.lost);
+  const sum = (inText: boolean) =>
+    rows
+      .filter((row) => TEXT_CATEGORIES.includes(row.id) === inText)
+      .reduce((lost, row) => lost + row.lost, 0);
+  return { rows, fromText: sum(true), elsewhere: sum(false) };
+}
+
+function ScoreReasons({ check }: { check: ContentCheck }) {
+  const { rows, fromText, elsewhere } = scoreReasons(check);
+  const losing = rows.filter((row) => row.lost >= 0.05);
+  const full = rows.filter((row) => row.lost < 0.05);
+  return (
+    <div className="email-score">
+      <strong>
+        {check.score >= 100 ? "Voto pieno" : `${check.score} su 100: ecco cosa toglie punti`}
+      </strong>
+      {losing.length > 0 && (
+        <ul>
+          {losing.map((row) => (
+            <li key={row.id}>
+              <span className="email-score-row">
+                <span>{row.label}</span>
+                <span>
+                  {row.score}/100 · <strong>−{points(row.lost)}</strong>
+                </span>
+              </span>
+              {row.reasons.length > 0 ? (
+                row.reasons.slice(0, 3).map((reason) => (
+                  <span key={reason.title} className="email-score-note">
+                    {reason.title}. {reason.fix}
+                  </span>
+                ))
+              ) : (
+                <span className="email-score-note">{CATEGORY_NOTES[row.id]}</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {full.length > 0 && (
+        <span className="email-score-note">
+          A posto: {full.map((row) => row.label.toLowerCase()).join(", ")}.
+        </span>
+      )}
+      {losing.length > 0 && (
+        <span className="email-score-foot">
+          Cambiando l'email puoi recuperare circa {points(fromText)} punti; altri{" "}
+          {points(elsewhere)} dipendono da dominio, impostazioni e storico degli invii.
+        </span>
+      )}
+    </div>
+  );
+}
+
 function Stamp({
   check,
   busy,
   failed,
+  error,
 }: {
   check: ContentCheck | null;
   busy: boolean;
   failed: boolean;
+  error: string | null;
 }) {
   const broken = failed && !busy;
   return (
-    <div
-      className="email-stamp"
-      data-tone={broken ? "bad" : gradeTone(check?.grade)}
-      data-busy={busy || (!check && !broken)}
-      role="img"
-      aria-label={
-        broken
-          ? "Voto non disponibile"
-          : check
-            ? `Voto Nightmail ${check.grade}, ${check.score} su 100`
-            : "Voto in arrivo"
-      }
-    >
-      <span className="email-stamp-grade">{broken ? "!" : (check?.grade ?? "…")}</span>
-      <span className="email-stamp-score">
-        {broken ? "senza voto" : check ? `${check.score}/100` : "voto"}
-      </span>
-    </div>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <button
+            type="button"
+            className="email-stamp"
+            data-tone={broken ? "bad" : gradeTone(check?.grade)}
+            data-busy={busy || (!check && !broken)}
+            aria-label={
+              broken
+                ? "Voto non disponibile"
+                : check
+                  ? `Voto Nightmail ${check.grade}, ${check.score} su 100`
+                  : "Voto in arrivo"
+            }
+          >
+            <span className="email-stamp-grade">{broken ? "!" : (check?.grade ?? "…")}</span>
+            <span className="email-stamp-score">
+              {broken ? "senza voto" : check ? `${check.score}/100` : "voto"}
+            </span>
+          </button>
+        }
+      />
+      <TooltipContent side="left" align="start" className="email-score-popup">
+        {broken ? (
+          (error ?? "Voto non disponibile")
+        ) : check ? (
+          <ScoreReasons check={check} />
+        ) : (
+          "Nightmail sta controllando l'email."
+        )}
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
@@ -234,7 +330,7 @@ export function EmailPreview({
             <p className="email-sheet-empty">{empty}</p>
           )}
         </div>
-        <Stamp check={review?.check ?? null} busy={busy} failed={Boolean(error)} />
+        <Stamp check={review?.check ?? null} busy={busy} failed={Boolean(error)} error={error} />
         {overlay && (
           <div className="email-busy-overlay" role="status" aria-live="polite">
             <span className="email-spinner" aria-hidden />

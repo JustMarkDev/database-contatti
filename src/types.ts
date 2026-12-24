@@ -719,7 +719,11 @@ export type AudienceGroup = {
 
 export type RecipientList = { id: string; name: string; skipRecent: boolean };
 
-export type CampaignAudience = { groups: AudienceGroup[]; list?: RecipientList };
+export type CampaignAudience = {
+  groups: AudienceGroup[];
+  list?: RecipientList;
+  combine?: boolean;
+};
 
 export type AudienceChange = { audience: CampaignAudience; summary: string };
 
@@ -856,6 +860,7 @@ export type Revision = { subject: string; previewText: string; html: string; cha
 
 export type CheckFinding = {
   ruleId: string;
+  category: string;
   severity: "info" | "warning" | "error";
   title: string;
   fix: string;

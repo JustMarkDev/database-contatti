@@ -1,10 +1,12 @@
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
 const MAX_BYTES: usize = 20 * 1024 * 1024;
 const MAX_DOCX_XML_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TEXT_CHARS: usize = 300_000;
+const MAX_LINKED_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,8 +96,75 @@ fn formatted(extension: &str, bytes: &[u8]) -> Result<(String, String), String> 
     }
 }
 
+static STYLESHEET_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?is)<link\b[^>]*\bstylesheet\b[^>]*>"#).expect("valid link regex")
+});
+
+static HREF_VALUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("valid href regex")
+});
+
+fn linked_file(folder: &Path, reference: &str, budget: &mut usize) -> Option<Vec<u8>> {
+    let reference = decode_entities(reference.trim());
+    let reference = reference.split(['?', '#']).next()?;
+    if reference.is_empty() || reference.contains(':') || reference.starts_with(['/', '\\']) {
+        return None;
+    }
+    let path = folder
+        .join(crate::discovery::percent_decode(reference))
+        .canonicalize()
+        .ok()?;
+    let size = usize::try_from(std::fs::metadata(&path).ok()?.len()).ok()?;
+    if !path.starts_with(folder) || size > *budget {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    *budget = budget.checked_sub(bytes.len())?;
+    Some(bytes)
+}
+
+fn with_linked_files(html: &str, folder: &Path) -> String {
+    use base64::Engine;
+    let Ok(folder) = folder.canonicalize() else {
+        return html.to_owned();
+    };
+    let mut budget = MAX_LINKED_BYTES;
+    let html = STYLESHEET_TAG.replace_all(html, |captures: &regex::Captures| {
+        let tag = &captures[0];
+        HREF_VALUE
+            .captures(tag)
+            .and_then(|href| href.get(1).or_else(|| href.get(2)))
+            .filter(|href| href.as_str().to_ascii_lowercase().contains(".css"))
+            .and_then(|href| linked_file(&folder, href.as_str(), &mut budget))
+            .map(|bytes| crate::parsing::decode_text(&bytes).0)
+            .filter(|css| !css.contains("</"))
+            .map_or_else(|| tag.to_owned(), |css| format!("<style>{css}</style>"))
+    });
+    let sources: BTreeMap<String, String> = crate::email_campaigns::image_sources(&html)
+        .into_iter()
+        .map(|source| {
+            let inlined = linked_file(&folder, &source, &mut budget).and_then(|bytes| {
+                let kind = crate::email_campaigns::sniff_image(&bytes)?;
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                Some(format!("data:{kind};base64,{data}"))
+            });
+            let target = inlined.unwrap_or_else(|| source.clone());
+            (source, target)
+        })
+        .collect();
+    crate::email_campaigns::swap_image_sources(&html, &sources)
+}
+
+fn html_text(bytes: &[u8]) -> Result<String, String> {
+    let (text, _) = crate::parsing::decode_text(bytes);
+    if text.trim().is_empty() {
+        return Err("Il file non contiene testo".to_owned());
+    }
+    Ok(text)
+}
+
 fn plain_text(bytes: &[u8]) -> Result<String, String> {
-    let text = String::from_utf8_lossy(bytes);
+    let (text, _) = crate::parsing::decode_text(bytes);
     let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
     if text.trim().is_empty() {
         return Err("Il file non contiene testo".to_owned());
@@ -106,7 +175,7 @@ fn plain_text(bytes: &[u8]) -> Result<String, String> {
 fn extract(name: String, extension: String, bytes: &[u8]) -> Result<EmailDocument, String> {
     let (kind, content) = match extension.as_str() {
         "pdf" | "docx" => formatted(&extension, bytes)?,
-        "html" | "htm" => ("html".to_owned(), plain_text(bytes)?),
+        "html" | "htm" => ("html".to_owned(), html_text(bytes)?),
         "txt" | "md" | "markdown" => ("text".to_owned(), plain_text(bytes)?),
         _ => {
             return Err("Formato non supportato: usa PDF, DOCX, HTML, TXT o Markdown".to_owned());
@@ -138,7 +207,13 @@ pub(crate) async fn extract_email_document(path: String) -> Result<EmailDocument
             return Err("File troppo grande: massimo 20 MB".to_owned());
         }
         let bytes = std::fs::read(file_path).map_err(|error| error.to_string())?;
-        extract(name, extension, &bytes)
+        let mut document = extract(name, extension, &bytes)?;
+        if document.kind == "html"
+            && let Some(folder) = file_path.parent()
+        {
+            document.content = with_linked_files(&document.content, folder);
+        }
+        Ok(document)
     })
     .await
     .map_err(|error| format!("Lettura interrotta: {error}"))?
@@ -197,6 +272,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text.kind, "text");
+    }
+
+    #[test]
+    fn html_proposals_keep_accents_and_embedded_images() {
+        let image = format!(
+            "<img src=\"data:image/png;base64,{}\">",
+            "A".repeat(400_000)
+        );
+        let page = format!("{image}<p>Fine</p>");
+        let document = extract("p.html".to_owned(), "html".to_owned(), page.as_bytes()).unwrap();
+        assert!(document.content.ends_with("<p>Fine</p>"));
+        let latin = extract("p.htm".to_owned(), "htm".to_owned(), b"<p>Citt\xE0</p>").unwrap();
+        assert!(latin.content.contains("Città"), "{}", latin.content);
+    }
+
+    #[test]
+    fn html_proposals_carry_only_files_from_their_folder() {
+        let root = std::env::temp_dir().join(format!("proposal-{}", uuid::Uuid::new_v4()));
+        let folder = root.join("proposta");
+        std::fs::create_dir_all(folder.join("img uno")).unwrap();
+        let png = [0x89, b'P', b'N', b'G', 1, 2, 3];
+        std::fs::write(folder.join("img uno/logo.png"), png).unwrap();
+        std::fs::write(folder.join("finta.png"), b"segreto").unwrap();
+        std::fs::write(folder.join("stile.css"), "h1{color:#c00000}").unwrap();
+        std::fs::write(root.join("fuori.png"), png).unwrap();
+        let html = with_linked_files(
+            "<link rel=\"stylesheet\" href=\"stile.css\">\
+             <link rel=\"stylesheet\" href=\"https://a.test/b.css\">\
+             <img src=\"img%20uno/logo.png?v=1\"><img src=\"finta.png\">\
+             <img src=\"../fuori.png\"><img src=\"https://a.test/c.png\">",
+            &folder,
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(html.contains("<style>h1{color:#c00000}</style>"), "{html}");
+        assert!(html.contains("https://a.test/b.css"), "{html}");
+        assert_eq!(html.matches("data:image/png;base64,").count(), 1, "{html}");
+        assert!(html.contains("src=\"finta.png\""), "{html}");
+        assert!(html.contains("src=\"../fuori.png\""), "{html}");
+        assert!(html.contains("src=\"https://a.test/c.png\""), "{html}");
     }
 
     #[test]

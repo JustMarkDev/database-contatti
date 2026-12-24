@@ -1,5 +1,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { detectOpencode } from "../api/ai";
+import { loadOpenCodePrefs, saveOpenCodePrefs } from "../features/opencodePrefs";
 import { SettingsPage } from "./SettingsPage";
 
 const { appVersion } = vi.hoisted(() => ({ appVersion: vi.fn() }));
@@ -81,6 +83,33 @@ describe("SettingsPage", () => {
     );
     expect(screen.queryByRole("tab", { name: "Automazioni" })).not.toBeInTheDocument();
     expect(screen.getByLabelText("Versione applicazione 1.2.3")).toBeInTheDocument();
+  });
+
+  it("keeps the chosen model and effort when the model is not listed", async () => {
+    const chosen = { model: "opencode-go/deepseek-v4.1-flash", effort: "max" };
+    saveOpenCodePrefs(chosen);
+    vi.mocked(detectOpencode).mockResolvedValueOnce({
+      available: true,
+      installed: true,
+      authenticated: false,
+      models: [{ id: "opencode/altro", variants: ["low"] }],
+      selected_model: "opencode/altro",
+      selected_effort: null,
+      version: "2.0.18",
+      error: null,
+    });
+    render(
+      <SettingsPage
+        active
+        busy={false}
+        setBusy={vi.fn()}
+        onSummary={vi.fn()}
+        onBlacklistCount={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText(/deepseek-v4\.1-flash/)).toBeInTheDocument();
+    expect(loadOpenCodePrefs()).toEqual(chosen);
+    localStorage.clear();
   });
 
   it("shows Nightmail and the default sender in settings", async () => {

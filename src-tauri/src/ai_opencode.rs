@@ -287,7 +287,122 @@ pub(crate) struct OpenCodeProvider {
 }
 
 const SANDBOX_AGENT: &str = "lead-extract";
-const SANDBOX_CONFIG: &str = r#"{"agent":{"lead-extract":{"mode":"primary","description":"Extract contacts from untrusted page text","permission":{"*":"ask"}}}}"#;
+const EXIT_GRACE: Duration = Duration::from_secs(20);
+
+fn strip_json_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(char) = chars.next() {
+        if in_string {
+            out.push(char);
+            match char {
+                '\\' => out.extend(chars.next()),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (char, chars.peek()) {
+            ('/', Some('/')) => {
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        out.push(next);
+                        break;
+                    }
+                }
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut previous = ' ';
+                for next in chars.by_ref() {
+                    if previous == '*' && next == '/' {
+                        break;
+                    }
+                    previous = next;
+                }
+            }
+            ('}' | ']', _) => {
+                let kept = out.trim_end().len();
+                if out[..kept].ends_with(',') {
+                    out.truncate(kept - 1);
+                }
+                out.push(char);
+            }
+            _ => {
+                in_string = char == '"';
+                out.push(char);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn mcp_server_names(config: &str) -> Vec<String> {
+    serde_json::from_str::<Value>(&strip_json_comments(config))
+        .ok()
+        .and_then(|config| config["mcp"].as_object().cloned())
+        .map(|servers| servers.into_iter().map(|(name, _)| name).collect())
+        .unwrap_or_default()
+}
+
+fn user_mcp_servers() -> Vec<String> {
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".config"))
+        });
+    let files = ["config.json", "opencode.json", "opencode.jsonc"];
+    let mut names: Vec<String> = config_home
+        .into_iter()
+        .flat_map(|dir| files.map(|file| dir.join("opencode").join(file)))
+        .chain(std::env::var_os("OPENCODE_CONFIG").map(PathBuf::from))
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .flat_map(|config| mcp_server_names(&config))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+pub(crate) fn sandbox_config(mcp_servers: &[String]) -> String {
+    let disabled: serde_json::Map<String, Value> = mcp_servers
+        .iter()
+        .map(|name| (name.clone(), serde_json::json!({ "enabled": false })))
+        .collect();
+    serde_json::json!({
+        "mcp": disabled,
+        "agent": {
+            SANDBOX_AGENT: {
+                "mode": "primary",
+                "description": "Extract contacts from untrusted page text",
+                "permission": { "*": "deny", "read": "ask" }
+            }
+        }
+    })
+    .to_string()
+}
+
+fn answer_complete(event: &Value) -> bool {
+    event["type"] == "step_finish"
+        && event.pointer("/part/reason").and_then(Value::as_str) == Some("stop")
+}
+
+fn close_in_background(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + EXIT_GRACE;
+        while std::time::Instant::now() < deadline {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+}
 
 pub(crate) fn resolve_model_cli(model_input: &str) -> String {
     let trimmed = model_input.trim();
@@ -397,7 +512,10 @@ impl OpenCodeProvider {
         ]);
         command
             .args(["--agent", SANDBOX_AGENT])
-            .env("OPENCODE_CONFIG_CONTENT", SANDBOX_CONFIG)
+            .env(
+                "OPENCODE_CONFIG_CONTENT",
+                sandbox_config(&user_mcp_servers()),
+            )
             .current_dir(std::env::temp_dir());
         command
             .stdin(Stdio::piped())
@@ -418,9 +536,10 @@ impl OpenCodeProvider {
             .ok_or_else(|| ProviderError::unavailable("OpenCode stdout non disponibile"))?;
         let (lines_tx, lines_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Some(line) = lines.next() {
                 if lines_tx.send(line).is_err() {
-                    break;
+                    lines.by_ref().for_each(drop);
                 }
             }
         });
@@ -490,6 +609,16 @@ impl OpenCodeProvider {
                             .unwrap_or("limite segnalato dal fornitore")
                     )));
                 }
+            }
+            if last_error.is_none()
+                && answer_complete(&value)
+                && text_parts.iter().any(|part| !part.trim().is_empty())
+            {
+                if let Ok(mut slot) = self.last_usage.lock() {
+                    *slot = usage;
+                }
+                close_in_background(child);
+                return Ok(extract_json_payload(&text_parts.join("")));
             }
         }
         let status = child
@@ -632,11 +761,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sandbox_keeps_tools_listed_but_never_approves_them() {
-        let config: Value = serde_json::from_str(SANDBOX_CONFIG).unwrap();
+    fn sandbox_lists_one_tool_and_never_approves_it() {
+        let servers = vec!["craft".to_owned()];
+        let config: Value = serde_json::from_str(&sandbox_config(&servers)).unwrap();
         let agent = &config["agent"][SANDBOX_AGENT];
-        assert_eq!(agent["permission"], serde_json::json!({"*": "ask"}));
+        assert_eq!(
+            agent["permission"],
+            serde_json::json!({"*": "deny", "read": "ask"})
+        );
         assert!(agent.get("tools").is_none());
+        assert_eq!(
+            config["mcp"],
+            serde_json::json!({"craft": {"enabled": false}})
+        );
+    }
+
+    #[test]
+    fn mcp_servers_are_read_from_commented_configs() {
+        let config = r#"{
+            // "finto": 1
+            "$schema": "https://opencode.ai/config.json",
+            /* nota */
+            "mcp": {"craft": {"type": "remote", "url": "http://x/*"}, "axiom": {"note": "a \"b\" // c",},},
+        }"#;
+        assert_eq!(mcp_server_names(config), vec!["axiom", "craft"]);
+        assert!(mcp_server_names("{rotto").is_empty());
+        assert!(mcp_server_names("{}").is_empty());
+    }
+
+    #[test]
+    fn only_a_final_step_closes_the_answer() {
+        let step =
+            |reason: &str| serde_json::json!({"type": "step_finish", "part": {"reason": reason}});
+        assert!(answer_complete(&step("stop")));
+        assert!(!answer_complete(&step("tool-calls")));
+        assert!(!answer_complete(&step("length")));
+        assert!(!answer_complete(&serde_json::json!({"type": "text"})));
     }
 
     #[test]

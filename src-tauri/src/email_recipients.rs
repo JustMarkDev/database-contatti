@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_RECIPIENTS: usize = 500_000;
+const MAX_NAME_CHARS: usize = 80;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,12 +104,8 @@ pub(crate) fn recipient_counts(
     })
 }
 
-pub(crate) fn recipient_emails(
-    db: &Connection,
-    list: &RecipientList,
-) -> Result<Vec<String>, String> {
+fn ensure_known(db: &Connection, list: &RecipientList) -> Result<(), String> {
     ensure_tables(db)?;
-    crate::email_campaigns::ensure_send_log(db)?;
     let known = db
         .query_row(
             "SELECT 1 FROM email_recipient_lists WHERE id=?1",
@@ -124,6 +121,15 @@ pub(crate) fn recipient_emails(
             list.name
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn recipient_emails(
+    db: &Connection,
+    list: &RecipientList,
+) -> Result<Vec<String>, String> {
+    ensure_known(db, list)?;
+    crate::email_campaigns::ensure_send_log(db)?;
     let recent = recent();
     let skip = if list.skip_recent {
         format!(" AND NOT {recent}")
@@ -226,21 +232,75 @@ fn read_recipients(path: &Path) -> Result<Vec<Recipient>, String> {
         .collect())
 }
 
+fn stored_recipients(db: &Connection, list: &RecipientList) -> Result<Vec<Recipient>, String> {
+    ensure_known(db, list)?;
+    let mut statement = db
+        .prepare(
+            "SELECT email,is_pec FROM email_recipient_list_items WHERE list_id=?1 ORDER BY position",
+        )
+        .map_err(|error| error.to_string())?;
+    statement
+        .query_map(params![list.id], |row| {
+            Ok(Recipient {
+                email: row.get(0)?,
+                is_pec: row.get(1)?,
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
+}
+
+fn joined_name(base: Option<&RecipientList>, name: String) -> String {
+    let Some(base) = base else {
+        return name;
+    };
+    if base.name.split(" + ").any(|part| part == name) {
+        return base.name.clone();
+    }
+    let joined = format!("{} + {name}", base.name);
+    if joined.chars().count() <= MAX_NAME_CHARS {
+        joined
+    } else {
+        format!(
+            "{}…",
+            joined
+                .chars()
+                .take(MAX_NAME_CHARS - 1)
+                .collect::<String>()
+                .trim_end()
+        )
+    }
+}
+
 pub(crate) fn load_recipients(
     db: &mut Connection,
     paths: &[PathBuf],
+    base: Option<&RecipientList>,
 ) -> Result<RecipientList, String> {
-    let mut seen = HashSet::new();
-    let mut recipients = Vec::new();
+    let mut recipients = match base {
+        Some(base) => stored_recipients(db, base)?,
+        None => Vec::new(),
+    };
+    let known = recipients.len();
+    let mut seen: HashSet<String> = recipients
+        .iter()
+        .map(|recipient| recipient.email.clone())
+        .collect();
+    let mut found = 0;
     for path in paths {
+        let read = read_recipients(path)?;
+        found += read.len();
         recipients.extend(
-            read_recipients(path)?
-                .into_iter()
+            read.into_iter()
                 .filter(|recipient| seen.insert(recipient.email.clone())),
         );
     }
-    if recipients.is_empty() {
+    if found == 0 {
         return Err("Nel file non c'è nessun indirizzo email valido.".to_owned());
+    }
+    if base.is_some() && recipients.len() == known {
+        return Err("Questi indirizzi sono già tutti nell'elenco.".to_owned());
     }
     if recipients.len() > MAX_RECIPIENTS {
         return Err("Elenco troppo grande: massimo 500.000 indirizzi.".to_owned());
@@ -252,17 +312,22 @@ pub(crate) fn load_recipients(
             .unwrap_or_else(|| "Elenco".to_owned()),
         paths => format!("{} file", paths.len()),
     };
-    save_list(db, &name, &recipients)
+    let saved = save_list(db, &joined_name(base, name), &recipients)?;
+    Ok(RecipientList {
+        skip_recent: base.is_none_or(|base| base.skip_recent),
+        ..saved
+    })
 }
 
 #[tauri::command]
 pub(crate) async fn load_email_recipients(
     app: tauri::AppHandle,
     paths: Vec<String>,
+    base: Option<RecipientList>,
 ) -> Result<RecipientList, String> {
     crate::database::blocking(move || {
         let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        load_recipients(&mut *open_db(&app)?, &paths)
+        load_recipients(&mut *open_db(&app)?, &paths, base.as_ref())
     })
     .await
 }
@@ -294,7 +359,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let list = load_recipients(&mut db, &[csv.clone(), txt]).unwrap();
+        let list = load_recipients(&mut db, &[csv.clone(), txt], None).unwrap();
         assert_eq!(list.name, "2 file");
         assert_eq!(
             recipient_emails(&db, &list).unwrap(),
@@ -334,6 +399,30 @@ mod tests {
     }
 
     #[test]
+    fn more_lists_can_be_added_to_the_first_one() {
+        let folder = folder();
+        let first = folder.join("uno.txt");
+        let second = folder.join("due.txt");
+        std::fs::write(&first, "anna@nuovo.it\nbruno@nuovo.it\n").unwrap();
+        std::fs::write(&second, "bruno@nuovo.it\ncarla@nuovo.it\n").unwrap();
+        let mut db = crate::test_support::migrated_db();
+        let base = RecipientList {
+            skip_recent: false,
+            ..load_recipients(&mut db, std::slice::from_ref(&first), None).unwrap()
+        };
+        let both = load_recipients(&mut db, std::slice::from_ref(&second), Some(&base)).unwrap();
+        assert_eq!(both.name, "uno.txt + due.txt");
+        assert!(!both.skip_recent);
+        assert_eq!(
+            recipient_emails(&db, &both).unwrap(),
+            vec!["anna@nuovo.it", "bruno@nuovo.it", "carla@nuovo.it"]
+        );
+        assert_eq!(recipient_emails(&db, &base).unwrap().len(), 2);
+        assert!(load_recipients(&mut db, &[second], Some(&both)).is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn lists_without_addresses_or_no_longer_stored_are_refused() {
         let folder = folder();
         let empty = folder.join("vuoto.txt");
@@ -341,8 +430,8 @@ mod tests {
         let image = folder.join("foto.png");
         std::fs::write(&image, "x").unwrap();
         let mut db = crate::test_support::migrated_db();
-        assert!(load_recipients(&mut db, &[empty]).is_err());
-        assert!(load_recipients(&mut db, &[image]).is_err());
+        assert!(load_recipients(&mut db, &[empty], None).is_err());
+        assert!(load_recipients(&mut db, &[image], None).is_err());
         let missing = RecipientList {
             id: "manca".to_owned(),
             name: "vecchio.csv".to_owned(),

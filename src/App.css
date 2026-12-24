@@ -2736,6 +2736,32 @@
     animation: email-pulse 0.9s ease-in-out infinite alternate;
   }
 }
+.email-proposal {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.email-proposal-frame {
+  display: block;
+  width: 100%;
+  height: min(62vh, 640px);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #ffffff;
+}
+.email-completing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+.email-completing .email-spinner {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
 .email-start-message[data-page] {
   background: #ffffff;
   color: #1c1c1c;
@@ -3270,7 +3296,51 @@
   color: var(--stamp);
   transform: rotate(-9deg);
   backdrop-filter: blur(2px);
-  pointer-events: none;
+  cursor: help;
+}
+.email-stamp:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 8px;
+}
+.email-score-popup {
+  max-width: min(23rem, calc(100vw - 32px));
+  padding: 12px 14px;
+}
+.email-score {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 10px;
+  line-height: 1.45;
+}
+.email-score ul {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.email-score li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.email-score-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.email-score-row > span:last-child {
+  flex-shrink: 0;
+}
+.email-score-note {
+  color: var(--muted);
+}
+.email-score-foot {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
 }
 .email-stamp[data-tone="good"] {
   --stamp: var(--success);

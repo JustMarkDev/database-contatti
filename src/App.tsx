@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
-import { syncAutomationPrefs } from "./api/agentTasks";
+import { restoreAutomationPrefs } from "./api/agentTasks";
 import { createPortal } from "react-dom";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Loading03Icon } from "@hugeicons/core-free-icons";
@@ -198,7 +198,7 @@ export default function App() {
   const [overlayChrome, setOverlayChrome] = useState(() => usesMacOverlayTitlebar());
 
   useEffect(() => {
-    void syncAutomationPrefs();
+    void restoreAutomationPrefs();
   }, []);
 
   useEffect(() => {

@@ -884,6 +884,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             agent_tasks::sync_automation_prefs,
+            agent_tasks::get_automation_prefs,
             agent_tasks::mcp_command,
             imports::import_contact_path,
             imports::import_contact_paths,

@@ -246,7 +246,9 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
   }, []);
 
   useEffect(() => {
-    if (active) void refresh();
+    if (!active) return;
+    setPrefs(loadOpenCodePrefs());
+    void refresh();
   }, [active, refresh]);
 
   async function saveSubqKey(value: string) {
@@ -297,22 +299,13 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
     }
   }
 
-  const currentModel =
-    opencode && prefs.model && opencode.models.some((model) => model.id === prefs.model)
-      ? prefs.model
-      : (opencode?.selected_model ?? "");
+  const currentModel = prefs.model ?? opencode?.selected_model ?? "";
+  const missingModel =
+    opencode !== null &&
+    prefs.model !== null &&
+    !opencode.models.some((model) => model.id === prefs.model);
   const modelGroups = opencode ? groupOpenCodeModels(opencode.models) : [];
   const defaultEffort = opencode?.models.find((model) => model.id === currentModel)?.variants[0];
-
-  useEffect(() => {
-    if (
-      opencode?.selected_model &&
-      prefs.model &&
-      !opencode.models.some((model) => model.id === prefs.model)
-    ) {
-      updatePrefs({ model: opencode.selected_model, effort: null });
-    }
-  }, [opencode, prefs.model]);
 
   const opencodeStatus = opencode
     ? !opencode.installed
@@ -375,14 +368,15 @@ function ServicesTab({ active, onOpenSetup }: { active: boolean; onOpenSetup?: (
           <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_160px]">
             <Select
               value={currentModel}
-              onValueChange={(model) =>
-                updatePrefs({ ...prefs, model: model as string, effort: null })
-              }
+              onValueChange={(model) => updatePrefs({ ...prefs, model: model as string })}
             >
               <SelectTrigger aria-label="Modello OpenCode">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
+                {missingModel && (
+                  <SelectItem value={currentModel}>{currentModel} (non disponibile)</SelectItem>
+                )}
                 {modelGroups.map(([provider, models]) => (
                   <SelectGroup key={provider}>
                     <SelectGroupLabel>

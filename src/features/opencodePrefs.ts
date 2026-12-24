@@ -21,6 +21,12 @@ export function saveOpenCodePrefs(prefs: OpenCodePrefs) {
   localStorage.setItem(KEY, JSON.stringify(prefs));
 }
 
+export function restoreOpenCodePrefs(stored: OpenCodePrefs) {
+  const { model, effort } = loadOpenCodePrefs();
+  if (model || effort || (!stored.model && !stored.effort)) return;
+  saveOpenCodePrefs({ model: textOrNull(stored.model), effort: textOrNull(stored.effort) });
+}
+
 export function aiChoice(): { aiModel?: string; aiEffort?: string } {
   const { model, effort } = loadOpenCodePrefs();
   return { ...(model && { aiModel: model }), ...(effort && { aiEffort: effort }) };

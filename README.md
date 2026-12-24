@@ -20,8 +20,10 @@ i dati applicativi sono conservati in SQLite.
 - ricerca assistita che accetta richieste naturali, mantiene il contesto nei
   follow-up e può cercare più sottocategorie nella stessa richiesta;
 - composizione email da una proposta già pronta: PDF, DOCX, HTML, TXT o
-  Markdown vengono letti e usati come sorgente, con l'IA che impagina senza
-  cambiare parole, link e immagini;
+  Markdown vengono letti e usati come sorgente. HTML, DOCX e PDF si aprono subito
+  con la loro impaginazione, mentre l'IA scrive solo oggetto e destinatari; TXT e
+  Markdown li impagina l'IA senza cambiare parole, link e immagini;
+- destinatari dal database, da uno o più elenchi caricati o da entrambi insieme;
 - elenchi già usati nascosti per impostazione predefinita, con un interruttore
   per rivederli;
 - arricchimento con passo deterministico, poi Cascade SubQ Snap e
@@ -78,6 +80,12 @@ nell'interfaccia; un assistente MCP può eliminare un'intera categoria o
 sottocategoria con `delete_contacts_by_filter`.
 
 ## Email, disiscrizioni e reputazione
+
+Una proposta HTML si vede com'è nel file, poi viene convertita nei blocchi che
+Nightmail accetta (sezioni, colonne, pulsanti, elenchi, immagini): colori,
+allineamenti e dimensioni restano, i font personalizzati e gli effetti CSS non
+previsti dalle email no. Passando sul voto si vede quanti punti toglie ogni
+categoria e quali dipendono dal testo o dal dominio.
 
 Le campagne partono dal mittente scelto e usano lo stesso indirizzo anche come
 Reply-To, così le risposte arrivano alla casella del mittente. Nightmail aggiunge

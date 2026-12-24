@@ -1,6 +1,8 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { scoreReasons } from "../components/EmailPreview";
+import type { CheckFinding, ContentCheck } from "../types";
 import { EmailPage } from "./EmailPage";
 
 const invoke = vi.fn();
@@ -8,6 +10,15 @@ const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
+vi.mock("../components/ui/confirm-dialog", () => ({ confirmDialog: async () => true }));
+vi.mock("../features/htmlLayout", async (original) => ({
+  ...(await original<object>()),
+  readHtmlLayout: vi.fn(async () => ({
+    html: '<section data-background="#003366"><h1>Proposta</h1></section><p>Testo della proposta</p>',
+    title: "Concerto di Natale",
+    previewText: "Vieni con noi",
+  })),
+}));
 
 const sender = { name: "Sergio Procopio", email: "info@sergioprocopio.it" };
 
@@ -44,8 +55,9 @@ const plan = {
   summary: "Parrocchie",
 };
 
-const finding = {
+const finding: CheckFinding = {
   ruleId: "spam-words",
+  category: "content",
   severity: "warning",
   title: "Parole da spam",
   fix: "Togli «gratis»",
@@ -58,7 +70,7 @@ function backend({
   withSender = true,
   checkError = null,
   findings = [],
-}: { withSender?: boolean; checkError?: string | null; findings?: (typeof finding)[] } = {}) {
+}: { withSender?: boolean; checkError?: string | null; findings?: CheckFinding[] } = {}) {
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
     switch (command) {
       case "get_email_setup":
@@ -149,6 +161,14 @@ function backend({
   });
 }
 
+function pending<T>() {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve: (value: T) => resolve(value) };
+}
+
 async function prepare() {
   await userEvent.type(await screen.findByLabelText("A chi la mandi"), "parrocchie");
   await userEvent.type(screen.getByLabelText("Cosa vuoi dire"), "Nuovo spettacolo");
@@ -156,33 +176,145 @@ async function prepare() {
 }
 
 describe("EmailPage", () => {
-  it("carica una proposta HTML e la usa come sorgente", async () => {
+  it("shows an HTML proposal as it is and opens it without waiting for the AI", async () => {
     backend();
     const { open } = await import("@tauri-apps/plugin-dialog");
     vi.mocked(open).mockResolvedValue("proposta.html" as never);
     const original = invoke.getMockImplementation();
-    let sentMessage: string | null = null;
+    const answer = pending<typeof plan>();
     invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
       if (command === "extract_email_document") {
         return {
           name: "proposta.html",
           kind: "html",
-          content: "<h1>Proposta</h1><p>Testo della proposta</p>",
+          content:
+            '<style>h1{color:#fff}</style><script>alert(1)</script><h1>Proposta</h1><img src="https://a.test/logo.png">',
         };
       }
-      if (command === "plan_email_campaign") {
-        sentMessage = typeof args?.message === "string" ? args.message : "";
-        return plan;
-      }
+      if (command === "fetch_email_image") return "data:image/png;base64,AAAA";
+      if (command === "import_email_images") return { html: args?.html, images: [], dropped: 0 };
+      if (command === "plan_email_campaign") return answer.promise;
       return original?.(command, args);
     });
     render(<EmailPage active onContactsChanged={vi.fn()} />);
     await userEvent.type(await screen.findByLabelText("A chi la mandi"), "parrocchie");
     await userEvent.click(await screen.findByRole("button", { name: "Carica proposta" }));
-    expect(await screen.findByText("Proposta")).toBeInTheDocument();
+    const page = await screen.findByTitle("Anteprima della proposta");
+    expect(page).toHaveAttribute("sandbox", "");
+    expect(page.getAttribute("srcdoc")).toContain("h1{color:#fff}");
+    expect(page.getAttribute("srcdoc")).toContain("data:image/png;base64,AAAA");
+    expect(page.getAttribute("srcdoc")).not.toContain("alert(1)");
+
     await userEvent.click(screen.getByRole("button", { name: "Prepara l'email" }));
-    await waitFor(() => expect(sentMessage).toContain("Testo della proposta"));
-    expect(sentMessage).not.toContain("Destinatari:");
+    expect(await screen.findByText(/L'IA sta scrivendo l'oggetto/)).toBeVisible();
+    const subject = screen.getByLabelText("Oggetto");
+    expect(subject).not.toHaveValue("");
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("save_email_draft", {
+        draft: expect.objectContaining({
+          html: expect.stringContaining('data-background="#003366"'),
+        }),
+      }),
+    );
+    await userEvent.clear(subject);
+    await userEvent.type(subject, "Scritto a mano");
+
+    answer.resolve({ ...plan, html: "<p>Riscritta</p>" });
+    await waitFor(() => expect(screen.getByLabelText("Nome campagna")).toHaveValue(plan.name));
+    expect(screen.queryByText(/L'IA sta scrivendo l'oggetto/)).not.toBeInTheDocument();
+    expect(subject).toHaveValue("Scritto a mano");
+    const drafts = invoke.mock.calls.filter(([command]) => command === "save_email_draft");
+    expect(JSON.stringify(drafts)).not.toContain("Riscritta");
+    await userEvent.click(screen.getByRole("tab", { name: /Invia/ }));
+    expect(await screen.findByText("Parrocchie")).toBeVisible();
+  });
+
+  it("drops a late AI answer once the draft is thrown away", async () => {
+    backend();
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    vi.mocked(open).mockResolvedValue("proposta.docx" as never);
+    const original = invoke.getMockImplementation();
+    const answer = pending<typeof plan>();
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "extract_email_document") {
+        return { name: "proposta.docx", kind: "layout", content: "<h1>Proposta</h1>" };
+      }
+      if (command === "plan_email_campaign") return answer.promise;
+      return original?.(command, args);
+    });
+    render(<EmailPage active onContactsChanged={vi.fn()} />);
+    await userEvent.type(await screen.findByLabelText("A chi la mandi"), "parrocchie");
+    await userEvent.click(await screen.findByRole("button", { name: "Carica proposta" }));
+    await screen.findByText("Proposta");
+    await userEvent.click(screen.getByRole("button", { name: "Prepara l'email" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Elimina bozza" }));
+    expect(await screen.findByLabelText("A chi la mandi")).toBeVisible();
+    answer.resolve(plan);
+    await answer.promise;
+    expect(screen.queryByLabelText("Nome campagna")).not.toBeInTheDocument();
+  });
+
+  it("puts several lists and the database together from the first screen", async () => {
+    backend();
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    vi.mocked(open).mockResolvedValue(["a.csv"] as never);
+    const original = invoke.getMockImplementation();
+    const first = { id: "l1", name: "a.csv", skipRecent: true };
+    const both = { id: "l2", name: "a.csv + b.csv", skipRecent: true };
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "load_email_recipients") return args?.base ? both : first;
+      if (command === "plan_email_campaign") {
+        return { ...plan, audience: { ...plan.audience, list: both, combine: true } };
+      }
+      return original?.(command, args);
+    });
+    render(<EmailPage active onContactsChanged={vi.fn()} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Carica elenco" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Aggiungi elenco" }));
+    expect(await screen.findByText("a.csv + b.csv")).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith("load_email_recipients", {
+      paths: ["a.csv"],
+      base: first,
+    });
+    await prepare();
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "plan_email_campaign",
+        expect.objectContaining({ recipients: both, combine: true }),
+      ),
+    );
+    await userEvent.click(await screen.findByRole("tab", { name: /Invia/ }));
+    expect(await screen.findByText("Parrocchie")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Aggiungi elenco" })).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Togli elenco" }));
+    expect(screen.getByText("Parrocchie")).toBeVisible();
+  });
+
+  it("explains the score when hovering the badge", async () => {
+    backend({ findings: [finding] });
+    render(<EmailPage active onContactsChanged={() => undefined} />);
+    await prepare();
+    await userEvent.hover(await screen.findByRole("button", { name: /Voto Nightmail/ }));
+    expect(await screen.findByText("92 su 100: ecco cosa toglie punti")).toBeVisible();
+    expect(screen.getByText("Parole da spam. Togli «gratis»")).toBeVisible();
+  });
+
+  it("splits lost points between the email and the sender", () => {
+    const check: ContentCheck = {
+      score: 89,
+      grade: "B",
+      categories: [
+        { id: "content", label: "Contenuto", score: 80, weight: 25 },
+        { id: "reputation", label: "Reputazione", score: 40, weight: 10 },
+        { id: "size", label: "Peso", score: 100, weight: 65 },
+      ],
+      findings: [finding],
+    };
+    const { rows, fromText, elsewhere } = scoreReasons(check);
+    expect(rows.map((row) => row.id)).toEqual(["reputation", "content", "size"]);
+    expect(fromText).toBeCloseTo(5);
+    expect(elsewhere).toBeCloseTo(6);
+    expect(rows[1].reasons).toEqual([{ title: finding.title, fix: finding.fix }]);
   });
 
   it("keeps a DOCX layout and sends it to an uploaded list", async () => {
@@ -233,7 +365,7 @@ describe("EmailPage", () => {
       }),
     );
     await userEvent.click(await screen.findByRole("button", { name: "Togli elenco" }));
-    expect(screen.getByText("Parrocchie")).toBeVisible();
+    expect(screen.getByText("Nessun destinatario scelto.")).toBeVisible();
   });
 
   beforeEach(() => {
@@ -254,7 +386,9 @@ describe("EmailPage", () => {
     backend();
     render(<EmailPage active onContactsChanged={() => undefined} />);
     await prepare();
-    expect(await screen.findByRole("img", { name: "Voto Nightmail A, 92 su 100" })).toBeVisible();
+    expect(
+      await screen.findByRole("button", { name: "Voto Nightmail A, 92 su 100" }),
+    ).toBeVisible();
   });
 
   it("renames the campaign from the header", async () => {
@@ -294,14 +428,14 @@ describe("EmailPage", () => {
     render(<EmailPage active onContactsChanged={() => undefined} />);
     await prepare();
     expect(await screen.findByText("Manca il mittente: scegli chi firma le email.")).toBeVisible();
-    expect(screen.getByRole("img", { name: "Voto non disponibile" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Voto non disponibile" })).toBeVisible();
   });
 
   it("has no improve-everything shortcut but keeps the AI edit bar", async () => {
     backend({ findings: [{ ...finding, severity: "warning", fixable: true }] });
     render(<EmailPage active onContactsChanged={() => undefined} />);
     await prepare();
-    await screen.findByRole("img", { name: /Voto Nightmail/ });
+    await screen.findByRole("button", { name: /Voto Nightmail/ });
     expect(screen.queryByRole("button", { name: /Sistema con/ })).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Vista")).not.toBeInTheDocument();
     expect(screen.getByRole("radiogroup", { name: "Programma" })).toBeVisible();
@@ -522,7 +656,7 @@ describe("EmailPage", () => {
     backend();
     render(<EmailPage active onContactsChanged={() => undefined} />);
     await prepare();
-    await screen.findByRole("img", { name: /Voto Nightmail/ });
+    await screen.findByRole("button", { name: /Voto Nightmail/ });
     const screens = screen.getByRole("radiogroup", { name: "Schermo" });
     expect(within(screens).getByRole("radio", { name: "Computer" })).toBeVisible();
     expect(within(screens).getByRole("radio", { name: "Telefono" })).toBeVisible();
@@ -547,7 +681,7 @@ describe("EmailPage", () => {
     backend();
     const { rerender } = render(<EmailPage active onContactsChanged={() => undefined} />);
     await prepare();
-    await screen.findByRole("img", { name: /Voto Nightmail/ });
+    await screen.findByRole("button", { name: /Voto Nightmail/ });
     rerender(<EmailPage active={false} onContactsChanged={() => undefined} />);
     rerender(<EmailPage active onContactsChanged={() => undefined} />);
     expect(screen.getByLabelText("Nome campagna")).toHaveValue(plan.name);
@@ -560,7 +694,7 @@ describe("EmailPage", () => {
     backend();
     const first = render(<EmailPage active onContactsChanged={() => undefined} />);
     await prepare();
-    await screen.findByRole("img", { name: /Voto Nightmail/ });
+    await screen.findByRole("button", { name: /Voto Nightmail/ });
     first.unmount();
     render(<EmailPage active onContactsChanged={() => undefined} />);
     expect(await screen.findByLabelText("Nome campagna")).toHaveValue(plan.name);

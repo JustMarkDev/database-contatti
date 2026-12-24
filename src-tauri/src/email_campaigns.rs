@@ -88,6 +88,14 @@ pub(crate) struct CampaignAudience {
     pub(crate) groups: Vec<AudienceGroup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) list: Option<RecipientList>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) combine: bool,
+}
+
+impl CampaignAudience {
+    fn uses_database(&self) -> bool {
+        self.list.is_none() || self.combine && self.groups.iter().any(AudienceGroup::has_filters)
+    }
 }
 
 pub(crate) fn model_timeout(effort: Option<&str>) -> Duration {
@@ -256,7 +264,7 @@ pub(crate) fn preview_audience(
 ) -> Result<AudiencePreview, String> {
     ensure_send_log(db)?;
     if let Some(list) = &audience.list {
-        let emails = crate::email_recipients::recipient_emails(db, list)?;
+        let emails = audience_emails(db, audience)?;
         let counts = crate::email_recipients::recipient_counts(db, list)?;
         return Ok(AudiencePreview {
             total: emails.len(),
@@ -317,10 +325,32 @@ pub(crate) fn audience_emails(
     db: &Connection,
     audience: &CampaignAudience,
 ) -> Result<Vec<String>, String> {
-    ensure_send_log(db)?;
-    if let Some(list) = &audience.list {
-        return crate::email_recipients::recipient_emails(db, list);
+    let (mut uploaded, database) = audience_sources(db, audience)?;
+    uploaded.extend(database);
+    Ok(uploaded)
+}
+
+fn audience_sources(
+    db: &Connection,
+    audience: &CampaignAudience,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let uploaded = match &audience.list {
+        Some(list) => crate::email_recipients::recipient_emails(db, list)?,
+        None => Vec::new(),
+    };
+    if !audience.uses_database() {
+        return Ok((uploaded, Vec::new()));
     }
+    let known: std::collections::HashSet<&str> = uploaded.iter().map(String::as_str).collect();
+    let database = database_emails(db, audience)?
+        .into_iter()
+        .filter(|email| !known.contains(email.as_str()))
+        .collect();
+    Ok((uploaded, database))
+}
+
+fn database_emails(db: &Connection, audience: &CampaignAudience) -> Result<Vec<String>, String> {
+    ensure_send_log(db)?;
     let (where_sql, values) = audience_where(audience);
     let mut statement = db
         .prepare(&format!(
@@ -1156,7 +1186,7 @@ pub(crate) fn parse_campaign_plan(
     CampaignPlan {
         audience: CampaignAudience {
             groups: parse_audience_groups(answer, taxonomy),
-            list: None,
+            ..CampaignAudience::default()
         },
         name: text(answer, "name", request, 120),
         subject: text(answer, "subject", "", 200),
@@ -1170,15 +1200,19 @@ pub(crate) fn parse_campaign_plan(
 }
 
 const PLANNER_SYSTEM: &str = "Prepari campagne email per un database di contatti di enti italiani. \
-La richiesta arriva da una persona non tecnica. Rispondi solo con un oggetto JSON valido, senza commenti.";
+La richiesta arriva da una persona non tecnica. Rispondi solo con un oggetto JSON valido, senza commenti. \
+Ragiona il minimo indispensabile: decidi subito, non scrivere bozze nel ragionamento e non \
+ricontrollare le regole una per una; scrivi direttamente la risposta finale.";
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn plan_email_campaign(
     app: tauri::AppHandle,
     request: String,
     message: Option<String>,
     keep_layout: Option<bool>,
     recipients: Option<RecipientList>,
+    combine: Option<bool>,
     ai_model: Option<String>,
     ai_effort: Option<String>,
 ) -> Result<CampaignPlan, String> {
@@ -1213,6 +1247,7 @@ pub(crate) async fn plan_email_campaign(
             message: message.as_deref(),
             keep_layout: keep_layout.unwrap_or(false),
             recipients,
+            combine: combine.unwrap_or(false),
         },
         ai_model.as_deref().unwrap_or(""),
         ai_effort.as_deref(),
@@ -1278,7 +1313,11 @@ pub(crate) async fn change_audience(
         .iter()
         .map(|(category, subcategories)| format!("- {category}: {}\n", subcategories.join(", ")))
         .collect();
-    let filters = serde_json::to_string(current).map_err(|error| error.to_string())?;
+    let filters = serde_json::to_string(&CampaignAudience {
+        groups: current.groups.clone(),
+        ..CampaignAudience::default()
+    })
+    .map_err(|error| error.to_string())?;
     let prompt = format!(
         "Stai modificando i destinatari di una campagna email già impostata. Non riscrivere \
          l'email.\nFiltri attuali: {filters}\nDescrizione attuale: {summary}\nNuova richiesta: \
@@ -1357,7 +1396,8 @@ pub(crate) fn parse_audience_change(
     }
     CampaignAudience {
         groups: parsed,
-        list: None,
+        list: current.list.clone(),
+        combine: current.list.is_some(),
     }
 }
 
@@ -1398,12 +1438,16 @@ fn audience_description(audience: &CampaignAudience) -> String {
         .iter()
         .filter(|group| group.has_filters())
         .collect();
-    if groups.is_empty() {
-        return "Tutti i contatti".to_owned();
+    let uploaded = audience
+        .list
+        .as_ref()
+        .map(|list| format!("Elenco caricato: {}", list.name));
+    if groups.is_empty() || !audience.uses_database() {
+        return uploaded.unwrap_or_else(|| "Tutti i contatti".to_owned());
     }
-    groups
-        .iter()
-        .map(|group| group_description(group))
+    uploaded
+        .into_iter()
+        .chain(groups.iter().map(|group| group_description(group)))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -1413,6 +1457,13 @@ pub(crate) struct PlanInput<'a> {
     message: Option<&'a str>,
     keep_layout: bool,
     recipients: Option<RecipientList>,
+    combine: bool,
+}
+
+impl PlanInput<'_> {
+    fn needs_filters(&self) -> bool {
+        self.recipients.is_none() || self.combine
+    }
 }
 
 fn finish_plan(plan: &mut CampaignPlan, input: PlanInput<'_>) {
@@ -1422,11 +1473,16 @@ fn finish_plan(plan: &mut CampaignPlan, input: PlanInput<'_>) {
         plan.html = message.to_owned();
     }
     if let Some(list) = input.recipients {
-        plan.summary = format!("Elenco caricato: {}", list.name);
         plan.audience = CampaignAudience {
-            groups: vec![AudienceGroup::default()],
+            groups: if input.combine {
+                std::mem::take(&mut plan.audience.groups)
+            } else {
+                vec![AudienceGroup::default()]
+            },
             list: Some(list),
+            combine: input.combine,
         };
+        plan.summary = audience_description(&plan.audience);
     }
 }
 
@@ -1441,59 +1497,48 @@ fn readable_text(html: &str) -> String {
         .collect()
 }
 
-const LAYOUT_TEXT_CHARS: usize = 12_000;
+const LAYOUT_TEXT_CHARS: usize = 4_000;
 
-fn plan_prompt(
-    taxonomy: &crate::lead_ai::Taxonomy,
-    signature: &str,
-    input: &PlanInput<'_>,
-) -> String {
-    let kept = input.message.filter(|_| input.keep_layout);
-    let writing = match (kept, input.message) {
-        (Some(message), _) => format!(
+fn audience_prompt(taxonomy: &crate::lead_ai::Taxonomy, request: &str) -> String {
+    format!(
+        "{filters}\nRispondi solo con {{{PLAN_GROUPS}\"summary\": \"una frase che spiega a chi andrà\"}}. \
+         Non scrivere l'email: servono solo i filtri.\n\nRichiesta: {request}",
+        filters = filter_guide(taxonomy),
+    )
+}
+
+const FIELDS: &str = "\"name\": \"nome breve della campagna\", \"subject\": \"oggetto\", \
+    \"previewText\": \"una frase che compare accanto all'oggetto nella casella, diversa dall'inizio del testo\"";
+
+fn writing_prompt(signature: &str, input: &PlanInput<'_>) -> String {
+    match (input.message, input.keep_layout) {
+        (Some(message), true) => format!(
             "L'email è già scritta e impaginata e verrà inviata così com'è: non riscriverla e non \
              restituirla. Leggi il suo testo, qui sotto tra le righe ---, solo per scrivere nome, \
-             oggetto breve e concreto e frase di anteprima, senza inventare fatti.\n---\n{}\n---",
+             oggetto breve e concreto e frase di anteprima, senza inventare fatti. È un compito \
+             semplice: rispondi subito.\nRispondi solo con {{{FIELDS}}}.\n---\n{}\n---",
             readable_text(message)
         ),
-        (None, Some(message)) => format!(
-            "Il messaggio da mandare è già scritto, qui sotto tra le righe ---. Non riscriverlo: \
+        (Some(message), false) => format!(
+            "{BLOCK_GUIDE}\n{DESIGN_GUIDE}\n\
+             Il messaggio da mandare è già scritto, qui sotto tra le righe ---. Non riscriverlo: \
              tieni parole, tono, link e firma così come sono e correggi solo refusi evidenti. \
              Tieni tutte le immagini <img src=\"cid:…\">, con lo stesso src e nello stesso ordine \
-             rispetto al testo. Impaginalo in block HTML seguendo la guida di design qui sotto: \
+             rispetto al testo. Impaginalo in block HTML seguendo la guida di design: \
              puoi aggiungere titoli, sezioni colorate, colonne e un pulsante per il link principale. \
              Se è già HTML, portalo nel vocabolario ammesso. Se manca l'oggetto, scrivine uno breve \
-             e concreto.\n{design}\n---\n{message}\n---",
-            design = DESIGN_GUIDE
+             e concreto.\nRispondi solo con {{{FIELDS}, \"html\": \"block HTML\"}}.\n---\n{message}\n---"
         ),
-        (None, None) => format!(
-            "Poi scrivi una prima bozza in italiano, cortese e breve, firmata «{signature}», \
-             seguendo la guida di design qui sotto. Niente immagini e niente link inventati: se la \
+        (None, _) => format!(
+            "{BLOCK_GUIDE}\n{DESIGN_GUIDE}\n\
+             Scrivi una prima bozza in italiano, cortese e breve, firmata «{signature}», \
+             seguendo la guida di design. Niente immagini e niente link inventati: se la \
              richiesta dà un link, usalo per il pulsante. Se la richiesta non dice cosa comunicare, \
-             scrivi una presentazione generica che l'utente completerà.\n{design}",
-            design = DESIGN_GUIDE
+             scrivi una presentazione generica che l'utente completerà.\n\
+             Rispondi solo con {{{FIELDS}, \"html\": \"block HTML\"}}.\n\nRichiesta: {request}",
+            request = input.request,
         ),
-    };
-    let (filters, groups) = if input.recipients.is_some() {
-        (
-            "I destinatari sono già stati scelti: non occuparti dei filtri.".to_owned(),
-            "",
-        )
-    } else {
-        (filter_guide(taxonomy), PLAN_GROUPS)
-    };
-    let (guide, html) = if kept.is_some() {
-        ("", "")
-    } else {
-        (BLOCK_GUIDE, "\"html\": \"block HTML\", ")
-    };
-    format!(
-        "Richiesta: {request}\n\n{filters} {writing}\n{guide}\nRispondi {{{groups}\"name\": \"nome breve \
-         della campagna\", \"subject\": \"oggetto\", \"previewText\": \"una frase che compare \
-         accanto all'oggetto nella casella, diversa dall'inizio del testo\", {html}\"summary\": \
-         \"una frase che spiega a chi andrà\"}}.",
-        request = input.request,
-    )
+    }
 }
 
 const PLAN_GROUPS: &str = "\"groups\": [{\"category\": {\"include\": [], \"exclude\": []}, \
@@ -1534,11 +1579,32 @@ pub(crate) async fn plan_campaign(
     model: &str,
     effort: Option<&str>,
 ) -> Result<CampaignPlan, String> {
-    let prompt = plan_prompt(taxonomy, signature, &input);
     let provider = OpenCodeProvider::new(model, effort, model_timeout(effort))
         .map_err(|error| format!("IA non disponibile: {error}"))?;
+    let filters = async {
+        if input.needs_filters() {
+            ask_planner(&provider, audience_prompt(taxonomy, input.request), effort).await
+        } else {
+            Ok(json!({}))
+        }
+    };
+    let writing = ask_planner(&provider, writing_prompt(signature, &input), effort);
+    let (filters, mut answer) = tokio::try_join!(filters, writing)?;
+    for key in ["groups", "summary"] {
+        answer[key] = filters[key].clone();
+    }
+    let mut plan = parse_campaign_plan(&answer, taxonomy, input.request);
+    finish_plan(&mut plan, input);
+    Ok(plan)
+}
+
+async fn ask_planner(
+    provider: &OpenCodeProvider,
+    prompt: String,
+    effort: Option<&str>,
+) -> Result<Value, String> {
     let answer = complete_with_retry_detailed(
-        &provider,
+        provider,
         InferenceRequest {
             system_prompt: PLANNER_SYSTEM.to_owned(),
             user_prompt: prompt,
@@ -1547,9 +1613,7 @@ pub(crate) async fn plan_campaign(
     )
     .await
     .map_err(|error| ai_error(error, effort))?;
-    let mut plan = parse_campaign_plan(&json_answer(&answer)?, taxonomy, input.request);
-    finish_plan(&mut plan, input);
-    Ok(plan)
+    json_answer(&answer)
 }
 
 fn json_answer(answer: &str) -> Result<Value, String> {
@@ -1559,8 +1623,10 @@ fn json_answer(answer: &str) -> Result<Value, String> {
     let end = answer
         .rfind('}')
         .ok_or("L'IA non ha risposto come previsto.")?;
-    serde_json::from_str(&answer[start..=end])
-        .map_err(|_| "L'IA ha risposto in modo non valido: riprova.".to_owned())
+    answer
+        .get(start..=end)
+        .and_then(|json| serde_json::from_str(json).ok())
+        .ok_or_else(|| "L'IA ha risposto in modo non valido: riprova.".to_owned())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1611,11 +1677,34 @@ pub(crate) struct RevisionContext {
     campaign: Option<Value>,
 }
 
-pub(crate) fn parse_revision(answer: &Value, input: &RevisionInput) -> Revision {
-    Revision {
+fn apply_edits(html: &str, edits: &[Value]) -> Option<String> {
+    let mut html = html.to_owned();
+    for edit in edits {
+        let find = edit["find"].as_str().filter(|find| !find.is_empty())?;
+        let replace = edit["replace"].as_str()?;
+        if html.matches(find).count() != 1 {
+            return None;
+        }
+        html = html.replacen(find, replace, 1);
+    }
+    Some(html)
+}
+
+pub(crate) fn parse_revision(answer: &Value, input: &RevisionInput) -> Option<Revision> {
+    let edited = match answer["edits"].as_array() {
+        Some(edits)
+            if answer["html"]
+                .as_str()
+                .is_none_or(|html| html.trim().is_empty()) =>
+        {
+            apply_edits(&without_note(&input.html), edits)?
+        }
+        _ => input.html.clone(),
+    };
+    Some(Revision {
         subject: text(answer, "subject", &input.subject, 200),
         preview_text: text(answer, "previewText", &input.preview_text, 150),
-        html: text(answer, "html", &input.html, 200_000),
+        html: text(answer, "html", &edited, 200_000),
         changes: answer["changes"]
             .as_array()
             .into_iter()
@@ -1625,7 +1714,7 @@ pub(crate) fn parse_revision(answer: &Value, input: &RevisionInput) -> Revision 
             .take(6)
             .map(|change| change.chars().take(200).collect())
             .collect(),
-    }
+    })
 }
 
 pub(crate) fn revision_changed(input: &RevisionInput, revision: &Revision) -> bool {
@@ -1853,20 +1942,32 @@ pub(crate) fn revision_prompt(input: &RevisionInput, context: &RevisionContext) 
              sempre abbastanza testo.\n{DESIGN_GUIDE}"
         )
     } else {
-        "Correggi l'email di conseguenza cambiando solo quello che serve. Parti dall'HTML attuale: \
+        "Correggi l'email cambiando solo quello che serve. Parti dall'HTML attuale: \
          struttura, colori, dimensioni, immagini e parti non coinvolte restano identici, non \
          riscriverla da capo. Mantieni il senso, il tono cortese, la firma e la lingua italiana. Non inventare fatti, date, prezzi o link. Non \
          aggiungere segnaposto {{...}}. Niente maiuscole gridate, niente punti esclamativi \
          multipli. Le immagini da sole non bastano: serve sempre abbastanza testo."
             .to_owned()
     };
+    let guide = context.guide.as_deref().unwrap_or(BLOCK_GUIDE);
+    let answer = if input.polish {
+        "Rispondi solo con un oggetto JSON valido: {\"subject\": \"oggetto\", \"previewText\": \
+         \"frase di anteprima\", \"html\": \"block HTML completo\", \"changes\": [\"cosa hai cambiato, \
+         in una frase semplice per una persona non tecnica\"]}."
+    } else {
+        "Rispondi solo con un oggetto JSON valido: {\"edits\": [{\"find\": \"pezzo dell'HTML attuale\", \
+         \"replace\": \"HTML che lo sostituisce\"}], \"changes\": [\"cosa hai cambiato, in una frase \
+         semplice per una persona non tecnica\"]}. Ogni find è copiato carattere per carattere \
+         dall'HTML attuale, compare una sola volta ed è il più corto possibile; replace vuoto \
+         toglie quel pezzo. Non riportare le parti che restano uguali. Aggiungi \"subject\" o \
+         \"previewText\" solo se cambiano. Solo se cambi più di metà dell'email usa \"html\" con il \
+         block HTML completo al posto di \"edits\"."
+    };
     format!(
-        "Email attuale.\nOggetto: {subject}\nFrase di anteprima: {preview}\nDestinatari: {audience}\nHTML:\n{html}\n\n{images}\n\n{tasks}\n\
-         {context}\n{goal}\n{guide}\nRispondi solo con un oggetto JSON valido: {{\"subject\": \"oggetto\", \
-         \"previewText\": \"frase di anteprima\", \"html\": \"block HTML completo\", \"changes\": [\"cosa \
-         hai cambiato, in una frase semplice per una persona non tecnica\"]}}. Se un problema è fuori dal \
-         messaggio, non inserirlo nei cambi: l'HTML deve restare block HTML di Nightmail, senza <html>, \
-         <head> o <body>.",
+        "{guide}\n{goal}\n{answer} Se un problema è fuori dal messaggio, non inserirlo nei cambi: \
+         l'HTML deve restare block HTML di Nightmail, senza <html>, <head> o <body>.\n\n\
+         Email attuale.\nOggetto: {subject}\nFrase di anteprima: {preview}\nDestinatari: {audience}\n\
+         HTML:\n{html}\n\n{images}\n\n{context}\n{tasks}",
         subject = input.subject,
         preview = input.preview_text,
         audience = if input.audience.trim().is_empty() {
@@ -1876,8 +1977,29 @@ pub(crate) fn revision_prompt(input: &RevisionInput, context: &RevisionContext) 
         },
         html = without_note(&input.html),
         context = context_prompt(context),
-        guide = context.guide.as_deref().unwrap_or(BLOCK_GUIDE),
     )
+}
+
+fn asks_about_score(instruction: &str) -> bool {
+    let instruction = instruction.to_lowercase();
+    ["voto", "punteggio", "spam", "nightmail", "score"]
+        .iter()
+        .any(|word| instruction.contains(word))
+}
+
+async fn score_context(nightmail: &Nightmail, campaign_id: &str) -> RevisionContext {
+    RevisionContext {
+        check: nightmail
+            .call(
+                reqwest::Method::POST,
+                "/v1/emails/check",
+                Some(&json!({ "campaignId": campaign_id })),
+                false,
+            )
+            .await
+            .ok(),
+        ..RevisionContext::default()
+    }
 }
 
 pub(crate) async fn revision_context(
@@ -1942,52 +2064,57 @@ pub(crate) async fn revise_email_campaign(
         model_timeout(ai_effort.as_deref()),
     )
     .map_err(|error| format!("IA non disponibile: {error}"))?;
-    let context = match client(&app).await {
-        Ok((nightmail, _)) => revision_context(&nightmail, input.campaign_id.as_deref()).await,
-        Err(_) => RevisionContext::default(),
-    };
-    let prompt = revision_prompt(&input, &context);
-    let answer = complete_with_retry_detailed(
-        &provider,
-        InferenceRequest {
-            system_prompt: PLANNER_SYSTEM.to_owned(),
-            user_prompt: prompt.clone(),
-        },
-        2,
-    )
-    .await
-    .map_err(|error| ai_error(error, ai_effort.as_deref()))?;
-    let mut revision = parse_revision(&json_answer(&answer)?, &input);
-    if !revision_changed(&input, &revision) {
-        let push = if input.polish {
-            "riscrivi davvero il contenuto, cambiando struttura e frasi"
-        } else {
-            "applica davvero la modifica chiesta, lasciando invariato tutto il resto"
-        };
-        let retry = format!(
-            "{prompt}\n\nLa tua risposta precedente era identica all'email attuale. Non è accettabile: \
-             {push}, e restituisci un HTML diverso dall'originale."
-        );
-        let answer = complete_with_retry_detailed(
-            &provider,
-            InferenceRequest {
-                system_prompt: PLANNER_SYSTEM.to_owned(),
-                user_prompt: retry,
-            },
-            2,
-        )
-        .await
-        .map_err(|error| ai_error(error, ai_effort.as_deref()))?;
-        revision = parse_revision(&json_answer(&answer)?, &input);
-        if !revision_changed(&input, &revision) {
-            return Err(
-                "L'IA non ha proposto modifiche. Scegli un altro modello in Impostazioni o scrivi \
-                 cosa vuoi cambiare."
-                    .to_owned(),
-            );
+    let campaign_id = input.campaign_id.as_deref();
+    let context = if input.polish {
+        match client(&app).await {
+            Ok((nightmail, _)) => revision_context(&nightmail, campaign_id).await,
+            Err(_) => RevisionContext::default(),
         }
-    }
-    Ok(revision)
+    } else {
+        match campaign_id.filter(|_| asks_about_score(&input.instruction)) {
+            Some(id) => match client(&app).await {
+                Ok((nightmail, _)) => score_context(&nightmail, id).await,
+                Err(_) => RevisionContext::default(),
+            },
+            None => RevisionContext::default(),
+        }
+    };
+    revise(&provider, &input, &context, ai_effort.as_deref()).await
+}
+
+async fn revise(
+    provider: &OpenCodeProvider,
+    input: &RevisionInput,
+    context: &RevisionContext,
+    effort: Option<&str>,
+) -> Result<Revision, String> {
+    let prompt = revision_prompt(input, context);
+    let first = parse_revision(&ask_planner(provider, prompt.clone(), effort).await?, input);
+    let push = match &first {
+        Some(revision) if revision_changed(input, revision) => {
+            return Ok(revision.clone());
+        }
+        None => {
+            "uno dei pezzi in \"find\" non compare una sola volta nell'HTML attuale. Rispondi di \
+             nuovo senza \"edits\", con \"html\" che contiene il block HTML completo già modificato"
+        }
+        Some(_) if input.polish => {
+            "era identica all'email attuale. Non è accettabile: riscrivi davvero il contenuto, \
+             cambiando struttura e frasi, e restituisci un HTML diverso dall'originale"
+        }
+        Some(_) => {
+            "era identica all'email attuale. Non è accettabile: applica davvero la modifica \
+             chiesta, lasciando invariato tutto il resto"
+        }
+    };
+    let retry = format!("{prompt}\n\nProblema della tua risposta precedente: {push}.");
+    parse_revision(&ask_planner(provider, retry, effort).await?, input)
+        .filter(|revision| revision_changed(input, revision))
+        .ok_or_else(|| {
+            "L'IA non ha proposto modifiche. Scegli un altro modello in Impostazioni o scrivi \
+             cosa vuoi cambiare."
+                .to_owned()
+        })
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -2794,6 +2921,7 @@ pub(crate) struct CheckCategory {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CheckFinding {
     rule_id: String,
+    category: String,
     severity: String,
     title: String,
     fix: String,
@@ -2936,6 +3064,7 @@ pub(crate) fn content_check(value: &Value) -> Option<ContentCheck> {
                 fixable: fix_in == "message" && !NOT_IN_TEXT.contains(&rule_id) && !meta_only,
                 hint: hint.trim().to_owned(),
                 rule_id: rule_id.to_owned(),
+                category: finding["category"].as_str().unwrap_or_default().to_owned(),
                 severity: finding["severity"].as_str().unwrap_or("info").to_owned(),
                 title,
                 fix,
@@ -3278,15 +3407,21 @@ pub(crate) async fn attach_email_audience(
         return Err(problem);
     }
     let handle = app.clone();
-    let evidence = if audience.list.is_some() {
-        UPLOAD_EVIDENCE
-    } else {
-        CONSENT_EVIDENCE
-    };
-    let emails =
-        crate::database::blocking(move || audience_emails(&*open_db(&handle)?, &audience)).await?;
+    let (mut emails, database) =
+        crate::database::blocking(move || audience_sources(&*open_db(&handle)?, &audience)).await?;
+    let uploaded = emails.len();
+    emails.extend(database);
     let (emails, held_back) = warmup_share(emails, &sender);
-    let mut summary = attach_audience(&nightmail, &campaign_id, &emails, evidence).await?;
+    let (from_list, from_database) = emails.split_at(uploaded.min(emails.len()));
+    let mut summary = attach_audience(
+        &nightmail,
+        &campaign_id,
+        &[
+            (from_list, UPLOAD_EVIDENCE),
+            (from_database, CONSENT_EVIDENCE),
+        ],
+    )
+    .await?;
     summary.held_back = (held_back > 0).then_some(held_back as i64);
     let handle = app.clone();
     let id = campaign_id.clone();
@@ -3365,10 +3500,9 @@ pub(crate) fn forget_attached(db: &Connection, campaign_id: &str) -> Result<(), 
 pub(crate) async fn attach_audience(
     nightmail: &Nightmail,
     campaign_id: &str,
-    emails: &[String],
-    evidence: &str,
+    sources: &[(&[String], &str)],
 ) -> Result<CampaignSummary, String> {
-    if emails.is_empty() {
+    if sources.iter().all(|(emails, _)| emails.is_empty()) {
         return Err("Nessun contatto corrisponde a questi filtri.".to_owned());
     }
     let (current, _) = editable_campaign(nightmail, campaign_id).await?;
@@ -3384,7 +3518,9 @@ pub(crate) async fn attach_audience(
         .as_str()
         .ok_or("Nightmail non ha restituito la lista.")?
         .to_owned();
-    import_emails(nightmail, &list_id, emails, evidence).await?;
+    for (emails, evidence) in sources {
+        import_emails(nightmail, &list_id, emails, evidence).await?;
+    }
     let (current, revision) = editable_campaign(nightmail, campaign_id).await?;
     let mut draft = current["draft"].clone();
     draft["audience"] = json!({ "listId": list_id });
@@ -4020,20 +4156,25 @@ mod live_tests {
             "voglio mandare email a tutte le proloco italiane tranne il sud e isole".to_owned()
         });
         let model = std::env::var("CAMPAIGN_MODEL").unwrap_or_default();
+        let effort = std::env::var("CAMPAIGN_EFFORT").ok();
+        let message = std::env::var("CAMPAIGN_MESSAGE").ok();
+        let started = std::time::Instant::now();
         let plan = plan_campaign(
             &taxonomy,
             "Sergio Procopio",
             PlanInput {
                 request: &request,
-                message: None,
-                keep_layout: false,
+                message: message.as_deref(),
+                keep_layout: message.is_some(),
                 recipients: None,
+                combine: false,
             },
             &model,
-            None,
+            effort.as_deref(),
         )
         .await
         .expect("piano");
+        println!("tempo: {:.1}s", started.elapsed().as_secs_f64());
         println!("{}", serde_json::to_string_pretty(&plan).unwrap());
         let preview = preview_audience(&db, &plan.audience).unwrap();
         println!("{}", serde_json::to_string_pretty(&preview).unwrap());
@@ -4070,6 +4211,7 @@ mod live_tests {
                 message: message.as_deref(),
                 keep_layout: false,
                 recipients: None,
+                combine: false,
             },
             &model,
             None,
@@ -4119,7 +4261,8 @@ mod live_tests {
         )
         .await
         .expect("revisione");
-        let revision = parse_revision(&json_answer(&answer).expect("json"), &input);
+        let revision =
+            parse_revision(&json_answer(&answer).expect("json"), &input).expect("modifiche");
         println!("{}\n{:?}", revision.html, revision.changes);
         let result = save_draft(
             &nightmail,
@@ -4213,7 +4356,7 @@ mod live_tests {
             .await
             .expect("anteprima");
         assert!(preview["html"].as_str().unwrap().contains("Unsubscribe"));
-        let summary = attach_audience(&nightmail, &id, &emails, CONSENT_EVIDENCE)
+        let summary = attach_audience(&nightmail, &id, &[(&emails, CONSENT_EVIDENCE)])
             .await
             .expect("destinatari collegati");
         println!("{summary:#?}");
@@ -4456,8 +4599,10 @@ mod tests {
             message: Some(html),
             keep_layout: true,
             recipients: Some(list.clone()),
+            combine: false,
         };
-        let prompt = plan_prompt(&taxonomy(), "Sergio", &input);
+        assert!(!input.needs_filters());
+        let prompt = writing_prompt("Sergio", &input);
         assert!(prompt.contains("Proposta & programma Testo"), "{prompt}");
         assert!(!prompt.contains("c00000"));
         assert!(!prompt.contains(BLOCK_GUIDE));
@@ -4466,15 +4611,34 @@ mod tests {
         let mut plan = parse_campaign_plan(&answer, &taxonomy(), "x");
         finish_plan(&mut plan, input);
         assert_eq!(plan.html, html);
-        assert_eq!(plan.audience.list, Some(list));
+        assert_eq!(plan.audience.list, Some(list.clone()));
+        assert!(!plan.audience.combine);
+        assert_eq!(plan.summary, "Elenco caricato: risposte.csv");
+        let answer = json!({ "groups": [{ "subcategory": { "include": ["Pro Loco"] } }] });
+        let mut both = parse_campaign_plan(&answer, &taxonomy(), "x");
+        finish_plan(
+            &mut both,
+            PlanInput {
+                request: "Pro Loco",
+                message: Some(html),
+                keep_layout: true,
+                recipients: Some(list),
+                combine: true,
+            },
+        );
+        assert!(both.audience.combine);
+        assert_eq!(both.summary, "Elenco caricato: risposte.csv; Pro Loco");
         let draft = PlanInput {
             request: "Pro Loco del nord",
             message: None,
             keep_layout: false,
             recipients: None,
+            combine: false,
         };
-        let prompt = plan_prompt(&taxonomy(), "Sergio", &draft);
-        assert!(prompt.contains(BLOCK_GUIDE));
+        assert!(draft.needs_filters());
+        assert!(writing_prompt("Sergio", &draft).contains(BLOCK_GUIDE));
+        let prompt = audience_prompt(&taxonomy(), draft.request);
+        assert!(!prompt.contains(BLOCK_GUIDE));
         assert!(prompt.contains("\"groups\": [{\"category\": {\"include\": []"));
         assert!(prompt.contains("Pro Loco"));
     }
@@ -4499,6 +4663,7 @@ mod tests {
             plan.audience,
             CampaignAudience {
                 list: None,
+                combine: false,
                 groups: vec![AudienceGroup::default()]
             }
         );
@@ -4508,6 +4673,7 @@ mod tests {
     fn audience_change_uses_the_groups_returned_by_the_ai() {
         let current = CampaignAudience {
             list: None,
+            combine: false,
             groups: vec![AudienceGroup {
                 subcategory: Selection {
                     include: vec!["Salesiani".to_owned()],
@@ -4737,10 +4903,39 @@ mod tests {
         let revision = parse_revision(
             &json!({ "html": "<p>Nuovo</p>", "changes": ["Ho accorciato il testo", ""] }),
             &input,
-        );
+        )
+        .unwrap();
         assert_eq!(revision.subject, "Oggetto");
         assert_eq!(revision.html, "<p>Nuovo</p>");
         assert_eq!(revision.changes, vec!["Ho accorciato il testo"]);
+    }
+
+    #[test]
+    fn small_edits_touch_only_the_requested_piece() {
+        let html = "<h1 style=\"color:#c00000\">Festa</h1><p>Il 5 maggio</p><p>Ciao</p><p>Ciao</p>";
+        let input = RevisionInput {
+            subject: "Oggetto".to_owned(),
+            preview_text: String::new(),
+            html: html.to_owned(),
+            images: Vec::new(),
+            instruction: "cambia la data".to_owned(),
+            problems: Vec::new(),
+            polish: false,
+            audience: String::new(),
+            campaign_id: None,
+        };
+        let edit =
+            |find: &str, replace: &str| json!({ "edits": [{ "find": find, "replace": replace }] });
+        let revision = parse_revision(&edit("5 maggio", "6 maggio"), &input).unwrap();
+        assert_eq!(revision.html, html.replace("5 maggio", "6 maggio"));
+        assert_eq!(revision.subject, "Oggetto");
+        assert!(parse_revision(&edit("<p>Ciao</p>", ""), &input).is_none());
+        assert!(parse_revision(&edit("7 maggio", "x"), &input).is_none());
+        assert!(parse_revision(&edit("", "x"), &input).is_none());
+        let none = parse_revision(&json!({ "edits": [] }), &input).unwrap();
+        assert!(!revision_changed(&input, &none));
+        assert!(asks_about_score("Alza il voto"));
+        assert!(!asks_about_score("Più breve"));
     }
 
     #[test]
@@ -4756,14 +4951,15 @@ mod tests {
             audience: String::new(),
             campaign_id: None,
         };
-        let same = parse_revision(&json!({ "html": "<p>Vecchio</p>" }), &input);
+        let same = parse_revision(&json!({ "html": "<p>Vecchio</p>" }), &input).unwrap();
         assert!(!revision_changed(&input, &same));
-        let changed = parse_revision(&json!({ "html": "<p>Nuovo</p>" }), &input);
+        let changed = parse_revision(&json!({ "html": "<p>Nuovo</p>" }), &input).unwrap();
         assert!(revision_changed(&input, &changed));
         let subject = parse_revision(
             &json!({ "subject": "Nuovo oggetto", "html": "<p>Vecchio</p>" }),
             &input,
-        );
+        )
+        .unwrap();
         assert!(revision_changed(&input, &subject));
         let polish = RevisionInput {
             polish: true,
@@ -5235,6 +5431,7 @@ mod tests {
     fn pro_loco_group() -> CampaignAudience {
         CampaignAudience {
             list: None,
+            combine: false,
             groups: vec![AudienceGroup {
                 subcategory: Selection {
                     include: vec!["Pro Loco".to_owned()],
@@ -5281,10 +5478,43 @@ mod tests {
     }
 
     #[test]
+    fn uploaded_lists_can_be_joined_with_database_contacts() {
+        let mut db = seeded_db();
+        let database = audience_emails(&db, &pro_loco_group()).unwrap();
+        assert!(!database.is_empty());
+        let path = std::env::temp_dir().join(format!("unione-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&path, format!("nuovo@esempio.it\n{}\n", database[0])).unwrap();
+        let list =
+            crate::email_recipients::load_recipients(&mut db, std::slice::from_ref(&path), None)
+                .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let only_list = CampaignAudience {
+            list: Some(list),
+            ..pro_loco_group()
+        };
+        let uploaded = audience_emails(&db, &only_list).unwrap();
+        assert_eq!(uploaded.len(), 2);
+        let both = CampaignAudience {
+            combine: true,
+            ..only_list.clone()
+        };
+        let joined = audience_emails(&db, &both).unwrap();
+        assert_eq!(joined.len(), database.len() + 1);
+        assert_eq!(joined[..2], uploaded[..]);
+        assert_eq!(preview_audience(&db, &both).unwrap().total, joined.len());
+        let without_filters = CampaignAudience {
+            groups: vec![AudienceGroup::default()],
+            ..both
+        };
+        assert_eq!(audience_emails(&db, &without_filters).unwrap(), uploaded);
+    }
+
+    #[test]
     fn audience_groups_are_united() {
         let db = seeded_db();
         let audience = CampaignAudience {
             list: None,
+            combine: false,
             groups: vec![
                 AudienceGroup {
                     subcategory: Selection {

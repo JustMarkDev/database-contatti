@@ -148,6 +148,7 @@ export default defineConfig(() => ({
             "islandLayout.test.ts",
             "lib/windowChromeParity.test.ts",
             "components/MultiFilter.test.tsx",
+            "features/htmlLayout.test.ts",
           ],
         },
       },
@@ -155,7 +156,7 @@ export default defineConfig(() => ({
         test: {
           name: "browser",
           dir: "src",
-          include: ["components/MultiFilter.test.tsx"],
+          include: ["components/MultiFilter.test.tsx", "features/htmlLayout.test.ts"],
           browser: {
             enabled: true,
             provider: playwright(),

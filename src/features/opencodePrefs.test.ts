@@ -1,5 +1,11 @@
 import { beforeEach, expect, test } from "vite-plus/test";
-import { aiChoice, loadOpenCodePrefs, saveOpenCodePrefs, withOpenCodePrefs } from "./opencodePrefs";
+import {
+  aiChoice,
+  loadOpenCodePrefs,
+  saveOpenCodePrefs,
+  withOpenCodePrefs,
+  restoreOpenCodePrefs,
+} from "./opencodePrefs";
 
 beforeEach(() => localStorage.clear());
 
@@ -24,4 +30,14 @@ test("ignores saved preferences that are not non-empty strings", () => {
     JSON.stringify({ model: ["x"], effort: { name: "high" } }),
   );
   expect(loadOpenCodePrefs()).toEqual({ model: null, effort: null });
+});
+
+test("restores the saved effort only when the browser copy is empty", () => {
+  localStorage.clear();
+  restoreOpenCodePrefs({ model: null, effort: null });
+  expect(localStorage.getItem("opencode_prefs")).toBeNull();
+  restoreOpenCodePrefs({ model: "opencode-go/deepseek-v4.1-flash", effort: "max" });
+  expect(loadOpenCodePrefs()).toEqual({ model: "opencode-go/deepseek-v4.1-flash", effort: "max" });
+  restoreOpenCodePrefs({ model: "opencode/altro", effort: "low" });
+  expect(loadOpenCodePrefs().effort).toBe("max");
 });

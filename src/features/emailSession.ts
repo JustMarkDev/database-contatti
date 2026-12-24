@@ -37,6 +37,23 @@ export function hasAnyFilter(audience: CampaignAudience) {
   );
 }
 
+export function usesDatabase(audience: CampaignAudience) {
+  return audience.list === undefined || audience.combine === true;
+}
+
+export function withRecipientList(
+  audience: CampaignAudience,
+  list: RecipientList | null,
+): CampaignAudience {
+  if (!list) return { groups: audience.groups };
+  if (audience.list?.id === list.id) return { ...audience, list };
+  return {
+    groups: usesDatabase(audience) ? audience.groups : [emptyGroup()],
+    list,
+    combine: true,
+  };
+}
+
 export function looksPasted(message: string) {
   const text = message.trim();
   return text.length > PASTED_MESSAGE_CHARS || /<[a-z][\s\S]*>/i.test(text);
@@ -127,7 +144,8 @@ export function parseAudience(value: unknown): CampaignAudience | null {
     const groups = value.groups as AudienceGroup[];
     const audience: CampaignAudience = { groups: groups.length > 0 ? groups : [emptyGroup()] };
     if (value.list === undefined || value.list === null) return audience;
-    return isRecipientList(value.list) ? { ...audience, list: value.list } : null;
+    if (!isRecipientList(value.list)) return null;
+    return { ...audience, list: value.list, ...(value.combine === true && { combine: true }) };
   }
   const group = legacyGroup(value);
   return group ? { groups: [group] } : null;

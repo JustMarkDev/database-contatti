@@ -570,6 +570,11 @@ pub(crate) async fn sync_automation_prefs(
 }
 
 #[tauri::command]
+pub(crate) async fn get_automation_prefs(app: tauri::AppHandle) -> Result<AutomationPrefs, String> {
+    blocking(&app, load_prefs).await
+}
+
+#[tauri::command]
 pub(crate) async fn mcp_command() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     Ok(format!("\"{}\" --mcp", exe.display()))
