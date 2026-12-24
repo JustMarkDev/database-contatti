@@ -8,7 +8,7 @@ import {
 } from "../../src/features/emailSession.ts";
 import type { AudienceGroup, CampaignAudience, EmailSelection } from "../../src/types.ts";
 
-type Key = "category" | "subcategory" | "macroarea" | "regione";
+type Key = "category" | "subcategory" | "contactKind" | "macroarea" | "regione";
 type Side = "include" | "exclude";
 type Flag = "includeUnknownArea" | "excludeUnknownArea";
 
@@ -22,6 +22,7 @@ const cloneSelection = (selection: EmailSelection): EmailSelection => ({
 const cloneGroup = (group: AudienceGroup): AudienceGroup => ({
   category: cloneSelection(group.category),
   subcategory: cloneSelection(group.subcategory),
+  contactKind: cloneSelection(group.contactKind),
   macroarea: cloneSelection(group.macroarea),
   regione: cloneSelection(group.regione),
   includeUnknownArea: group.includeUnknownArea,
@@ -51,6 +52,7 @@ const setSelection = (
 ): AudienceGroup => ({
   category: key === "category" ? selection : cloneSelection(group.category),
   subcategory: key === "subcategory" ? selection : cloneSelection(group.subcategory),
+  contactKind: key === "contactKind" ? selection : cloneSelection(group.contactKind),
   macroarea: key === "macroarea" ? selection : cloneSelection(group.macroarea),
   regione: key === "regione" ? selection : cloneSelection(group.regione),
   includeUnknownArea: group.includeUnknownArea,
@@ -72,6 +74,7 @@ export const setUnknownFlag = (flag: Flag, value: boolean) => {
   const next: AudienceGroup = {
     category: cloneSelection(group.category),
     subcategory: cloneSelection(group.subcategory),
+    contactKind: cloneSelection(group.contactKind),
     macroarea: cloneSelection(group.macroarea),
     regione: cloneSelection(group.regione),
     includeUnknownArea: flag === "includeUnknownArea" ? value : group.includeUnknownArea,
@@ -98,6 +101,7 @@ const sameSelection = (left: EmailSelection, right: EmailSelection) =>
 const sameGroup = (left: AudienceGroup, right: AudienceGroup) =>
   sameSelection(left.category, right.category) &&
   sameSelection(left.subcategory, right.subcategory) &&
+  sameSelection(left.contactKind, right.contactKind) &&
   sameSelection(left.macroarea, right.macroarea) &&
   sameSelection(left.regione, right.regione) &&
   left.includeUnknownArea === right.includeUnknownArea &&
@@ -109,6 +113,7 @@ const selectionHasValues = (selection: EmailSelection) =>
 const groupHasFilterSpec = (group: AudienceGroup) => {
   if (selectionHasValues(group.category)) return true;
   if (selectionHasValues(group.subcategory)) return true;
+  if (selectionHasValues(group.contactKind)) return true;
   if (selectionHasValues(group.macroarea)) return true;
   if (selectionHasValues(group.regione)) return true;
   return group.excludeUnknownArea;
@@ -122,11 +127,12 @@ const audienceHasFilterSpec = (value: CampaignAudience) => {
 };
 
 export const audienceKeyOrderUnchanged = () =>
-  AUDIENCE_KEYS.length === 4 &&
+  AUDIENCE_KEYS.length === 5 &&
   AUDIENCE_KEYS[0] === "category" &&
   AUDIENCE_KEYS[1] === "subcategory" &&
-  AUDIENCE_KEYS[2] === "macroarea" &&
-  AUDIENCE_KEYS[3] === "regione";
+  AUDIENCE_KEYS[2] === "contactKind" &&
+  AUDIENCE_KEYS[3] === "macroarea" &&
+  AUDIENCE_KEYS[4] === "regione";
 
 export const audienceRoundTrips = () => {
   const parsed = parseAudience(audience);

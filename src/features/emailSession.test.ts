@@ -6,6 +6,7 @@ import {
   emptyAudience,
   hasAnyFilter,
   isAudience,
+  joinRequests,
   looksPasted,
   parseAudience,
   planRequest,
@@ -73,6 +74,19 @@ it("migrates a saved flat audience into one group", () => {
     includeUnknownArea: false,
   };
   expect(parseAudience(legacy)).toEqual({
-    groups: [{ ...legacy, excludeUnknownArea: false }],
+    groups: [{ ...legacy, contactKind: { include: [], exclude: [] }, excludeUnknownArea: false }],
   });
+});
+
+it("opens audiences saved before the contact kind existed", () => {
+  const { contactKind, ...older } = emptyAudience().groups[0];
+  expect(parseAudience({ groups: [older] })).toEqual({ groups: [{ ...older, contactKind }] });
+  expect(parseAudience({ groups: [{ ...older, contactKind: "personale" }] })).toBeNull();
+});
+
+it("joins the added recipients with the text still being typed", () => {
+  expect(joinRequests([], "  ")).toBe("");
+  expect(joinRequests(["contatti personali"], " parrocchie ")).toBe(
+    "contatti personali; parrocchie",
+  );
 });

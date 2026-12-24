@@ -24,8 +24,10 @@ const SAMPLE_SIZE: usize = 5;
 const SYNC_PAGE_LIMIT: usize = 200;
 const CONSENT_EVIDENCE: &str = "Indirizzi email istituzionali pubblicati dagli enti stessi su fonti pubbliche (siti ufficiali e registri della pubblica amministrazione), usati per comunicazioni professionali pertinenti alla loro attività.";
 const UPLOAD_EVIDENCE: &str = "Elenco di destinatari caricato dal mittente, che ha confermato di poter scrivere a questi indirizzi.";
+const PERSONAL_EVIDENCE: &str = "Contatti personali presenti nella rubrica del mittente, che li ha scelti come destinatari e ha confermato di poter scrivere loro.";
 const LEGACY_UNSUBSCRIBE_NOTE: &str = "Se preferisce non ricevere più nostre comunicazioni, può usare il link «Unsubscribe» qui sotto.";
 pub(crate) const MACROAREAS: [&str; 4] = ["Nord", "Centro", "Sud", "Isole"];
+const CONTACT_KINDS: [&str; 3] = ["istituzionale", "personale", "non_determinato"];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -66,6 +68,7 @@ impl Selection {
 pub(crate) struct AudienceGroup {
     pub(crate) category: Selection,
     pub(crate) subcategory: Selection,
+    pub(crate) contact_kind: Selection,
     pub(crate) macroarea: Selection,
     pub(crate) regione: Selection,
     pub(crate) include_unknown_area: bool,
@@ -76,6 +79,7 @@ impl AudienceGroup {
     fn has_filters(&self) -> bool {
         !self.category.is_empty()
             || !self.subcategory.is_empty()
+            || !self.contact_kind.is_empty()
             || !self.macroarea.is_empty()
             || !self.regione.is_empty()
             || self.exclude_unknown_area
@@ -95,6 +99,15 @@ pub(crate) struct CampaignAudience {
 impl CampaignAudience {
     fn uses_database(&self) -> bool {
         self.list.is_none() || self.combine && self.groups.iter().any(AudienceGroup::has_filters)
+    }
+
+    fn chosen(&self) -> (Option<&RecipientList>, Vec<&AudienceGroup>) {
+        let groups = self
+            .groups
+            .iter()
+            .filter(|group| self.uses_database() && group.has_filters())
+            .collect();
+        (self.list.as_ref(), groups)
     }
 }
 
@@ -171,6 +184,7 @@ fn audience_group_condition(group: &AudienceGroup) -> (String, Vec<String>) {
     let (category_sql, category_values) = filter_extra(&ListFilters {
         category: group.category.to_filter(),
         subcategory: group.subcategory.to_filter(),
+        contact_kind: group.contact_kind.to_filter(),
         ..ListFilters::default()
     });
     if !category_sql.is_empty() {
@@ -243,14 +257,19 @@ pub(crate) struct AudiencePreview {
     by_area: Vec<AreaCount>,
     sample: Vec<String>,
     recently_mailed: usize,
+    personal: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     list: Option<RecipientCounts>,
 }
 
-fn count_audience(db: &Connection, audience: &CampaignAudience) -> Result<usize, String> {
+fn count_audience(
+    db: &Connection,
+    audience: &CampaignAudience,
+    extra: &str,
+) -> Result<usize, String> {
     let (where_sql, values) = audience_where(audience);
     db.query_row(
-        &format!("SELECT COUNT(DISTINCT lower(contacts.email)) FROM contacts {where_sql}"),
+        &format!("SELECT COUNT(DISTINCT lower(contacts.email)) FROM contacts {where_sql}{extra}"),
         rusqlite::params_from_iter(values.iter()),
         |row| row.get::<_, i64>(0),
     )
@@ -264,17 +283,21 @@ pub(crate) fn preview_audience(
 ) -> Result<AudiencePreview, String> {
     ensure_send_log(db)?;
     if let Some(list) = &audience.list {
-        let emails = audience_emails(db, audience)?;
+        let (mut emails, database) = audience_sources(db, audience)?;
+        let personal = personal_among(db, &database)?.len();
+        emails.extend(database);
         let counts = crate::email_recipients::recipient_counts(db, list)?;
         return Ok(AudiencePreview {
             total: emails.len(),
             by_area: Vec::new(),
             sample: emails.into_iter().take(SAMPLE_SIZE).collect(),
             recently_mailed: counts.recent,
+            personal,
             list: Some(counts),
         });
     }
-    let total = count_audience(db, audience)?;
+    let total = count_audience(db, audience, "")?;
+    let personal = count_audience(db, audience, " AND contacts.contact_kind='personale'")?;
     let (all_sql, all_values) = audience_where_all(audience);
     let recently_mailed = db
         .query_row(
@@ -317,10 +340,12 @@ pub(crate) fn preview_audience(
         by_area,
         sample,
         recently_mailed,
+        personal,
         list: None,
     })
 }
 
+#[cfg(test)]
 pub(crate) fn audience_emails(
     db: &Connection,
     audience: &CampaignAudience,
@@ -347,6 +372,28 @@ fn audience_sources(
         .filter(|email| !known.contains(email.as_str()))
         .collect();
     Ok((uploaded, database))
+}
+
+fn personal_among(
+    db: &Connection,
+    emails: &[String],
+) -> Result<std::collections::HashSet<String>, String> {
+    if emails.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let wanted: std::collections::HashSet<&str> = emails.iter().map(String::as_str).collect();
+    let mut statement = db
+        .prepare("SELECT lower(email) FROM contacts WHERE contact_kind='personale'")
+        .map_err(|error| error.to_string())?;
+    let personal = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    Ok(personal
+        .into_iter()
+        .filter(|email| wanted.contains(email.as_str()))
+        .collect())
 }
 
 fn database_emails(db: &Connection, audience: &CampaignAudience) -> Result<Vec<String>, String> {
@@ -438,42 +485,197 @@ fn px(value: &str) -> Option<f64> {
 fn capped(value: &str, max: f64) -> Option<String> {
     let parts: Vec<String> = value
         .split_whitespace()
-        .map(|part| px(part).map(|number| format!("{}px", number.clamp(0.0, max))))
+        .map(|part| px(part).map(|number| format!("{}px", number.clamp(0.0, max).round())))
         .collect::<Option<_>>()?;
     (!parts.is_empty() && parts.len() <= 4).then(|| parts.join(" "))
 }
 
-fn border_parts(value: &str) -> Vec<(&'static str, String)> {
-    let mut parts = Vec::new();
-    for token in value.split_whitespace() {
-        let lower = token.to_ascii_lowercase();
-        if let Some(width) = px(&lower).map(|number| format!("{}px", number.clamp(0.0, 4.0))) {
-            parts.push(("width", width));
-        } else if [
-            "solid", "dashed", "dotted", "double", "none", "groove", "ridge", "inset", "outset",
-        ]
-        .contains(&lower.as_str())
-        {
-            parts.push(("style", lower));
-        } else {
-            parts.push(("color", token.to_owned()));
+const NAMED_COLORS: [(&str, &str); 24] = [
+    ("black", "#000000"),
+    ("white", "#ffffff"),
+    ("red", "#ff0000"),
+    ("green", "#008000"),
+    ("blue", "#0000ff"),
+    ("yellow", "#ffff00"),
+    ("orange", "#ffa500"),
+    ("purple", "#800080"),
+    ("gray", "#808080"),
+    ("grey", "#808080"),
+    ("silver", "#c0c0c0"),
+    ("maroon", "#800000"),
+    ("navy", "#000080"),
+    ("teal", "#008080"),
+    ("olive", "#808000"),
+    ("gold", "#ffd700"),
+    ("brown", "#a52a2a"),
+    ("pink", "#ffc0cb"),
+    ("darkred", "#8b0000"),
+    ("darkblue", "#00008b"),
+    ("darkgreen", "#006400"),
+    ("lightgray", "#d3d3d3"),
+    ("whitesmoke", "#f5f5f5"),
+    ("beige", "#f5f5dc"),
+];
+
+const BORDER_STYLES: [&str; 9] = [
+    "solid", "dashed", "dotted", "double", "none", "groove", "ridge", "inset", "outset",
+];
+
+fn css_color(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    if let Some(digits) = value.strip_prefix('#') {
+        if !digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
+            return None;
         }
+        return match digits.len() {
+            3 | 4 => Some(format!(
+                "#{}",
+                digits
+                    .chars()
+                    .take(3)
+                    .flat_map(|digit| [digit, digit])
+                    .collect::<String>()
+            )),
+            6 | 8 => Some(format!("#{}", &digits[..6])),
+            _ => None,
+        };
     }
-    parts
+    if let Some(inner) = value
+        .strip_prefix("rgba(")
+        .or_else(|| value.strip_prefix("rgb("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let number = |part: &str, scale: f64| match part.strip_suffix('%') {
+            Some(percent) => percent
+                .parse::<f64>()
+                .ok()
+                .map(|number| number / 100.0 * scale),
+            None => part.parse::<f64>().ok(),
+        };
+        let parts: Vec<&str> = inner
+            .split([',', '/', ' '])
+            .filter(|part| !part.is_empty())
+            .collect();
+        if !(3..=4).contains(&parts.len()) {
+            return None;
+        }
+        let alpha = match parts.get(3) {
+            Some(alpha) => number(alpha, 1.0)?.clamp(0.0, 1.0),
+            None => 1.0,
+        };
+        if alpha == 0.0 {
+            return None;
+        }
+        let mut color = String::from("#");
+        for part in &parts[..3] {
+            let channel = number(part, 255.0)?.clamp(0.0, 255.0);
+            let shown = (channel * alpha + 255.0 * (1.0 - alpha)).round() as u8;
+            color.push_str(&format!("{shown:02x}"));
+        }
+        return Some(color);
+    }
+    NAMED_COLORS
+        .iter()
+        .find(|(name, _)| *name == value)
+        .map(|(_, color)| (*color).to_owned())
 }
 
-fn safe_declarations(property: &str, value: &str) -> Vec<(String, String)> {
+fn css_tokens(value: &str) -> Vec<String> {
+    let mut tokens = vec![String::new()];
+    let mut depth = 0_usize;
+    for letter in value.chars() {
+        match letter {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if letter.is_whitespace() && depth == 0 {
+            tokens.push(String::new());
+        } else if let Some(token) = tokens.last_mut() {
+            token.push(letter);
+        }
+    }
+    tokens.retain(|token| !token.is_empty());
+    tokens
+}
+
+fn font_length(value: &str, font_size: f64) -> Option<f64> {
+    let value = value.trim();
+    let number = match value.strip_suffix("em") {
+        Some(em) => em.trim().parse::<f64>().ok()? * font_size,
+        None => px(value)?,
+    };
+    number.is_finite().then_some(number)
+}
+
+fn line_height(value: &str, font_size: f64) -> Option<String> {
+    let ratio = match value.strip_suffix('%') {
+        Some(percent) => percent.trim().parse::<f64>().ok()? / 100.0,
+        None => match value.parse::<f64>() {
+            Ok(ratio) => ratio,
+            Err(_) => font_length(value, font_size)? / font_size,
+        },
+    };
+    (ratio.is_finite() && ratio > 0.0)
+        .then(|| ((ratio.clamp(1.0, 2.0) * 100.0).round() / 100.0).to_string())
+}
+
+fn letter_spacing(value: &str, font_size: f64) -> Option<String> {
+    let spacing = (font_length(value, font_size)?.clamp(0.0, 4.0) * 10.0).round() / 10.0;
+    (spacing > 0.0).then(|| format!("{spacing}px"))
+}
+
+fn dimension(property: &str, value: &str) -> Option<String> {
+    if let Some(percent) = value.strip_suffix('%') {
+        let percent = percent.trim().parse::<f64>().ok()?.round();
+        return (property == "width" && (1.0..=100.0).contains(&percent))
+            .then(|| format!("{percent}%"));
+    }
+    let max = if property == "width" { 600.0 } else { 2_000.0 };
+    let size = px(value)?.min(max).round();
+    (size >= 1.0).then(|| format!("{size}px"))
+}
+
+fn border_parts(value: &str) -> Vec<(&'static str, String)> {
+    css_tokens(value)
+        .into_iter()
+        .filter_map(|token| {
+            let lower = token.to_ascii_lowercase();
+            let width = match lower.as_str() {
+                "thin" => Some(1.0),
+                "medium" => Some(2.0),
+                "thick" => Some(4.0),
+                other => px(other),
+            };
+            if let Some(width) = width {
+                Some(("width", format!("{}px", width.clamp(0.0, 4.0).round())))
+            } else if BORDER_STYLES.contains(&lower.as_str()) {
+                Some(("style", lower))
+            } else {
+                css_color(&lower).map(|color| ("color", color))
+            }
+        })
+        .collect()
+}
+
+fn safe_declarations(property: &str, value: &str, font_size: f64) -> Vec<(String, String)> {
     let one = |value: Option<String>| {
         value
             .map(|value| vec![(property.to_owned(), value)])
             .unwrap_or_default()
     };
     match property {
-        "color" | "background-color" | "line-height" | "letter-spacing" | "text-decoration"
-        | "width" | "height" => one(Some(value.to_owned())),
-        "background" if !value.contains(' ') => {
-            vec![("background-color".to_owned(), value.to_owned())]
-        }
+        "color" | "background-color" => one(css_color(value)),
+        "background" => css_color(value)
+            .map(|color| vec![("background-color".to_owned(), color)])
+            .unwrap_or_default(),
+        "line-height" => one(line_height(value, font_size)),
+        "letter-spacing" => one(letter_spacing(value, font_size)),
+        "width" | "height" => one(dimension(property, value)),
+        "text-decoration" => one(value
+            .split_whitespace()
+            .find(|token| ["underline", "line-through", "none"].contains(token))
+            .map(str::to_owned)),
         "font-weight" => one(match value {
             "bold" | "bolder" => Some("700".to_owned()),
             "normal" | "lighter" => Some("400".to_owned()),
@@ -482,7 +684,7 @@ fn safe_declarations(property: &str, value: &str) -> Vec<(String, String)> {
                 .ok()
                 .map(|weight| (weight.clamp(400, 700) / 100 * 100).to_string()),
         }),
-        "font-size" => one(px(value).map(|size| format!("{}px", size.clamp(12.0, 48.0)))),
+        "font-size" => one(px(value).map(|size| format!("{}px", size.clamp(12.0, 48.0).round()))),
         "border-radius" => {
             one(capped(value, 24.0)
                 .map(|value| value.split(' ').next().unwrap_or_default().to_owned()))
@@ -527,7 +729,18 @@ fn safe_declarations(property: &str, value: &str) -> Vec<(String, String)> {
                             None => return Vec::new(),
                         }
                     } else {
-                        value.split_whitespace().map(str::to_owned).collect()
+                        let values: Option<Vec<String>> = css_tokens(value)
+                            .into_iter()
+                            .map(|token| match part {
+                                "color" => css_color(&token),
+                                _ => BORDER_STYLES
+                                    .contains(&token.to_ascii_lowercase().as_str())
+                                    .then(|| token.to_ascii_lowercase()),
+                            })
+                            .collect();
+                        values
+                            .filter(|values| values.len() <= 4)
+                            .unwrap_or_default()
                     };
                     match (side, values.len()) {
                         (_, 0) => Vec::new(),
@@ -556,25 +769,93 @@ fn safe_declarations(property: &str, value: &str) -> Vec<(String, String)> {
 }
 
 pub(crate) fn safe_style(style: &str) -> String {
-    style
+    let declarations: Vec<(String, String)> = style
         .split(';')
         .filter_map(|declaration| declaration.split_once(':'))
-        .flat_map(|(property, value)| {
-            let property = property.trim().to_ascii_lowercase();
-            let value = value.replace("!important", "").trim().to_owned();
-            let lower = value.to_ascii_lowercase();
-            if value.is_empty()
-                || ["url(", "var(", "calc(", "expression"]
-                    .iter()
-                    .any(|bad| lower.contains(bad))
-            {
-                return Vec::new();
-            }
-            safe_declarations(&property, &value)
+        .map(|(property, value)| {
+            (
+                property.trim().to_ascii_lowercase(),
+                value
+                    .to_ascii_lowercase()
+                    .replace("!important", "")
+                    .trim()
+                    .to_owned(),
+            )
         })
+        .filter(|(_, value)| {
+            !value.is_empty()
+                && !["url(", "var(", "calc(", "expression"]
+                    .iter()
+                    .any(|bad| value.contains(bad))
+        })
+        .collect();
+    let font_size = declarations
+        .iter()
+        .rev()
+        .find(|(property, _)| property == "font-size")
+        .and_then(|(_, value)| px(value))
+        .map_or(16.0, |size| size.clamp(12.0, 48.0));
+    let mut safe: Vec<(String, String)> = Vec::new();
+    for (property, value) in declarations
+        .iter()
+        .flat_map(|(property, value)| safe_declarations(property, value, font_size))
+    {
+        safe.retain(|(known, _)| *known != property);
+        safe.push((property, value));
+    }
+    safe.into_iter()
         .map(|(property, value)| format!("{property}:{value}"))
         .collect::<Vec<_>>()
         .join(";")
+}
+
+static INVALID_STYLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\bstyle\b[^<]*<([a-z][a-z0-9]*)>").expect("regex")
+});
+
+const PLAIN_STYLES: [&str; 3] = ["color", "background-color", "font-size"];
+
+fn keep_styles(html: &str, tag: &str, kept: &[&str]) -> String {
+    OPEN_TAG
+        .replace_all(html, |captures: &regex::Captures| {
+            if !captures[1].eq_ignore_ascii_case(tag) {
+                return captures[0].to_owned();
+            }
+            let attributes = captures.get(2).map_or("", |value| value.as_str());
+            let attributes = STYLE_ATTR.replace_all(attributes, |style: &regex::Captures| {
+                let style = style
+                    .get(2)
+                    .or_else(|| style.get(3))
+                    .map_or("", |value| value.as_str());
+                let style = style
+                    .split(';')
+                    .filter(|declaration| {
+                        declaration
+                            .split_once(':')
+                            .is_some_and(|(property, _)| kept.contains(&property.trim()))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(";");
+                if style.is_empty() {
+                    String::new()
+                } else {
+                    format!(" style=\"{style}\"")
+                }
+            });
+            format!("<{}{attributes}>", &captures[1])
+        })
+        .into_owned()
+}
+
+fn relaxed_html(html: &str, error: &str) -> Option<String> {
+    if !error.ends_with("(CAMPAIGN_CONTENT_INVALID)") {
+        return None;
+    }
+    let tag = INVALID_STYLE.captures(error)?.get(1)?.as_str();
+    [&PLAIN_STYLES[..], &[]]
+        .into_iter()
+        .map(|kept| keep_styles(html, tag, kept))
+        .find(|relaxed| relaxed != html)
 }
 
 fn clean_style_attr(attributes: &str, keep: bool) -> String {
@@ -637,9 +918,9 @@ pub(crate) const BLOCK_GUIDE: &str = "L'email è «block HTML» di Nightmail. El
 <div data-columns=\"2\"><div data-column>…</div><div data-column>…</div></div> (2, 3 o 4, senza colonne annidate), \
 sezione colorata <section style=\"…\">…</section> (non annidata, non dentro colonne). Dentro il testo: <strong>, <em>, \
 <u>, <s>, <br>, link <a href=\"https://…|mailto:|tel:\">. Stili inline ammessi solo: color, background-color, \
-font-size (12–48px), font-weight (400–700), line-height, letter-spacing, text-decoration, padding (max 64px), \
+font-size (12–48px), font-weight (400–700), line-height (1–2, senza unità), letter-spacing (0–4px), text-decoration, padding (max 64px), \
 border-color, border-style, border-width (max 4px, anche per lato come border-top-width), border-radius (max 24px), \
-width, height. Niente scorciatoie come border o margin, niente text-align (usa l'attributo align), niente font-family. \
+width, height. Colori sempre in esadecimale #rrggbb. Niente scorciatoie come border o margin, niente text-align (usa l'attributo align), niente font-family. \
 Il pulsante sta da solo, mai dentro <p>; <strong>, <em> e i link nel testo non hanno style. Vietati: table, div semplici, span, \
 class, id, script, style, commenti, <html>/<body>, immagini http:// o data:, qualsiasi altro CSS. Colori con \
 contrasto leggibile. Non scrivere il link per disiscriversi né l'indirizzo postale: li aggiunge Nightmail.";
@@ -1152,6 +1433,7 @@ fn parse_audience_group(
     AudienceGroup {
         category: pick(&value["category"], categories),
         subcategory: pick(&value["subcategory"], subcategories),
+        contact_kind: pick(&value["contactKind"], &CONTACT_KINDS),
         macroarea: pick(&value["macroarea"], &MACROAREAS),
         regione: pick(&value["regione"], crate::parsing::REGIONS),
         include_unknown_area: value["includeUnknownArea"].as_bool().unwrap_or(false),
@@ -1301,14 +1583,16 @@ pub(crate) async fn change_email_audience(
     .await
 }
 
-pub(crate) async fn change_audience(
+const KIND_GUIDE: &str = "contactKind è il tipo di contatto: «contatti personali», «personali», \
+«privati» e «tipo di contatto personale» sono contactKind personale; «istituzionali» è contactKind \
+istituzionale. Non è una categoria né una zona: usalo solo se la richiesta parla del tipo di contatto.";
+
+fn audience_change_prompt(
     taxonomy: &crate::lead_ai::Taxonomy,
     current: &CampaignAudience,
     summary: &str,
     instruction: &str,
-    model: &str,
-    effort: Option<&str>,
-) -> Result<AudienceChange, String> {
+) -> Result<String, String> {
     let listing: String = taxonomy
         .iter()
         .map(|(category, subcategories)| format!("- {category}: {}\n", subcategories.join(", ")))
@@ -1318,14 +1602,24 @@ pub(crate) async fn change_audience(
         ..CampaignAudience::default()
     })
     .map_err(|error| error.to_string())?;
-    let prompt = format!(
+    let uploaded = current.list.as_ref().map_or_else(String::new, |list| {
+        format!(
+            "\nI destinatari comprendono già l'elenco caricato «{}», che resta com'è: i filtri \
+             scelgono solo quali contatti del database aggiungere all'elenco. Un gruppo senza \
+             filtri non aggiunge nessuno.",
+            list.name
+        )
+    });
+    Ok(format!(
         "Stai modificando i destinatari di una campagna email già impostata. Non riscrivere \
-         l'email.\nFiltri attuali: {filters}\nDescrizione attuale: {summary}\nNuova richiesta: \
-         {instruction}\n\nCategorie e sottocategorie del database:\n{listing}\nMacroaree: \
-         {macro}\nRegioni: {regions}\n\nI filtri sono una lista `groups` di gruppi uniti tra \
-         loro: basta che un contatto rispetti UN gruppo. Ogni gruppo ha category, subcategory, \
-         macroarea e regione (ognuno con include ed exclude), più includeUnknownArea e \
-         excludeUnknownArea.\n\
+         l'email.\nFiltri attuali: {filters}\nDescrizione attuale: {summary}{uploaded}\nNuova \
+         richiesta: {instruction}\n\nCategorie e sottocategorie del database:\n{listing}\n\
+         Tipi di contatto: {kinds}\nMacroaree: {macro}\nRegioni: {regions}\n\nI filtri sono una \
+         lista `groups` di gruppi uniti tra loro: basta che un contatto rispetti UN gruppo. Ogni \
+         gruppo ha category, subcategory, contactKind, macroarea e regione (ognuno con include \
+         ed exclude), più includeUnknownArea e excludeUnknownArea.\n{KIND_GUIDE} «anche» o \
+         «aggiungi» + un tipo di contatto aggiunge persone: se ci sono già gruppi con filtri \
+         lasciali come sono e crea un gruppo nuovo con solo contactKind.\n\
          Parti dai filtri attuali e cambia solo quello che chiede la richiesta. Se la richiesta \
          chiede condizioni diverse per categorie o sottocategorie diverse (per esempio «solo i \
          salesiani del nord ma anche tutte le scuole primarie d'Italia»), crea un gruppo per \
@@ -1343,13 +1637,38 @@ pub(crate) async fn change_audience(
          richiesta parla di zone, non toccare categoria e sottocategoria. Usa solo nomi presenti \
          negli elenchi.\n\
          Rispondi solo con un oggetto JSON valido che contiene TUTTI i gruppi aggiornati: \
-         {{\"groups\": [{{\"category\": {{\"include\": [], \"exclude\": []}}, \"subcategory\": \
-         {{\"include\": [], \"exclude\": []}}, \"macroarea\": {{\"include\": [], \"exclude\": \
-         []}}, \"regione\": {{\"include\": [], \"exclude\": []}}, \"includeUnknownArea\": false, \
-         \"excludeUnknownArea\": false}}], \"summary\": \"una frase aggiornata\"}}.",
+         {{{PLAN_GROUPS}\"summary\": \"una frase aggiornata\"}}.",
+        kinds = CONTACT_KINDS.join(", "),
         macro = MACROAREAS.join(", "),
         regions = crate::parsing::REGIONS.join(", "),
-    );
+    ))
+}
+
+fn unchanged_audience(current: &CampaignAudience, next: &CampaignAudience) -> Option<String> {
+    if next.chosen() != current.chosen() {
+        return None;
+    }
+    Some(match &current.list {
+        Some(_) if current.chosen().1.is_empty() => {
+            "Non ho capito chi aggiungere. Prova «contatti personali» o «parrocchie del Nord»."
+                .to_owned()
+        }
+        _ => format!(
+            "I destinatari sono già questi: {}. Prova a dire cosa aggiungere o togliere.",
+            audience_description(current)
+        ),
+    })
+}
+
+pub(crate) async fn change_audience(
+    taxonomy: &crate::lead_ai::Taxonomy,
+    current: &CampaignAudience,
+    summary: &str,
+    instruction: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<AudienceChange, String> {
+    let prompt = audience_change_prompt(taxonomy, current, summary, instruction)?;
     let provider = OpenCodeProvider::new(model, effort, model_timeout(effort))
         .map_err(|error| format!("IA non disponibile: {error}"))?;
     let answer = complete_with_retry_detailed(
@@ -1364,11 +1683,8 @@ pub(crate) async fn change_audience(
     .map_err(|error| ai_error(error, effort))?;
     let answer = json_answer(&answer)?;
     let next = parse_audience_change(&answer, taxonomy, current);
-    if next == *current {
-        return Err(format!(
-            "I destinatari sono già questi: {}. Prova a dire cosa aggiungere o togliere.",
-            audience_description(current)
-        ));
+    if let Some(problem) = unchanged_audience(current, &next) {
+        return Err(problem);
     }
     let summary = audience_description(&next);
     Ok(AudienceChange {
@@ -1401,6 +1717,15 @@ pub(crate) fn parse_audience_change(
     }
 }
 
+fn kind_label(kind: &str) -> &str {
+    match kind {
+        "personale" => "Contatti personali",
+        "istituzionale" => "Contatti istituzionali",
+        "non_determinato" => "Contatti di tipo non determinato",
+        other => other,
+    }
+}
+
 fn group_description(group: &AudienceGroup) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut excluded: Vec<&str> = Vec::new();
@@ -1415,6 +1740,22 @@ fn group_description(group: &AudienceGroup) -> String {
         }
         excluded.extend(selection.exclude.iter().map(String::as_str));
     }
+    if !group.contact_kind.include.is_empty() {
+        let kinds: Vec<&str> = group
+            .contact_kind
+            .include
+            .iter()
+            .map(|kind| kind_label(kind))
+            .collect();
+        parts.push(kinds.join(", "));
+    }
+    excluded.extend(
+        group
+            .contact_kind
+            .exclude
+            .iter()
+            .map(|kind| kind_label(kind)),
+    );
     let mut description = if parts.is_empty() {
         "Tutti i contatti".to_owned()
     } else {
@@ -1486,15 +1827,15 @@ fn finish_plan(plan: &mut CampaignPlan, input: PlanInput<'_>) {
     }
 }
 
-fn readable_text(html: &str) -> String {
+fn html_words(html: &str) -> String {
     static TAGS: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"<[^>]+>").expect("regex"));
     let text = TAGS.replace_all(html, " ");
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    unescape_attr(&text)
-        .chars()
-        .take(LAYOUT_TEXT_CHARS)
-        .collect()
+    unescape_attr(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn readable_text(html: &str) -> String {
+    html_words(html).chars().take(LAYOUT_TEXT_CHARS).collect()
 }
 
 const LAYOUT_TEXT_CHARS: usize = 4_000;
@@ -1542,8 +1883,8 @@ fn writing_prompt(signature: &str, input: &PlanInput<'_>) -> String {
 }
 
 const PLAN_GROUPS: &str = "\"groups\": [{\"category\": {\"include\": [], \"exclude\": []}, \
-    \"subcategory\": {\"include\": [], \"exclude\": []}, \"macroarea\": {\"include\": [], \
-    \"exclude\": []}, \"regione\": {\"include\": [], \"exclude\": []}, \
+    \"subcategory\": {\"include\": [], \"exclude\": []}, \"contactKind\": {\"include\": [], \
+    \"exclude\": []}, \"macroarea\": {\"include\": [], \"exclude\": []}, \"regione\": {\"include\": [], \"exclude\": []}, \
     \"includeUnknownArea\": false, \"excludeUnknownArea\": false}], ";
 
 fn filter_guide(taxonomy: &crate::lead_ai::Taxonomy) -> String {
@@ -1553,12 +1894,14 @@ fn filter_guide(taxonomy: &crate::lead_ai::Taxonomy) -> String {
         .collect();
     format!(
         "Categorie e sottocategorie del database:\n{listing}\n\
-         Macroaree: {macro}\nRegioni: {regions}\n\n\
+         Tipi di contatto: {kinds}\nMacroaree: {macro}\nRegioni: {regions}\n\n{KIND_GUIDE} \
          Traduci la richiesta in filtri. Usa solo nomi presenti negli elenchi. «Sud e isole» \
          sono le macroaree Sud e Isole; «Sicilia» e «Sardegna» sono regioni della macroarea \
          Isole. I filtri sono una lista `groups` di gruppi uniti tra loro: basta che un contatto \
-         rispetti UN gruppo. Ogni gruppo ha category, subcategory, macroarea e regione (ognuno \
-         con include ed exclude), più includeUnknownArea e excludeUnknownArea. Se la richiesta \
+         rispetti UN gruppo. Ogni gruppo ha category, subcategory, contactKind, macroarea e \
+         regione (ognuno con include ed exclude), più includeUnknownArea e excludeUnknownArea. \
+         Le parti della richiesta separate da «;» sono destinatari diversi da unire: crea un \
+         gruppo per ciascuna. Se la richiesta \
          chiede condizioni diverse per categorie o sottocategorie diverse (per esempio «solo i \
          salesiani del nord ma anche tutte le scuole primarie d'Italia»), crea un gruppo per \
          ciascuna condizione; altrimenti usa un solo gruppo. «niente», «senza», «tranne» ed \
@@ -1567,6 +1910,7 @@ fn filter_guide(taxonomy: &crate::lead_ai::Taxonomy) -> String {
          se la richiesta chiede esplicitamente di escludere anche chi non ha zona o ha zona \
          sconosciuta; includeUnknownArea=true solo se chiede esplicitamente di includere anche \
          chi non ha zona. Se la richiesta non dice un filtro lascia include ed exclude vuoti.",
+        kinds = CONTACT_KINDS.join(", "),
         macro = MACROAREAS.join(", "),
         regions = crate::parsing::REGIONS.join(", "),
     )
@@ -1648,6 +1992,12 @@ pub(crate) struct RevisionInput {
     audience: String,
     #[serde(default)]
     campaign_id: Option<String>,
+}
+
+impl RevisionInput {
+    fn is_retouch(&self) -> bool {
+        !self.polish && !self.problems.is_empty() && self.instruction.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1763,6 +2113,40 @@ fn feature_action(feature: &str) -> &'static str {
 
 fn check_evidence_feature(finding: &Value) -> Option<&str> {
     finding["evidence"]["feature"].as_str()
+}
+
+const MIN_KEPT_WORDS: f64 = 0.8;
+
+fn overdone(input: &RevisionInput, revision: &Revision) -> bool {
+    if !input.is_retouch() {
+        return false;
+    }
+    let images = all_image_sources(&revision.html);
+    if all_image_sources(&input.html)
+        .iter()
+        .any(|source| !images.contains(source))
+    {
+        return true;
+    }
+    let mut after: BTreeMap<String, usize> = BTreeMap::new();
+    let revised = html_words(&revision.html);
+    for word in revised.split_whitespace() {
+        *after.entry(word.to_lowercase()).or_default() += 1;
+    }
+    let before = html_words(&without_note(&input.html));
+    let total = before.split_whitespace().count();
+    let kept = before
+        .split_whitespace()
+        .filter(|word| match after.get_mut(&word.to_lowercase()) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        })
+        .count();
+    let limit = MIN_KEPT_WORDS * total as f64;
+    (kept as f64) < limit || revised.split_whitespace().count() as f64 > total as f64 * 1.3 + 12.0
 }
 
 fn context_prompt(context: &RevisionContext) -> String {
@@ -1903,7 +2287,7 @@ pub(crate) fn revision_prompt(input: &RevisionInput, context: &RevisionContext) 
         tasks.push_str(if input.polish {
             "Il controllo di Nightmail e le anteprime nei programmi di posta segnalano:\n"
         } else {
-            "Il controllo antispam di Nightmail ha segnalato questi problemi nel testo:\n"
+            "Correggi solo queste segnalazioni del controllo di Nightmail:\n"
         });
         for problem in &input.problems {
             tasks.push_str(&format!("- {problem}\n"));
@@ -1941,6 +2325,15 @@ pub(crate) fn revision_prompt(input: &RevisionInput, context: &RevisionContext) 
              esclamativi multipli, niente parole da spam. Le immagini da sole non bastano: serve \
              sempre abbastanza testo.\n{DESIGN_GUIDE}"
         )
+    } else if input.is_retouch() {
+        "Alza il voto di Nightmail con il minor numero possibile di ritocchi. L'email deve restare \
+         la stessa: stesse frasi, stesso ordine, stessi colori, immagini, link e firma. Tocca solo \
+         i pezzi che causano le segnalazioni indicate in fondo e ignora le altre. Se riguardano la \
+         resa nei programmi di posta, sostituisci solo lo stile o l'elemento poco supportato con \
+         l'equivalente ammesso più semplice, senza cambiare le parole. Se riguardano il testo, \
+         cambia solo le parole segnalate. Usa sempre \"edits\", mai \"html\". Non inventare fatti, \
+         date, prezzi o link."
+            .to_owned()
     } else {
         "Correggi l'email cambiando solo quello che serve. Parti dall'HTML attuale: \
          struttura, colori, dimensioni, immagini e parti non coinvolte restano identici, non \
@@ -2070,6 +2463,19 @@ pub(crate) async fn revise_email_campaign(
             Ok((nightmail, _)) => revision_context(&nightmail, campaign_id).await,
             Err(_) => RevisionContext::default(),
         }
+    } else if input.is_retouch() {
+        match client(&app).await {
+            Ok((nightmail, _)) => {
+                let context = revision_context(&nightmail, campaign_id).await;
+                RevisionContext {
+                    guide: context.guide,
+                    check: context.check,
+                    previews: context.previews,
+                    ..RevisionContext::default()
+                }
+            }
+            Err(_) => RevisionContext::default(),
+        }
     } else {
         match campaign_id.filter(|_| asks_about_score(&input.instruction)) {
             Some(id) => match client(&app).await {
@@ -2091,6 +2497,9 @@ async fn revise(
     let prompt = revision_prompt(input, context);
     let first = parse_revision(&ask_planner(provider, prompt.clone(), effort).await?, input);
     let push = match &first {
+        Some(revision) if overdone(input, revision) => {
+            "cambiava troppo l'email. Ritocca solo i pezzi segnalati e lascia uguale tutto il resto"
+        }
         Some(revision) if revision_changed(input, revision) => {
             return Ok(revision.clone());
         }
@@ -2109,11 +2518,15 @@ async fn revise(
     };
     let retry = format!("{prompt}\n\nProblema della tua risposta precedente: {push}.");
     parse_revision(&ask_planner(provider, retry, effort).await?, input)
-        .filter(|revision| revision_changed(input, revision))
+        .filter(|revision| revision_changed(input, revision) && !overdone(input, revision))
         .ok_or_else(|| {
-            "L'IA non ha proposto modifiche. Scegli un altro modello in Impostazioni o scrivi \
-             cosa vuoi cambiare."
-                .to_owned()
+            if input.is_retouch() {
+                "L'IA non ha trovato un ritocco utile: l'email è rimasta com'era.".to_owned()
+            } else {
+                "L'IA non ha proposto modifiche. Scegli un altro modello in Impostazioni o scrivi \
+                 cosa vuoi cambiare."
+                    .to_owned()
+            }
         })
 }
 
@@ -2317,6 +2730,7 @@ async fn campaign_with_audience(
     Ok(summary)
 }
 
+#[derive(Clone)]
 pub(crate) struct CampaignContent {
     name: String,
     subject: String,
@@ -2417,6 +2831,25 @@ pub(crate) async fn save_draft(
     campaign_id: Option<&str>,
     content: &CampaignContent,
 ) -> Result<DraftState, String> {
+    let mut content = content.clone();
+    loop {
+        let error = match send_draft(nightmail, sender, campaign_id, &content).await {
+            Ok(saved) => return Ok(saved),
+            Err(error) => error,
+        };
+        match relaxed_html(&content.html, &error) {
+            Some(html) => content.html = html,
+            None => return Err(error),
+        }
+    }
+}
+
+async fn send_draft(
+    nightmail: &Nightmail,
+    sender: Option<&Sender>,
+    campaign_id: Option<&str>,
+    content: &CampaignContent,
+) -> Result<DraftState, String> {
     let campaign = match campaign_id {
         None => {
             nightmail
@@ -2456,6 +2889,20 @@ pub(crate) fn is_content_error(error: &str) -> bool {
     CONTENT_ERROR_CODES.iter().any(|code| error.ends_with(code))
 }
 
+fn content_problem(error: &str) -> String {
+    let Some(message) = error
+        .strip_prefix("Nightmail: ")
+        .and_then(|error| error.strip_suffix(" (CAMPAIGN_CONTENT_INVALID)"))
+    else {
+        return error.to_owned();
+    };
+    let detail = message
+        .split(" Email content is block HTML")
+        .next()
+        .unwrap_or(message);
+    format!("Bozza non salvata, Nightmail non accetta questo HTML: {detail}")
+}
+
 #[tauri::command]
 pub(crate) async fn save_email_draft(
     app: tauri::AppHandle,
@@ -2475,7 +2922,7 @@ pub(crate) async fn save_email_draft(
     {
         Err(error) if is_content_error(&error) => Ok(DraftState {
             id: draft.id.clone(),
-            content_error: Some(error),
+            content_error: Some(content_problem(&error)),
             ..DraftState::default()
         }),
         other => other,
@@ -2750,7 +3197,7 @@ static IMG_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| 
         .expect("valid img regex")
 });
 
-pub(crate) fn image_sources(html: &str) -> Vec<String> {
+fn all_image_sources(html: &str) -> Vec<String> {
     let mut sources: Vec<String> = Vec::new();
     for captures in IMG_TAG.captures_iter(html) {
         let src = captures
@@ -2758,10 +3205,16 @@ pub(crate) fn image_sources(html: &str) -> Vec<String> {
             .or_else(|| captures.get(2))
             .map_or("", |value| value.as_str())
             .to_owned();
-        if !src.is_empty() && !src.starts_with("cid:") && !sources.contains(&src) {
+        if !src.is_empty() && !sources.contains(&src) {
             sources.push(src);
         }
     }
+    sources
+}
+
+pub(crate) fn image_sources(html: &str) -> Vec<String> {
+    let mut sources = all_image_sources(html);
+    sources.retain(|src| !src.starts_with("cid:"));
     sources
 }
 
@@ -2924,7 +3377,6 @@ pub(crate) struct CheckFinding {
     category: String,
     severity: String,
     title: String,
-    fix: String,
     area: String,
     fixable: bool,
     hint: String,
@@ -2948,8 +3400,7 @@ pub(crate) struct DraftReview {
     check_error: Option<String>,
 }
 
-const NOT_IN_TEXT: [&str; 8] = [
-    "client-support",
+const NOT_IN_TEXT: [&str; 7] = [
     "redirect",
     "text-part",
     "unsubscribe-header",
@@ -2972,40 +3423,18 @@ fn category_label(id: &str) -> &str {
     }
 }
 
-fn finding_text(rule_id: &str) -> Option<(&'static str, &'static str)> {
+fn finding_text(rule_id: &str) -> Option<&'static str> {
     Some(match rule_id {
-        "dmarc-monitor" => (
-            "Il dominio non chiede ancora di bloccare le email contraffatte",
-            "Dopo qualche settimana di rapporti puliti passa a p=reject: rafforza l'autenticazione.",
-        ),
-        "dmarc-reports" => (
-            "Nessun rapporto DMARC",
-            "Aggiungi al record DMARC un indirizzo che ricevi (rua=mailto:…). Non alza da solo il voto di invio: serve a vedere chi usa il dominio.",
-        ),
-        "client-support" => (
-            "Alcuni programmi di posta la mostrano in modo un po' diverso",
-            "Guarda le note delle anteprime qui sopra e semplifica gli stili segnalati.",
-        ),
-        "redirect" => (
-            "I link passano dal conteggio dei clic",
-            "È il conteggio clic di Nightmail: non penalizza la consegna. Puoi spegnerlo per avere link diretti, ma perdi le statistiche dei clic.",
-        ),
-        "postal-address" => (
-            "Manca l'indirizzo postale",
-            "Nightmail lo richiede per inviare una campagna. In Italia non è sempre obbligatorio per legge, ma dichiarare chi sei aiuta la fiducia.",
-        ),
-        "warmup" => (
-            "Il mittente è in rodaggio",
-            "I primi 500 destinatari servono a Nightmail per valutarti: l'invio parte a piccoli gruppi.",
-        ),
-        "text-part" => (
-            "Manca la versione solo testo",
-            "Nightmail la aggiunge da sola quando invia la campagna.",
-        ),
-        "unsubscribe-header" | "unsubscribe-post" | "unsubscribe-link" => (
-            "Manca il link per disiscriversi",
-            "Nightmail lo aggiunge da solo in fondo a ogni campagna.",
-        ),
+        "dmarc-monitor" => "Il dominio non blocca ancora le email contraffatte",
+        "dmarc-reports" => "Nessun rapporto DMARC",
+        "client-support" => "Alcuni programmi di posta la mostrano diversa",
+        "redirect" => "I link passano dal conteggio dei clic",
+        "postal-address" => "Manca l'indirizzo postale",
+        "warmup" => "Il mittente è in rodaggio",
+        "text-part" => "Manca la versione solo testo",
+        "unsubscribe-header" | "unsubscribe-post" | "unsubscribe-link" => {
+            "Manca il link per disiscriversi"
+        }
         _ => return None,
     })
 }
@@ -3035,7 +3464,7 @@ pub(crate) fn content_check(value: &Value) -> Option<ContentCheck> {
             })
         })
         .collect();
-    let mut findings: Vec<CheckFinding> = value["findings"]
+    let found: Vec<CheckFinding> = value["findings"]
         .as_array()
         .into_iter()
         .flatten()
@@ -3044,13 +3473,10 @@ pub(crate) fn content_check(value: &Value) -> Option<ContentCheck> {
             if HIDDEN_FINDINGS.contains(&rule_id) {
                 return None;
             }
-            let (title, fix) = match finding_text(rule_id) {
-                Some((title, fix)) => (title.to_owned(), fix.to_owned()),
-                None => (
-                    finding["title"].as_str().unwrap_or(rule_id).to_owned(),
-                    finding["fix"].as_str().unwrap_or_default().to_owned(),
-                ),
-            };
+            let title = finding_text(rule_id)
+                .or_else(|| finding["title"].as_str())
+                .unwrap_or(rule_id)
+                .to_owned();
             let fix_in = finding["fixIn"].as_str().unwrap_or_default();
             let meta_only = finding["ruleId"].as_str() == Some("client-support")
                 && finding["evidence"]["feature"].as_str() == Some("html-meta-color-scheme");
@@ -3067,17 +3493,34 @@ pub(crate) fn content_check(value: &Value) -> Option<ContentCheck> {
                 category: finding["category"].as_str().unwrap_or_default().to_owned(),
                 severity: finding["severity"].as_str().unwrap_or("info").to_owned(),
                 title,
-                fix,
                 area: area_label(finding["fixIn"].as_str().unwrap_or_default()).to_owned(),
             })
         })
         .collect();
-    findings.dedup_by(|a, b| a.title == b.title);
     let rank = |severity: &str| match severity {
         "error" => 0,
         "warning" => 1,
         _ => 2,
     };
+    let mut findings: Vec<CheckFinding> = Vec::new();
+    for finding in found {
+        let Some(known) = findings
+            .iter_mut()
+            .find(|known| known.title == finding.title && known.category == finding.category)
+        else {
+            findings.push(finding);
+            continue;
+        };
+        if rank(&finding.severity) < rank(&known.severity) {
+            known.severity = finding.severity;
+        }
+        if finding.fixable && known.fixable {
+            known.hint = format!("{}\n{}", known.hint, finding.hint);
+        } else if finding.fixable {
+            known.fixable = true;
+            known.hint = finding.hint;
+        }
+    }
     findings.sort_by_key(|finding| rank(&finding.severity));
     Some(ContentCheck {
         score,
@@ -3407,18 +3850,28 @@ pub(crate) async fn attach_email_audience(
         return Err(problem);
     }
     let handle = app.clone();
-    let (mut emails, database) =
-        crate::database::blocking(move || audience_sources(&*open_db(&handle)?, &audience)).await?;
+    let (mut emails, database, personal) = crate::database::blocking(move || {
+        let db = open_db(&handle)?;
+        let (uploaded, database) = audience_sources(&db, &audience)?;
+        let personal = personal_among(&db, &database)?;
+        Ok((uploaded, database, personal))
+    })
+    .await?;
     let uploaded = emails.len();
     emails.extend(database);
     let (emails, held_back) = warmup_share(emails, &sender);
     let (from_list, from_database) = emails.split_at(uploaded.min(emails.len()));
+    let (from_people, from_database): (Vec<String>, Vec<String>) = from_database
+        .iter()
+        .cloned()
+        .partition(|email| personal.contains(email));
     let mut summary = attach_audience(
         &nightmail,
         &campaign_id,
         &[
             (from_list, UPLOAD_EVIDENCE),
-            (from_database, CONSENT_EVIDENCE),
+            (&from_database, CONSENT_EVIDENCE),
+            (&from_people, PERSONAL_EVIDENCE),
         ],
     )
     .await?;
@@ -4194,6 +4647,101 @@ mod live_tests {
     }
 
     #[tokio::test]
+    #[ignore = "usa OpenCode: l'IA deve riconoscere il tipo di contatto"]
+    async fn personal_contacts_are_understood_live() {
+        let model = std::env::var("CAMPAIGN_MODEL").unwrap_or_default();
+        let taxonomy: crate::lead_ai::Taxonomy = vec![
+            (
+                "Turismo e promozione territoriale".to_owned(),
+                vec!["Pro Loco".to_owned()],
+            ),
+            ("Religione".to_owned(), vec!["Parrocchie".to_owned()]),
+        ];
+        let list = Some(RecipientList {
+            id: "l1".to_owned(),
+            name: "elenco.csv".to_owned(),
+            skip_recent: true,
+        });
+        let empty = CampaignAudience {
+            groups: vec![AudienceGroup::default()],
+            list: list.clone(),
+            combine: true,
+        };
+        let mut filtered = empty.clone();
+        filtered.groups[0].subcategory.include = vec!["Parrocchie".to_owned()];
+        let request = "aggiungi anche quelli con tipo di contatto personale";
+        let (from_list, from_filters, plan) = tokio::join!(
+            change_audience(&taxonomy, &empty, "", request, &model, None),
+            change_audience(&taxonomy, &filtered, "Parrocchie", request, &model, None),
+            plan_campaign(
+                &taxonomy,
+                "Il mittente",
+                PlanInput {
+                    request: "contatti personali; parrocchie",
+                    message: Some("<p>Buon Natale</p>"),
+                    keep_layout: true,
+                    recipients: list,
+                    combine: true,
+                },
+                &model,
+                None,
+            )
+        );
+        let only_personal = |group: &AudienceGroup| {
+            group.contact_kind.include == ["personale"]
+                && group.category.is_empty()
+                && group.subcategory.is_empty()
+        };
+        let from_list = from_list.expect("aggiunta all'elenco").audience;
+        println!("{}", audience_description(&from_list));
+        assert_eq!(from_list.groups.len(), 1);
+        assert!(only_personal(&from_list.groups[0]));
+        for audience in [
+            from_filters.expect("aggiunta ai filtri").audience,
+            plan.expect("piano").audience,
+        ] {
+            println!("{}", audience_description(&audience));
+            assert_eq!(audience.groups.len(), 2);
+            assert!(audience.groups.iter().any(only_personal));
+            assert!(
+                audience
+                    .groups
+                    .iter()
+                    .any(|group| group.contact_kind.is_empty() && group.has_filters())
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "usa OpenCode: il ritocco per il voto deve restare piccolo"]
+    async fn score_retouch_stays_small_live() {
+        let model = std::env::var("CAMPAIGN_MODEL").unwrap_or_default();
+        let provider = OpenCodeProvider::new(&model, None, model_timeout(None)).expect("IA");
+        let html = r##"<h1 style="color:#8a1c1c">Concerto di Natale</h1><p>Gentili amici, vi aspettiamo sabato sera nella chiesa di San Francesco per il nostro concerto.</p><section style="background-color:#faf7f0;padding:24px;border-radius:16px"><p>Ingresso libero, posti limitati.</p></section><a data-button href="https://example.com" style="background-color:#8a1c1c;color:#ffffff;border-radius:8px">Prenota</a><p>Cordiali saluti</p>"##;
+        let input = RevisionInput {
+            subject: "Concerto di Natale".to_owned(),
+            preview_text: "Vi aspettiamo sabato".to_owned(),
+            html: html.to_owned(),
+            images: Vec::new(),
+            instruction: String::new(),
+            problems: vec![
+                "Some clients need a fallback: css-border-radius is not supported by Outlook. Remove it or provide a fallback.".to_owned(),
+            ],
+            polish: false,
+            audience: String::new(),
+            campaign_id: None,
+        };
+        let revision = revise(&provider, &input, &RevisionContext::default(), None)
+            .await
+            .expect("ritocco");
+        println!("{}\n{:?}", revision.html, revision.changes);
+        assert_eq!(html_words(&revision.html), html_words(html));
+        assert_eq!(revision.subject, input.subject);
+        assert!(!revision.html.contains("border-radius"));
+        assert!(revision.html.contains("background-color:#faf7f0"));
+    }
+
+    #[tokio::test]
     #[ignore = "usa OpenCode e Nightmail: l'HTML scritto dall'IA deve essere accettato"]
     async fn ai_block_html_is_accepted_by_nightmail() {
         let nightmail = live_client().expect("NIGHTMAIL_API_KEY");
@@ -4557,6 +5105,216 @@ mod tests {
                 r#"<p align="center"><a data-button href="https://example.com" align="center">Vai</a></p><p>Ciao <strong style="color:#000">Sergio</strong> <a href="https://example.com" style="color:#8a1c1c">sito</a></p>"#
             ),
             r#"<a data-button href="https://example.com" align="center">Vai</a><p>Ciao <strong>Sergio</strong> <a href="https://example.com">sito</a></p>"#
+        );
+    }
+
+    #[test]
+    fn style_values_are_normalised_before_nightmail_sees_them() {
+        for (style, expected) in [
+            ("color:RGB(192, 0, 0)", "color:#c00000"),
+            ("color:rgba(0,0,0,.5)", "color:#808080"),
+            (
+                "color:#ABC;background:White",
+                "color:#aabbcc;background-color:#ffffff",
+            ),
+            ("color:inherit;background-color:transparent", ""),
+            ("line-height:normal;letter-spacing:normal", ""),
+            (
+                "font-size:20px;line-height:30px",
+                "font-size:20px;line-height:1.5",
+            ),
+            ("line-height:160%", "line-height:1.6"),
+            ("line-height:0.4", "line-height:1"),
+            ("line-height:4.17", "line-height:2"),
+            ("letter-spacing:-0.5px", ""),
+            ("letter-spacing:0.1em", "letter-spacing:1.6px"),
+            (
+                "text-decoration:underline solid rgb(0, 0, 0)",
+                "text-decoration:underline",
+            ),
+            ("width:auto;height:50%", ""),
+            ("width:100%;height:12.4px", "width:100%;height:12px"),
+            ("font-size:15.6px", "font-size:16px"),
+            ("color:#000000;color:#ffffff", "color:#ffffff"),
+            (
+                "border:medium solid rgb(1, 2, 3)",
+                "border-width:2px;border-style:solid;border-color:#010203",
+            ),
+            ("border-color:currentcolor", ""),
+        ] {
+            assert_eq!(safe_style(style), expected, "{style}");
+            assert_eq!(safe_style(expected), expected, "{style}");
+        }
+    }
+
+    #[test]
+    fn refused_styles_are_dropped_only_where_nightmail_complains() {
+        let error = "Nightmail: Invalid style value on <p>. Email content is block HTML; call getContentGuide in MCP or GET /v1/campaign-content-guide for the vocabulary. (CAMPAIGN_CONTENT_INVALID)";
+        let html = r##"<h1 style="line-height:1.2">A</h1><p align="center" style="color:#c00000;line-height:1.6">B</p><pre style="line-height:1">C</pre>"##;
+        let plain = relaxed_html(html, error).unwrap();
+        assert_eq!(
+            plain,
+            r##"<h1 style="line-height:1.2">A</h1><p align="center" style="color:#c00000">B</p><pre style="line-height:1">C</pre>"##
+        );
+        let bare = relaxed_html(&plain, error).unwrap();
+        assert!(bare.contains(r#"<p align="center">B</p>"#), "{bare}");
+        assert_eq!(relaxed_html(&bare, error), None);
+        assert_eq!(
+            relaxed_html(
+                html,
+                "Nightmail: Unsupported <table> in campaign content. (CAMPAIGN_CONTENT_INVALID)"
+            ),
+            None
+        );
+        let shown = content_problem(error);
+        assert!(shown.contains("Invalid style value on <p>."), "{shown}");
+        assert!(!shown.contains("getContentGuide"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_style_does_not_stop_the_draft() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut bodies: Vec<String> = Vec::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let body = loop {
+                    let mut chunk = [0_u8; 4096];
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length: usize = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map(|(_, value)| value.trim().parse().unwrap())
+                        .unwrap();
+                    if body.len() >= length {
+                        break body.to_owned();
+                    }
+                };
+                let refused = body.contains("line-height");
+                bodies.push(body);
+                let (status, answer) = if refused {
+                    (
+                        "422 Unprocessable Entity",
+                        r#"{"error":{"code":"CAMPAIGN_CONTENT_INVALID","message":"Invalid style value on <p>. Email content is block HTML"}}"#,
+                    )
+                } else {
+                    ("201 Created", r#"{"id":"c1","revision":1}"#)
+                };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                if !refused {
+                    return bodies;
+                }
+            }
+        });
+        let nightmail = Nightmail::new(base, "chiave".to_owned()).unwrap();
+        let content = CampaignContent {
+            name: "Auguri".to_owned(),
+            subject: "Auguri".to_owned(),
+            preview_text: String::new(),
+            html: r##"<p style="color:#c00000;line-height:1.6">Buon Natale</p>"##.to_owned(),
+            attachments: Vec::new(),
+        };
+        let saved = save_draft(&nightmail, None, None, &content).await.unwrap();
+        assert_eq!(saved.id.as_deref(), Some("c1"));
+        assert_eq!(saved.content_error, None);
+        let bodies = server.await.unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1].contains("color:#c00000"), "{}", bodies[1]);
+        assert!(bodies[1].contains("Buon Natale"), "{}", bodies[1]);
+    }
+
+    #[test]
+    fn personal_contacts_can_be_added_to_an_uploaded_list() {
+        let list = RecipientList {
+            id: "l1".to_owned(),
+            name: "elenco.csv".to_owned(),
+            skip_recent: true,
+        };
+        let current = CampaignAudience {
+            groups: vec![AudienceGroup::default()],
+            list: Some(list),
+            combine: true,
+        };
+        let request = "aggiungi anche quelli con tipo di contatto personale";
+        let prompt = audience_change_prompt(&taxonomy(), &current, "", request).unwrap();
+        assert!(prompt.contains("Tipi di contatto: istituzionale, personale, non_determinato"));
+        assert!(
+            prompt.contains("\"contactKind\": {\"include\": []"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("elenco caricato «elenco.csv»"));
+        assert!(audience_prompt(&taxonomy(), request).contains("Tipi di contatto: istituzionale"));
+
+        let answer =
+            json!({ "groups": [{ "contactKind": { "include": ["Personale", "amici"] } }] });
+        let next = parse_audience_change(&answer, &taxonomy(), &current);
+        assert_eq!(next.groups[0].contact_kind.include, vec!["personale"]);
+        assert_eq!(unchanged_audience(&current, &next), None);
+        assert_eq!(
+            audience_description(&next),
+            "Elenco caricato: elenco.csv; Contatti personali"
+        );
+
+        for combine in [true, false] {
+            let current = CampaignAudience {
+                combine,
+                ..current.clone()
+            };
+            let next = parse_audience_change(&json!({ "groups": [{}] }), &taxonomy(), &current);
+            let problem = unchanged_audience(&current, &next).unwrap();
+            assert!(problem.contains("contatti personali"), "{problem}");
+        }
+    }
+
+    #[test]
+    fn personal_contacts_are_selected_and_counted() {
+        let db = seeded_db();
+        db.execute(
+            "UPDATE contacts SET contact_kind='personale', classification_state='not_applicable' \
+             WHERE email='teatro@x.it'",
+            [],
+        )
+        .unwrap();
+        let mut audience = pro_loco_group();
+        assert_eq!(preview_audience(&db, &audience).unwrap().personal, 0);
+        audience.groups.push(AudienceGroup {
+            contact_kind: Selection {
+                include: vec!["personale".to_owned()],
+                exclude: Vec::new(),
+            },
+            ..AudienceGroup::default()
+        });
+        let emails = audience_emails(&db, &audience).unwrap();
+        assert_eq!(emails.len(), 6);
+        assert!(emails.contains(&"teatro@x.it".to_owned()));
+        assert_eq!(preview_audience(&db, &audience).unwrap().personal, 1);
+        assert_eq!(
+            personal_among(&db, &emails).unwrap(),
+            std::collections::HashSet::from(["teatro@x.it".to_owned()])
+        );
+        audience.groups.remove(0);
+        assert_eq!(
+            audience_emails(&db, &audience).unwrap(),
+            vec!["teatro@x.it"]
         );
     }
 
@@ -5029,6 +5787,51 @@ mod tests {
     }
 
     #[test]
+    fn score_retouches_cannot_rewrite_the_email() {
+        let html = r##"<p>Vi invitiamo al concerto di Natale in chiesa sabato sera</p><img src="cid:a"><p style="border-radius:8px">A presto</p>"##;
+        let mut input = RevisionInput {
+            subject: "Oggetto".to_owned(),
+            preview_text: String::new(),
+            html: html.to_owned(),
+            images: Vec::new(),
+            instruction: String::new(),
+            problems: vec!["Fallback: Radius.".to_owned()],
+            polish: false,
+            audience: String::new(),
+            campaign_id: None,
+        };
+        let prompt = revision_prompt(&input, &RevisionContext::default());
+        assert!(prompt.contains("minor numero possibile di ritocchi"));
+        assert!(prompt.contains("- Fallback: Radius."));
+        assert!(!prompt.contains(DESIGN_GUIDE));
+        let revision = |html: String| Revision {
+            subject: "Oggetto".to_owned(),
+            preview_text: String::new(),
+            html,
+            changes: Vec::new(),
+        };
+        let light = revision(html.replace(" style=\"border-radius:8px\"", ""));
+        assert!(revision_changed(&input, &light) && !overdone(&input, &light));
+        assert!(!overdone(
+            &input,
+            &revision(html.replace("sabato", "domenica"))
+        ));
+        let rewritten =
+            revision("<h1>Un Natale speciale</h1><img src=\"cid:a\"><p>Vieni!</p>".to_owned());
+        assert!(overdone(&input, &rewritten));
+        assert!(overdone(
+            &input,
+            &revision(html.replace("<img src=\"cid:a\">", ""))
+        ));
+        assert!(overdone(
+            &input,
+            &revision(format!("{html}<p>{}</p>", "altro ".repeat(40)))
+        ));
+        input.instruction = "Riscrivila".to_owned();
+        assert!(!overdone(&input, &rewritten));
+    }
+
+    #[test]
     fn only_supported_images_are_accepted() {
         assert_eq!(
             image_type(std::path::Path::new("a/Logo.PNG")),
@@ -5082,15 +5885,25 @@ mod tests {
                 { "ruleId": "mime-size", "severity": "info", "title": "x", "fix": "x", "fixIn": "message" },
                 { "ruleId": "warmup", "severity": "warning", "title": "Sender is warming up", "fix": "x", "fixIn": "sending" },
                 { "ruleId": "spam-words", "severity": "error", "title": "Spammy wording", "fix": "Rewrite it.", "fixIn": "message" },
+                { "ruleId": "client-support", "category": "rendering", "severity": "info", "title": "Fallback", "detail": "Meta.", "fixIn": "message", "evidence": { "feature": "html-meta-color-scheme" } },
+                { "ruleId": "client-support", "category": "rendering", "severity": "warning", "title": "Fallback", "detail": "Radius.", "fixIn": "message", "evidence": { "feature": "css-border-radius" } },
+                { "ruleId": "client-support", "category": "rendering", "severity": "warning", "title": "Fallback", "detail": "Lists.", "fixIn": "message", "evidence": { "feature": "html-lists" } },
             ],
         }))
         .unwrap();
         assert_eq!(check.grade, "B");
         assert_eq!(check.categories[0].label, "Resa nei programmi di posta");
-        assert_eq!(check.findings.len(), 2);
+        assert_eq!(check.findings.len(), 3);
         assert_eq!(check.findings[0].title, "Spammy wording");
         assert_eq!(check.findings[0].area, "testo");
         assert_eq!(check.findings[1].title, "Il mittente è in rodaggio");
+        assert!(!check.findings[1].fixable);
+        let rendering = &check.findings[2];
+        assert!(rendering.fixable);
+        assert_eq!(rendering.severity, "warning");
+        assert!(!rendering.hint.contains("Meta."), "{}", rendering.hint);
+        assert!(rendering.hint.contains("Radius."), "{}", rendering.hint);
+        assert!(rendering.hint.contains("Lists."), "{}", rendering.hint);
         assert!(content_check(&json!({})).is_none());
     }
 

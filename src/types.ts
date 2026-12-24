@@ -711,6 +711,7 @@ export type EmailSelection = { include: string[]; exclude: string[] };
 export type AudienceGroup = {
   category: EmailSelection;
   subcategory: EmailSelection;
+  contactKind: EmailSelection;
   macroarea: EmailSelection;
   regione: EmailSelection;
   includeUnknownArea: boolean;
@@ -760,6 +761,7 @@ export type AudiencePreview = {
   byArea: { name: string; count: number }[];
   sample: string[];
   recentlyMailed: number;
+  personal?: number;
   list?: {
     uploaded: number;
     blacklisted: number;
@@ -863,7 +865,6 @@ export type CheckFinding = {
   category: string;
   severity: "info" | "warning" | "error";
   title: string;
-  fix: string;
   area: string;
   fixable: boolean;
   hint: string;

@@ -9,6 +9,8 @@ import type { AudienceGroup, EmailSelection } from "../../src/types.ts";
 type RawKind =
   | "valid"
   | "validTwoGroups"
+  | "groupWithoutContactKind"
+  | "groupWrongContactKind"
   | "emptyGroups"
   | "emptyGroup"
   | "emptyAudience"
@@ -42,6 +44,7 @@ const selection = (include: string[], exclude: string[]): EmailSelection => ({ i
 const sampleGroup = (): AudienceGroup => ({
   category: selection(["Parrocchie"], []),
   subcategory: selection([], ["Salesiani"]),
+  contactKind: selection(["personale"], []),
   macroarea: selection(["Nord"], []),
   regione: selection([], ["Lazio"]),
   includeUnknownArea: true,
@@ -51,6 +54,7 @@ const sampleGroup = (): AudienceGroup => ({
 const expectedLegacy = (includeUnknownArea: boolean): AudienceGroup => ({
   category: selection(["Parrocchie"], []),
   subcategory: selection([], ["Salesiani"]),
+  contactKind: selection([], []),
   macroarea: selection(["Nord"], []),
   regione: selection([], ["Lazio"]),
   includeUnknownArea,
@@ -60,6 +64,19 @@ const expectedLegacy = (includeUnknownArea: boolean): AudienceGroup => ({
 const buildRaw = (value: RawKind): unknown => {
   if (value === "valid") return { groups: [sampleGroup()] };
   if (value === "validTwoGroups") return { groups: [sampleGroup(), emptyGroup()] };
+  if (value === "groupWithoutContactKind" || value === "groupWrongContactKind") {
+    const older = {
+      category: selection(["Parrocchie"], []),
+      subcategory: selection([], ["Salesiani"]),
+      macroarea: selection(["Nord"], []),
+      regione: selection([], ["Lazio"]),
+      includeUnknownArea: true,
+      excludeUnknownArea: false,
+    };
+    return {
+      groups: [value === "groupWrongContactKind" ? { ...older, contactKind: "personale" } : older],
+    };
+  }
   if (value === "emptyGroups") return { groups: [] };
   if (value === "emptyGroup") return { groups: [emptyGroup()] };
   if (value === "emptyAudience") return emptyAudience();
@@ -262,6 +279,7 @@ const sameSelection = (left: EmailSelection, right: EmailSelection) =>
 const sameGroup = (left: AudienceGroup, right: AudienceGroup) =>
   sameSelection(left.category, right.category) &&
   sameSelection(left.subcategory, right.subcategory) &&
+  sameSelection(left.contactKind, right.contactKind) &&
   sameSelection(left.macroarea, right.macroarea) &&
   sameSelection(left.regione, right.regione) &&
   left.includeUnknownArea === right.includeUnknownArea &&
@@ -289,6 +307,13 @@ export const parseAudienceMatchesSpec = () => {
   if (kind === "emptyGroups" || kind === "emptyGroup" || kind === "emptyAudience") {
     return (
       parsed !== null && parsed.groups.length === 1 && sameGroup(parsed.groups[0], emptyGroup())
+    );
+  }
+  if (kind === "groupWithoutContactKind") {
+    return (
+      parsed !== null &&
+      parsed.groups.length === 1 &&
+      sameGroup(parsed.groups[0], expectedLegacy(true))
     );
   }
   if (kind === "legacyFalse" || kind === "legacyTrue") {
