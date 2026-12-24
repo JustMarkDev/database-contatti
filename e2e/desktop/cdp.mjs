@@ -27,7 +27,7 @@ export async function connect(port) {
     socket.onerror = reject;
   });
   const pending = new Map();
-  const listeners = new Map();
+  let paused = null;
   let next = 0;
   socket.onmessage = ({ data }) => {
     const message = JSON.parse(data);
@@ -36,7 +36,9 @@ export async function connect(port) {
       pending.delete(message.id);
       if (message.error) waiting?.reject(new Error(message.error.message));
       else waiting?.resolve(message.result);
-    } else listeners.get(message.method)?.(message.params);
+    } else if (message.method === "Fetch.requestPaused" && paused) {
+      paused(message.params);
+    }
   };
   const send = (method, params = {}) =>
     new Promise((resolve, reject) => {
@@ -59,7 +61,9 @@ export async function connect(port) {
   return {
     send,
     evaluate,
-    on: (method, listener) => listeners.set(method, listener),
+    onPaused: (listener) => {
+      paused = listener;
+    },
     close: () => socket.close(),
   };
 }

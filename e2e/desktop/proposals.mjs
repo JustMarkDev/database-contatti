@@ -32,7 +32,7 @@ async function launch(index) {
   });
   const app = await connect(port);
   const state = { pick: null };
-  app.on("Fetch.requestPaused", ({ requestId, request }) => {
+  app.onPaused(({ requestId, request }) => {
     const dialog = request.method === "POST";
     const planner = request.url.includes("plan_email_campaign");
     void app.send("Fetch.fulfillRequest", {
