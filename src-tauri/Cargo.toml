@@ -20,12 +20,12 @@ serde_json = "1"
 calamine = "0.40"
 csv = "1.4"
 encoding_rs = "0.8"
-email_address = "0.2"
+email_address = "0.3"
 hickory-resolver = "0.26"
 regex = "1.12"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures = "0.3"
-rusqlite = { version = "0.43", features = ["backup", "bundled"] }
+rusqlite = { version = "0.44", features = ["backup", "bundled"] }
 unicode-normalization = "0.1"
 uuid = { version = "1.10", features = ["v4", "v7"] }
 tauri-plugin-dialog = "2"
@@ -35,7 +35,7 @@ quick-xml = "0.42"
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
 tokio = { version = "1", features = ["sync", "time"] }
-base64 = "0.22"
+base64 = "0.23"
 png = "0.18"
 lopdf = { version = "0.48.0", default-features = false }
 zstd = { version = "0.14.5", features = ["zstdmt"] }
@@ -47,7 +47,7 @@ tauri-plugin-updater = "2"
 fuzzing = []
 
 [dev-dependencies]
-rusqlite = { version = "0.43", features = ["backup", "bundled", "trace"] }
+rusqlite = { version = "0.44", features = ["backup", "bundled", "trace"] }
 proptest = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
