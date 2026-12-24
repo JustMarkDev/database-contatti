@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
 const MAX_XML_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = crate::email_documents::MAX_PICTURE_BYTES;
 const MAX_IMAGES: usize = 60;
 const MAX_DEPTH: usize = 160;
 const MAX_STYLE_DEPTH: usize = 20;
@@ -253,6 +253,7 @@ struct Reader<'a> {
     theme: HashMap<String, String>,
     relations: HashMap<String, (String, String)>,
     images: usize,
+    skipped: usize,
 }
 
 fn read_xml(archive: &mut Archive, name: &str) -> Result<Option<Node>, String> {
@@ -445,7 +446,7 @@ impl Reader<'_> {
         if bytes.len() as u64 > MAX_IMAGE_BYTES {
             return None;
         }
-        let content_type = crate::email_campaigns::sniff_image(&bytes)?;
+        let content_type = crate::email_documents::picture_type(&bytes)?;
         self.images += 1;
         Some(format!(
             "data:{content_type};base64,{}",
@@ -480,6 +481,7 @@ impl Reader<'_> {
                     .or_else(|| picture.attribute("id"))
                     .and_then(|relation| self.image(relation))
                 else {
+                    self.skipped += 1;
                     continue;
                 };
                 paragraph.flush(ordered);
@@ -767,7 +769,7 @@ impl Reader<'_> {
     }
 }
 
-pub(crate) fn docx_html(bytes: &[u8]) -> Result<String, String> {
+pub(crate) fn docx_layout(bytes: &[u8]) -> Result<(String, usize), String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| format!("DOCX non leggibile: {error}"))?;
     let document = read_xml(&mut archive, "word/document.xml")?
@@ -808,19 +810,25 @@ pub(crate) fn docx_html(bytes: &[u8]) -> Result<String, String> {
         theme: theme_colors(theme.as_ref()),
         relations,
         images: 0,
+        skipped: 0,
     };
     let body = document
         .path(&["document", "body"])
         .ok_or("DOCX non valido: manca il testo")?;
     let mut blocks = reader.header(body)?;
     blocks.extend(reader.blocks(body));
-    render(blocks).ok_or_else(|| "Il DOCX non contiene testo".to_owned())
+    let html = render(blocks).ok_or("Il DOCX non contiene testo")?;
+    Ok((html, reader.skipped))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::io::Write;
+
+    fn docx_html(bytes: &[u8]) -> Result<String, String> {
+        docx_layout(bytes).map(|(html, _)| html)
+    }
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 

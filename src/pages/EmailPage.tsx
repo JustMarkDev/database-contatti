@@ -12,6 +12,7 @@ import {
   controlEmailCampaign,
   discardEmailDraft,
   extractEmailDocument,
+  readProposalFile,
   fetchEmailImage,
   getEmailSetup,
   importEmailImages,
@@ -46,7 +47,8 @@ import {
   withRecipientList,
 } from "../features/emailSession";
 import { formatContactKind } from "../features/contactFormat";
-import { describeLayout, documentHtml, readHtmlLayout, safeDocument } from "../features/htmlLayout";
+import { describeLayout, documentHtml, readHtmlLayout } from "../features/htmlLayout";
+import { mailPictures, proposalPage } from "../features/proposalImages";
 import {
   cleanDocumentHtml,
   cleanPastedHtml,
@@ -72,6 +74,7 @@ import type {
   CampaignSummary,
   DraftReview,
   EmailContent,
+  EmailDocument,
   EmailImage,
   EmailPacing,
   EmailSelection,
@@ -619,78 +622,56 @@ type PrepareInput = {
   outline: Outline | null;
 };
 
-type Proposal = { name: string; page: string; html: string; outline: Outline };
+type Proposal = {
+  path: string;
+  document: EmailDocument;
+  missing: string[];
+  page: string;
+  html: string;
+  outline: Outline;
+};
 
-const CSS_IMAGE_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/gi;
-
-function cssUrl(match: { [index: number]: string | undefined }) {
-  return (match[1] ?? match[2] ?? match[3] ?? "").trim();
-}
-
-async function inlineImages(page: Document) {
-  let failed = 0;
-  await Promise.all(
-    Array.from(page.querySelectorAll("img")).map(async (image) => {
-      const src = image.getAttribute("src") ?? "";
-      if (/^data:image\//i.test(src)) return;
-      try {
-        if (!/^(https?:)?\/\//i.test(src)) throw new Error("immagine locale");
-        image.setAttribute("src", await fetchEmailImage(src.replace(/^\/\//, "https://")));
-      } catch {
-        image.remove();
-        failed += 1;
-      }
-    }),
-  );
-  const remote = new Map<string, string>();
-  const styles = Array.from(page.querySelectorAll("style"));
-  const inline = Array.from(page.querySelectorAll("[style]"));
-  const urls = Array.from([...styles, ...inline])
-    .flatMap((node) => [node.textContent ?? "", node.getAttribute("style") ?? ""])
-    .flatMap((css) => Array.from(css.matchAll(CSS_IMAGE_URL)))
-    .map(cssUrl)
-    .filter(
-      (src) =>
-        src !== "" &&
-        !/^data:image\//i.test(src) &&
-        !src.startsWith("cid:") &&
-        /^(https?:)?\/\//i.test(src),
-    );
-  await Promise.all(
-    Array.from(new Set(urls)).map(async (src) => {
-      try {
-        remote.set(src, await fetchEmailImage(src.replace(/^\/\//, "https://")));
-      } catch {
-        remote.set(src, src);
-      }
-    }),
-  );
-  const replace = (css: string) =>
-    css.replace(CSS_IMAGE_URL, (whole: string, a?: string, b?: string, c?: string) => {
-      const src = (a ?? b ?? c ?? "").trim();
-      const next = remote.get(src);
-      return next && next !== src ? `url("${next}")` : whole;
-    });
-  for (const node of styles) node.textContent = replace(node.textContent ?? "");
-  for (const node of inline) {
-    node.setAttribute("style", replace(node.getAttribute("style") ?? ""));
-  }
-  return failed;
-}
-
-async function readProposal(name: string, content: string) {
-  const page = safeDocument(content);
-  const failed = await inlineImages(page);
-  const original = documentHtml(page);
-  const layout = await readHtmlLayout(original);
-  const outline = describeLayout(layout.html, layout.title, name);
+async function readProposal(path: string, document: EmailDocument, folder: string | null) {
+  const { page, missing } = await proposalPage(document.content, {
+    file: (reference) => readProposalFile(path, folder, reference),
+    download: fetchEmailImage,
+  });
+  const layout = await readHtmlLayout(documentHtml(page));
+  if (!layout.html.trim()) throw new Error("La proposta non contiene testo leggibile.");
+  const outline = describeLayout(layout.html, layout.title, document.name);
   const proposal: Proposal = {
-    name,
-    page: original,
+    path,
+    document,
+    missing,
+    page: layout.page,
     html: layout.html,
     outline: { ...outline, previewText: layout.previewText || outline.previewText },
   };
-  return { proposal, failed };
+  return proposal;
+}
+
+function MissingPictures({
+  names,
+  disabled,
+  onChoose,
+}: {
+  names: string[];
+  disabled: boolean;
+  onChoose: () => void;
+}) {
+  const shown = names.slice(0, 4).join(", ");
+  const others = names.length > 4 ? ` e altre ${names.length - 4}` : "";
+  return (
+    <div className="email-missing" role="status">
+      <span>
+        {names.length === 1 ? "Manca 1 immagine" : `Mancano ${names.length} immagini`}: {shown}
+        {others}. {names.length === 1 ? "Non è" : "Non sono"} accanto al file HTML.
+      </span>
+      <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={onChoose}>
+        Scegli la cartella
+      </Button>
+    </div>
+  );
 }
 
 function StartForm({
@@ -799,17 +780,8 @@ function StartForm({
     try {
       const document = await extractEmailDocument(path);
       if (document.kind === "html") {
-        const { proposal: read, failed } = await readProposal(document.name, document.content);
-        if (!read.html.trim()) throw new Error("La proposta non contiene testo leggibile.");
-        setProposal(read);
+        setProposal(await readProposal(path, document, null));
         toast.success("Proposta caricata", { description: document.name });
-        if (failed > 0) {
-          toast.error(
-            failed === 1
-              ? "Un'immagine non si è potuta copiare: aggiungila dopo con «Allega»."
-              : `${failed} immagini non si sono potute copiare: aggiungile dopo con «Allega».`,
-          );
-        }
         return;
       }
       const html =
@@ -822,6 +794,27 @@ function StartForm({
       setDocumentName(document.name);
       setKeepLayout(document.kind === "layout");
       toast.success("Proposta caricata", { description: document.name });
+      const skipped = document.skipped ?? 0;
+      if (skipped > 0) {
+        toast.error(
+          skipped === 1
+            ? "Un'immagine del documento ha un formato non leggibile."
+            : `${skipped} immagini del documento hanno un formato non leggibile.`,
+        );
+      }
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setDocumentLoading(false);
+    }
+  }
+
+  async function choosePictures(current: Proposal) {
+    const folder = await platform.openFiles({ directory: true, multiple: false });
+    if (typeof folder !== "string") return;
+    setDocumentLoading(true);
+    try {
+      setProposal(await readProposal(current.path, current.document, folder));
     } catch (error) {
       toast.error(errorText(error));
     } finally {
@@ -939,7 +932,7 @@ function StartForm({
               <div className="email-proposal">
                 <div className="email-chips">
                   <span className="email-chip">
-                    <strong>{proposal.name}</strong>
+                    <strong>{proposal.document.name}</strong>
                     <button
                       type="button"
                       disabled={working}
@@ -950,6 +943,13 @@ function StartForm({
                     </button>
                   </span>
                 </div>
+                {proposal.missing.length > 0 && (
+                  <MissingPictures
+                    names={proposal.missing}
+                    disabled={working || documentLoading}
+                    onChoose={() => void choosePictures(proposal)}
+                  />
+                )}
                 <iframe
                   title="Anteprima della proposta"
                   sandbox=""
@@ -1278,7 +1278,7 @@ function Composer({
       let body = what;
       let pasted: EmailImage[] = [];
       if (/<img\b/i.test(what)) {
-        const imported = await importEmailImages(what);
+        const imported = await importEmailImages(await mailPictures(what));
         body = imported.html;
         pasted = imported.images;
         if (imported.dropped > 0) {

@@ -15,6 +15,7 @@ import type {
   EmailPacing,
   EmailSetup,
   LoadedDraft,
+  ProposalFile,
   RecipientList,
   Revision,
   SenderStatus,
@@ -72,6 +73,8 @@ export const previewEmailClient = (
 ) => invoke<ClientPreview>("preview_email_client", { campaignId, client, device, theme });
 export const extractEmailDocument = (path: string) =>
   invoke<EmailDocument>("extract_email_document", { path });
+export const readProposalFile = (path: string, folder: string | null, reference: string) =>
+  invoke<ProposalFile | null>("read_proposal_file", { path, folder, reference });
 export const uploadEmailImage = (path: string) =>
   invoke<EmailImage>("upload_email_image", { path });
 export const fetchEmailImage = (url: string) => invoke<string>("fetch_email_image", { url });

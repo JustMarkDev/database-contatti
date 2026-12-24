@@ -13,7 +13,8 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 vi.mock("../components/ui/confirm-dialog", () => ({ confirmDialog: async () => true }));
 vi.mock("../features/htmlLayout", async (original) => ({
   ...(await original<object>()),
-  readHtmlLayout: vi.fn(async () => ({
+  readHtmlLayout: vi.fn(async (page: string) => ({
+    page,
     html: '<section data-background="#003366"><h1>Proposta</h1></section><p>Testo della proposta</p>',
     title: "Concerto di Natale",
     previewText: "Vieni con noi",
@@ -255,6 +256,37 @@ describe("EmailPage", () => {
     expect(JSON.stringify(drafts)).not.toContain("Riscritta");
     await userEvent.click(screen.getByRole("tab", { name: /Invia/ }));
     expect(await screen.findByText("Parrocchie")).toBeVisible();
+  });
+
+  it("asks for the folder when the photos of a proposal are missing", async () => {
+    backend();
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    vi.mocked(open).mockResolvedValueOnce("C:/a/proposta.html" as never);
+    vi.mocked(open).mockResolvedValueOnce("C:/foto" as never);
+    const original = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "extract_email_document") {
+        return {
+          name: "proposta.html",
+          kind: "html",
+          content: '<h1>Ciao</h1><img src="../f.jpg">',
+        };
+      }
+      if (command === "read_proposal_file") {
+        return args?.folder === "C:/foto"
+          ? { kind: "image", content: "data:image/png;base64,AAAA" }
+          : null;
+      }
+      return original?.(command, args);
+    });
+    render(<EmailPage active onContactsChanged={vi.fn()} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Carica proposta" }));
+    expect(await screen.findByText(/Manca 1 immagine: f\.jpg/)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Scegli la cartella" }));
+    await waitFor(() => expect(screen.queryByText(/Manca 1 immagine/)).not.toBeInTheDocument());
+    expect(screen.getByTitle("Anteprima della proposta").getAttribute("srcdoc")).toContain(
+      "data:image/png;base64,AAAA",
+    );
   });
 
   it("drops a late AI answer once the draft is thrown away", async () => {

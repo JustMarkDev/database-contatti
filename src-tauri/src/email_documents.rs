@@ -1,12 +1,13 @@
 use serde::Serialize;
-use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const MAX_BYTES: usize = 20 * 1024 * 1024;
+const MAX_BYTES: usize = 100 * 1024 * 1024;
 const MAX_DOCX_XML_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TEXT_CHARS: usize = 300_000;
-const MAX_LINKED_BYTES: usize = 20 * 1024 * 1024;
+pub(crate) const MAX_PICTURE_BYTES: u64 = 40 * 1024 * 1024;
+const PAGE_FOLDERS: [&str; 5] = ["_files", "_file", ".files", ".fld", ""];
+const MAX_SEARCHED_ENTRIES: usize = 50_000;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,6 +15,7 @@ pub(crate) struct EmailDocument {
     name: String,
     kind: String,
     content: String,
+    skipped: usize,
 }
 
 fn tag_regex() -> &'static regex::Regex {
@@ -83,213 +85,231 @@ pub(crate) fn document_text(extension: &str, bytes: &[u8]) -> Result<String, Str
     }
 }
 
-fn formatted(extension: &str, bytes: &[u8]) -> Result<(String, String), String> {
+fn formatted(extension: &str, bytes: &[u8]) -> Result<(String, String, usize), String> {
     let html = match extension {
-        "pdf" => crate::pdf_layout::pdf_html(bytes),
-        _ => crate::docx_layout::docx_html(bytes),
+        "pdf" => crate::pdf_layout::pdf_layout(bytes),
+        _ => crate::docx_layout::docx_layout(bytes),
     };
     match html {
-        Ok(html) => Ok(("layout".to_owned(), html)),
+        Ok((html, skipped)) => Ok(("layout".to_owned(), html, skipped)),
         Err(error) => document_text(extension, bytes)
-            .map(|text| ("text".to_owned(), text))
+            .map(|text| ("text".to_owned(), text, 0))
             .map_err(|_| error),
     }
 }
 
-static STYLESHEET_TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r#"(?is)<link\b[^>]*\bstylesheet\b[^>]*>"#).expect("valid link regex")
-});
+fn lookup_name(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().flat_map(char::to_lowercase).collect()
+}
 
-static HREF_VALUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("valid href regex")
-});
-
-static CSS_URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r#"(?is)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)"#)
-        .expect("valid css url regex")
-});
-
-static SRCSET_VALUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r#"(?is)\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("valid srcset regex")
-});
-
-fn inline_srcset(value: &str, folder: &Path, budget: &mut usize) -> String {
-    use base64::Engine;
-    if value.to_ascii_lowercase().contains("data:") {
-        return value.to_owned();
+fn child(folder: &Path, name: &str) -> Option<PathBuf> {
+    let direct = folder.join(name);
+    if direct.exists() {
+        return Some(direct);
     }
-    value
-        .split(',')
-        .filter_map(|candidate| {
-            let candidate = candidate.trim();
-            if candidate.is_empty() {
-                return None;
-            }
-            let mut parts = candidate.split_whitespace();
-            let url = parts.next()?;
-            let descriptor = parts.collect::<Vec<_>>().join(" ");
-            let inlined = linked_file(folder, url, budget)
-                .and_then(|bytes| {
-                    let kind = crate::email_campaigns::sniff_image(&bytes)?;
-                    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    Some(format!("data:{kind};base64,{data}"))
-                })
-                .unwrap_or_else(|| url.to_owned());
-            Some(if descriptor.is_empty() {
-                inlined
-            } else {
-                format!("{inlined} {descriptor}")
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn with_srcset_files(html: &str, folder: &Path, budget: &mut usize) -> String {
-    SRCSET_VALUE
-        .replace_all(html, |captures: &regex::Captures| {
-            let whole = &captures[0];
-            let value = match captures.get(1) {
-                Some(value) => value.as_str(),
-                None => &captures[2],
-            };
-            let inlined = inline_srcset(value, folder, budget);
-            if inlined == value {
-                return whole.to_owned();
-            }
-            let from = whole.find(value).unwrap_or(whole.len());
-            let mut out = String::with_capacity(whole.len());
-            out.push_str(&whole[..from]);
-            out.push_str(&inlined);
-            out.push_str(&whole[from + value.len()..]);
-            out
-        })
-        .into_owned()
-}
-
-fn has_scheme(reference: &str) -> bool {
-    let mut chars = reference.chars();
-    match chars.next() {
-        Some(first) if first.is_ascii_alphabetic() => {}
-        _ => return false,
-    }
-    for ch in chars {
-        if ch == ':' {
-            return true;
-        }
-        if !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')) {
-            return false;
-        }
-    }
-    false
-}
-
-fn is_drive(reference: &str) -> bool {
-    let bytes = reference.as_bytes();
-    bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
-}
-
-fn linked_file(folder: &Path, reference: &str, budget: &mut usize) -> Option<Vec<u8>> {
-    let decoded = crate::discovery::percent_decode(&decode_entities(reference.trim()));
-    let reference = decoded.split(['?', '#']).next()?.trim();
-    if reference.is_empty() {
+    if name.is_ascii() {
         return None;
     }
-    let reference = if reference
+    let wanted = lookup_name(name);
+    std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .find(|entry| lookup_name(&entry.file_name().to_string_lossy()) == wanted)
+        .map(|entry| entry.path())
+}
+
+fn inside(root: &Path, segments: &[String]) -> Option<PathBuf> {
+    let path = segments
+        .iter()
+        .try_fold(root.to_path_buf(), |folder, name| child(&folder, name))?
+        .canonicalize()
+        .ok()?;
+    (path.is_file() && path.starts_with(root)).then_some(path)
+}
+
+fn segments(reference: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in reference.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if out.last().is_some_and(|last| last != "..") {
+                    out.pop();
+                } else {
+                    out.push("..".to_owned());
+                }
+            }
+            _ => out.push(part.to_owned()),
+        }
+    }
+    out
+}
+
+fn spellings(reference: &str) -> Vec<Vec<String>> {
+    let reference = reference.trim();
+    let path = reference
         .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
-    {
-        reference[5..].trim_start_matches('/')
-    } else if has_scheme(reference) && !is_drive(reference) {
-        return None;
-    } else {
-        reference
-    };
-    if reference.is_empty() {
-        return None;
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        .map_or(reference, |_| &reference[5..]);
+    let bare = path.split(['?', '#']).next().unwrap_or_default();
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for spelling in [
+        path.to_owned(),
+        crate::discovery::percent_decode(path),
+        crate::discovery::percent_decode(bare),
+    ] {
+        let parts = segments(&spelling);
+        if !parts.is_empty() && !out.contains(&parts) {
+            out.push(parts);
+        }
     }
-    let candidate = std::path::PathBuf::from(reference);
-    let joined = if candidate.is_absolute() {
-        candidate
-    } else {
-        folder.join(candidate)
-    };
-    let path = joined.canonicalize().ok()?;
-    let size = usize::try_from(std::fs::metadata(&path).ok()?.len()).ok()?;
-    if !path.starts_with(folder) || size > *budget {
+    out
+}
+
+fn within(root: &Path, spelling: &[String]) -> Option<PathBuf> {
+    let absolute = spelling
+        .first()
+        .is_some_and(|first| first.len() == 2 && first.ends_with(':'));
+    if absolute
+        && let Ok(path) = PathBuf::from(spelling.join("/")).canonicalize()
+        && path.is_file()
+        && path.starts_with(root)
+    {
+        return Some(path);
+    }
+    (0..spelling.len()).find_map(|start| {
+        let tail = &spelling[start..];
+        (!tail.iter().any(|part| part == ".."))
+            .then(|| inside(root, tail))
+            .flatten()
+    })
+}
+
+fn beside_page(root: &Path, page: &Path, name: &str) -> Option<PathBuf> {
+    let stem = page.file_stem()?.to_str()?;
+    PAGE_FOLDERS
+        .iter()
+        .find_map(|suffix| inside(root, &[format!("{stem}{suffix}"), name.to_owned()]))
+}
+
+fn only_match(root: &Path, name: &str) -> Option<PathBuf> {
+    let wanted = lookup_name(name);
+    let mut folders = std::collections::VecDeque::from([root.to_path_buf()]);
+    let mut left = MAX_SEARCHED_ENTRIES;
+    let mut found = None;
+    while let Some(folder) = folders.pop_front() {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            left = left.checked_sub(1)?;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                folders.push_back(entry.path());
+            } else if kind.is_file() && lookup_name(&entry.file_name().to_string_lossy()) == wanted
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(entry.path());
+            }
+        }
+    }
+    found
+}
+
+fn locate(page: &Path, chosen: Option<&Path>, reference: &str) -> Option<PathBuf> {
+    let spellings = spellings(reference);
+    let root = page.parent()?.canonicalize().ok()?;
+    let nearby = spellings
+        .iter()
+        .find_map(|spelling| within(&root, spelling))
+        .or_else(|| {
+            spellings
+                .iter()
+                .find_map(|spelling| beside_page(&root, page, spelling.last()?))
+        });
+    if nearby.is_some() {
+        return nearby;
+    }
+    let chosen = chosen?.canonicalize().ok()?;
+    spellings
+        .iter()
+        .find_map(|spelling| within(&chosen, spelling))
+        .or_else(|| {
+            spellings
+                .iter()
+                .find_map(|spelling| only_match(&chosen, spelling.last()?))
+        })
+}
+
+pub(crate) fn picture_type(bytes: &[u8]) -> Option<&'static str> {
+    if let Some(kind) = crate::email_campaigns::sniff_image(bytes) {
+        return Some(kind);
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if bytes.len() > 12 && &bytes[4..8] == b"ftyp" && bytes[8..12].starts_with(b"avi") {
+        return Some("image/avif");
+    }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_ascii_lowercase();
+    let head = head.trim_start_matches('\u{feff}').trim_start();
+    (head.starts_with("<svg")
+        || ["<?xml", "<!--", "<!doctype svg"]
+            .iter()
+            .any(|start| head.starts_with(start))
+            && head.contains("<svg"))
+    .then_some("image/svg+xml")
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProposalFile {
+    kind: String,
+    content: String,
+}
+
+fn proposal_file(page: &Path, chosen: Option<&Path>, reference: &str) -> Option<ProposalFile> {
+    use base64::Engine;
+    let path = locate(page, chosen, reference)?;
+    if std::fs::metadata(&path).ok()?.len() > MAX_PICTURE_BYTES {
         return None;
     }
     let bytes = std::fs::read(&path).ok()?;
-    *budget = budget.checked_sub(bytes.len())?;
-    Some(bytes)
+    if let Some(kind) = picture_type(&bytes) {
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return Some(ProposalFile {
+            kind: "image".to_owned(),
+            content: format!("data:{kind};base64,{data}"),
+        });
+    }
+    path.extension()?
+        .eq_ignore_ascii_case("css")
+        .then(|| ProposalFile {
+            kind: "style".to_owned(),
+            content: crate::parsing::decode_text(&bytes).0,
+        })
 }
 
-fn with_css_files(html: &str, folder: &Path, budget: &mut usize) -> String {
-    use base64::Engine;
-    CSS_URL
-        .replace_all(html, |captures: &regex::Captures| {
-            let reference = captures
-                .get(1)
-                .or_else(|| captures.get(2))
-                .or_else(|| captures.get(3))
-                .map_or("", |value| value.as_str())
-                .trim();
-            if reference.is_empty()
-                || reference.starts_with("data:")
-                || reference.starts_with("http:")
-                || reference.starts_with("https:")
-                || reference.starts_with("cid:")
-                || reference.starts_with('#')
-            {
-                return captures[0].to_owned();
-            }
-            let Some(bytes) = linked_file(folder, reference, budget) else {
-                return captures[0].to_owned();
-            };
-            let Some(kind) = crate::email_campaigns::sniff_image(&bytes) else {
-                return captures[0].to_owned();
-            };
-            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            format!("url(\"data:{kind};base64,{data}\")")
-        })
-        .into_owned()
-}
-
-fn with_linked_files(html: &str, folder: &Path) -> String {
-    use base64::Engine;
-    let Ok(folder) = folder.canonicalize() else {
-        return html.to_owned();
-    };
-    let mut budget = MAX_LINKED_BYTES;
-    let html = STYLESHEET_TAG.replace_all(html, |captures: &regex::Captures| {
-        let tag = &captures[0];
-        HREF_VALUE
-            .captures(tag)
-            .and_then(|href| href.get(1).or_else(|| href.get(2)))
-            .filter(|href| href.as_str().to_ascii_lowercase().contains(".css"))
-            .and_then(|href| linked_file(&folder, href.as_str(), &mut budget))
-            .map(|bytes| crate::parsing::decode_text(&bytes).0)
-            .filter(|css| !css.contains("</"))
-            .map_or_else(|| tag.to_owned(), |css| format!("<style>{css}</style>"))
-    });
-    let html = with_css_files(&html, &folder, &mut budget);
-    let html = with_srcset_files(&html, &folder, &mut budget);
-    let sources: BTreeMap<String, String> = crate::email_campaigns::image_sources(&html)
-        .into_iter()
-        .map(|source| {
-            let inlined = linked_file(&folder, &source, &mut budget).and_then(|bytes| {
-                let kind = crate::email_campaigns::sniff_image(&bytes)?;
-                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                Some(format!("data:{kind};base64,{data}"))
-            });
-            let target = inlined.unwrap_or_else(|| source.clone());
-            (source, target)
-        })
-        .collect();
-    crate::email_campaigns::swap_image_sources(&html, &sources)
+#[tauri::command]
+pub(crate) async fn read_proposal_file(
+    path: String,
+    folder: Option<String>,
+    reference: String,
+) -> Result<Option<ProposalFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        proposal_file(
+            Path::new(&path),
+            folder.as_deref().map(Path::new),
+            &reference,
+        )
+    })
+    .await
+    .map_err(|error| format!("Lettura interrotta: {error}"))
 }
 
 fn html_text(bytes: &[u8]) -> Result<String, String> {
@@ -310,10 +330,10 @@ fn plain_text(bytes: &[u8]) -> Result<String, String> {
 }
 
 fn extract(name: String, extension: String, bytes: &[u8]) -> Result<EmailDocument, String> {
-    let (kind, content) = match extension.as_str() {
+    let (kind, content, skipped) = match extension.as_str() {
         "pdf" | "docx" => formatted(&extension, bytes)?,
-        "html" | "htm" => ("html".to_owned(), html_text(bytes)?),
-        "txt" | "md" | "markdown" => ("text".to_owned(), plain_text(bytes)?),
+        "html" | "htm" => ("html".to_owned(), html_text(bytes)?, 0),
+        "txt" | "md" | "markdown" => ("text".to_owned(), plain_text(bytes)?, 0),
         _ => {
             return Err("Formato non supportato: usa PDF, DOCX, HTML, TXT o Markdown".to_owned());
         }
@@ -322,6 +342,7 @@ fn extract(name: String, extension: String, bytes: &[u8]) -> Result<EmailDocumen
         name,
         kind,
         content,
+        skipped,
     })
 }
 
@@ -341,16 +362,10 @@ pub(crate) async fn extract_email_document(path: String) -> Result<EmailDocument
             .to_ascii_lowercase();
         let metadata = std::fs::metadata(file_path).map_err(|error| error.to_string())?;
         if metadata.len() as usize > MAX_BYTES {
-            return Err("File troppo grande: massimo 20 MB".to_owned());
+            return Err("File troppo grande: massimo 100 MB".to_owned());
         }
         let bytes = std::fs::read(file_path).map_err(|error| error.to_string())?;
-        let mut document = extract(name, extension, &bytes)?;
-        if document.kind == "html"
-            && let Some(folder) = file_path.parent()
-        {
-            document.content = with_linked_files(&document.content, folder);
-        }
-        Ok(document)
+        extract(name, extension, &bytes)
     })
     .await
     .map_err(|error| format!("Lettura interrotta: {error}"))?
@@ -424,67 +439,135 @@ mod tests {
         assert!(latin.content.contains("Città"), "{}", latin.content);
     }
 
-    #[test]
-    fn html_proposals_carry_only_files_from_their_folder() {
-        let root = std::env::temp_dir().join(format!("proposal-{}", uuid::Uuid::new_v4()));
-        let folder = root.join("proposta");
-        std::fs::create_dir_all(folder.join("img uno")).unwrap();
-        let png = [0x89, b'P', b'N', b'G', 1, 2, 3];
-        std::fs::write(folder.join("img uno/logo.png"), png).unwrap();
-        std::fs::write(folder.join("finta.png"), b"segreto").unwrap();
-        std::fs::write(folder.join("stile.css"), "h1{color:#c00000}").unwrap();
-        std::fs::write(root.join("fuori.png"), png).unwrap();
-        let html = with_linked_files(
-            "<link rel=\"stylesheet\" href=\"stile.css\">\
-             <link rel=\"stylesheet\" href=\"https://a.test/b.css\">\
-             <img data-src=\"img%20uno/logo.png\" src=\"img%20uno/logo.png?v=1\"><img src=\"finta.png\">\
-             <img src=\"../fuori.png\"><img src=\"https://a.test/c.png\">\
-             <style>.hero{background-image:url('img%20uno/logo.png')}</style>\
-             <div style=\"background:url(../fuori.png)\"></div>",
-            &folder,
-        );
-        std::fs::remove_dir_all(&root).unwrap();
-        assert!(html.contains("<style>h1{color:#c00000}</style>"), "{html}");
-        assert!(html.contains("https://a.test/b.css"), "{html}");
-        assert_eq!(html.matches("data:image/png;base64,").count(), 2, "{html}");
-        assert!(html.contains("data-src=\"img%20uno/logo.png\""), "{html}");
-        assert!(html.contains("src=\"finta.png\""), "{html}");
-        assert!(html.contains("src=\"../fuori.png\""), "{html}");
-        assert!(html.contains("src=\"https://a.test/c.png\""), "{html}");
-        assert!(html.contains("url(../fuori.png)"), "{html}");
+    const PNG: [u8; 7] = [0x89, b'P', b'N', b'G', 1, 2, 3];
+
+    struct Proposal(PathBuf);
+
+    impl Proposal {
+        fn new(files: &[&str]) -> Self {
+            let root = std::env::temp_dir().join(format!("proposal-{}", uuid::Uuid::new_v4()));
+            for (index, file) in files.iter().enumerate() {
+                let path = root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let mut bytes = PNG.to_vec();
+                bytes.push(index as u8);
+                std::fs::write(path, bytes).unwrap();
+            }
+            std::fs::create_dir_all(root.join("proposta")).unwrap();
+            Self(root)
+        }
+
+        fn finds(&self, chosen: Option<&str>, reference: &str) -> Option<String> {
+            let chosen = chosen.map(|folder| self.0.join(folder));
+            let path = locate(
+                &self.0.join("proposta/Proposta (1).html"),
+                chosen.as_deref(),
+                reference,
+            )?;
+            let root = self.0.canonicalize().unwrap();
+            Some(
+                path.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            )
+        }
+    }
+
+    impl Drop for Proposal {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
-    fn html_proposals_carry_files_from_file_urls_absolute_paths_and_srcset() {
-        let root = std::env::temp_dir().join(format!("proposal-{}", uuid::Uuid::new_v4()));
-        let folder = root.join("proposta");
-        std::fs::create_dir_all(&folder).unwrap();
-        let png = [0x89, b'P', b'N', b'G', 1, 2, 3];
-        std::fs::write(folder.join("foto.png"), png).unwrap();
-        std::fs::write(root.join("fuori.png"), png).unwrap();
-        let file_url = format!(
-            "file:///{}",
-            folder.join("foto.png").to_string_lossy().replace('\\', "/")
+    fn proposal_pictures_are_found_however_the_path_is_written() {
+        let proposal = Proposal::new(&[
+            "proposta/img uno/foto.png",
+            "proposta/foto #1.png",
+            "proposta/citta\u{300}.png",
+            "proposta/Proposta (1)_files/image001.png",
+        ]);
+        let photo = Some("proposta/img uno/foto.png".to_owned());
+        let absolute = proposal.0.join("proposta/img uno/foto.png");
+        let absolute = absolute.to_string_lossy();
+        for reference in [
+            "img uno/foto.png",
+            "./img%20uno/foto.png?v=1",
+            "img uno\\foto.png",
+            "css/../img uno/foto.png",
+            "/img uno/foto.png",
+            "/assets/img uno/foto.png",
+            "file:///C:/Users/altro/Desktop/proposta/img%20uno/foto.png",
+            &absolute,
+            &format!("file:///{}", absolute.replace('\\', "/")),
+        ] {
+            assert_eq!(proposal.finds(None, reference), photo, "{reference}");
+        }
+        assert!(proposal.finds(None, "foto #1.png").is_some());
+        assert!(proposal.finds(None, "foto%20%231.png").is_some());
+        assert!(proposal.finds(None, "citt\u{e0}.png").is_some());
+        assert_eq!(
+            proposal.finds(None, "Proposta_files/image001.png"),
+            Some("proposta/Proposta (1)_files/image001.png".to_owned())
         );
-        let absolute = folder.join("foto.png").to_string_lossy().into_owned();
-        let outside_url = format!(
-            "file:///{}",
-            root.join("fuori.png").to_string_lossy().replace('\\', "/")
+    }
+
+    #[test]
+    fn proposal_pictures_never_come_from_elsewhere_without_asking() {
+        let proposal = Proposal::new(&[
+            "fuori.png",
+            "img/foto.png",
+            "proposta/altro sito/img/logo.png",
+            "foto/a/doppia.png",
+            "foto/b/doppia.png",
+            "foto/c/unica.png",
+        ]);
+        let outside = proposal.0.join("fuori.png");
+        assert_eq!(proposal.finds(None, "../fuori.png"), None);
+        assert_eq!(proposal.finds(None, &outside.to_string_lossy()), None);
+        assert_eq!(proposal.finds(None, "../img/foto.png"), None);
+        assert_eq!(proposal.finds(None, "img/logo.png"), None);
+        assert_eq!(
+            proposal.finds(Some("."), "../img/foto.png"),
+            Some("img/foto.png".to_owned())
         );
-        let html = with_linked_files(
-            &format!(
-                "<img src=\"{file_url}\"><img src=\"{absolute}\">\
-                 <img src=\"{outside_url}\">\
-                 <img srcset=\"foto.png 480w, https://a.test/b.png 800w\" alt=\"x\">\
-                 <img src=\"https://a.test/c.png\">"
-            ),
-            &folder,
+        assert_eq!(
+            proposal.finds(Some("foto"), "immagini/unica.png"),
+            Some("foto/c/unica.png".to_owned())
         );
-        std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(html.matches("data:image/png;base64,").count(), 3, "{html}");
-        assert!(html.contains("https://a.test/b.png 800w"), "{html}");
-        assert!(html.contains(&format!("src=\"{outside_url}\"")), "{html}");
-        assert!(html.contains("src=\"https://a.test/c.png\""), "{html}");
+        assert_eq!(proposal.finds(Some("foto"), "immagini/doppia.png"), None);
+    }
+
+    #[test]
+    fn proposal_files_are_only_pictures_and_stylesheets() {
+        let proposal = Proposal::new(&["proposta/foto.jfif"]);
+        let page = proposal.0.join("proposta/p.html");
+        std::fs::write(proposal.0.join("proposta/finta.png"), b"segreto").unwrap();
+        std::fs::write(proposal.0.join("proposta/note.txt"), b"segreto").unwrap();
+        std::fs::write(proposal.0.join("proposta/stile.css"), "h1{color:red}").unwrap();
+        let read = |reference| proposal_file(&page, None, reference);
+        assert!(
+            read("foto.jfif")
+                .unwrap()
+                .content
+                .starts_with("data:image/png;")
+        );
+        assert_eq!(read("stile.css").unwrap().content, "h1{color:red}");
+        assert!(read("finta.png").is_none());
+        assert!(read("note.txt").is_none());
+    }
+
+    #[test]
+    fn pictures_are_recognised_by_their_content() {
+        assert_eq!(picture_type(&PNG), Some("image/png"));
+        assert_eq!(picture_type(b"BM\0\0"), Some("image/bmp"));
+        assert_eq!(picture_type(b"\0\0\0\x1cftypavif\0"), Some("image/avif"));
+        assert_eq!(
+            picture_type(b"<?xml version=\"1.0\"?>\n<svg></svg>"),
+            Some("image/svg+xml")
+        );
+        assert_eq!(picture_type(b"<html><svg></svg></html>"), None);
     }
 
     #[test]

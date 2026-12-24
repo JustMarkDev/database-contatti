@@ -98,6 +98,17 @@ describe("readHtmlLayout", () => {
     expect(html).toContain('<img src="data:image/png;base64,');
   });
 
+  it("shows what scripts and animations would have revealed", async () => {
+    const parsed = safeDocument(`<style>.reveal{opacity:0}</style>
+      <div class="reveal"><h2>Laboratori</h2><img src="${PIXEL}" width="120" height="80" alt="Foto"></div>
+      <div style="opacity:0;max-height:0px;overflow:hidden">Anteprima nascosta</div><script>go()</script>`);
+    const { html, page } = await readHtmlLayout(documentHtml(parsed));
+    expect(html).toContain("Laboratori");
+    expect(html).toContain('alt="Foto"');
+    expect(html).not.toContain("Anteprima nascosta");
+    expect(page).toContain("opacity: 1 !important");
+  });
+
   it("does not run scripts while reading the page", async () => {
     await readHtmlLayout("<script>parent.hacked=true</script><p onclick='x()'>Ciao</p>");
     expect((window as { hacked?: boolean }).hacked).toBeUndefined();

@@ -929,6 +929,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-updater",
  "tokio",
+ "unicode-normalization",
  "uuid",
  "zip",
  "zstd",

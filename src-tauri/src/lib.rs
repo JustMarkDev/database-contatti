@@ -980,6 +980,7 @@ pub fn run() {
             blacklist::get_blacklist_stats,
             email_campaigns::get_email_setup,
             email_documents::extract_email_document,
+            email_documents::read_proposal_file,
             email_recipients::load_email_recipients,
             email_campaigns::set_nightmail_api_key,
             email_campaigns::save_email_profile,

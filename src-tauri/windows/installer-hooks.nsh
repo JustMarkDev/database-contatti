@@ -1,3 +1,18 @@
+!macro NSIS_HOOK_PREINSTALL
+  Delete "$INSTDIR\database-contatti-mcp.*.old"
+  ${If} ${FileExists} "$INSTDIR\database-contatti-mcp.exe"
+    System::Call 'kernel32::GetTickCount()i.R0'
+    Rename "$INSTDIR\database-contatti-mcp.exe" "$INSTDIR\database-contatti-mcp.$R0.old"
+    Delete "$INSTDIR\database-contatti-mcp.*.old"
+  ${EndIf}
+  ClearErrors
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  Delete "$INSTDIR\database-contatti-mcp.*.old"
+  ClearErrors
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   ReadRegStr $R0 SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\database-contatti" "UninstallString"
   ${If} $R0 != ""

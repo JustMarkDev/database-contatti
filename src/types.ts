@@ -856,7 +856,10 @@ export type EmailDocument = {
   name: string;
   kind: "html" | "text" | "layout";
   content: string;
+  skipped?: number;
 };
+
+export type ProposalFile = { kind: "image" | "style"; content: string };
 
 export type Revision = { subject: string; previewText: string; html: string; changes: string[] };
 
