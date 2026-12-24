@@ -3029,18 +3029,31 @@ pub(crate) struct LoadedDraft {
 pub(crate) fn loaded_draft(campaign: &Value) -> LoadedDraft {
     let draft = &campaign["draft"];
     let field = |key: &str| draft[key].as_str().unwrap_or_default().to_owned();
+    let mut attachments: Vec<String> = Vec::new();
+    let collect = |value: &Value, into: &mut Vec<String>| {
+        if let Some(items) = value.as_array() {
+            for item in items {
+                let id = item
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| item["id"].as_str().map(str::to_owned));
+                if let Some(id) = id.filter(|id| !id.is_empty())
+                    && !into.contains(&id)
+                {
+                    into.push(id);
+                }
+            }
+        }
+    };
+    collect(&draft["attachments"], &mut attachments);
+    collect(&draft["attachmentIds"], &mut attachments);
     LoadedDraft {
         revision: campaign["revision"].as_i64(),
         name: field("name"),
         subject: field("subject"),
         preview_text: field("previewText"),
         html: without_note(&field("html")),
-        attachments: draft["attachments"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|id| id.as_str().map(str::to_owned))
-            .collect(),
+        attachments,
     }
 }
 
@@ -3364,10 +3377,11 @@ async fn inline_images(nightmail: &Nightmail, attachment_ids: &[String]) -> Vec<
         else {
             continue;
         };
+        let field = |keys: &[&str]| keys.iter().find_map(|key| asset[*key].as_str());
         let (Some(content_id), Some(content_type), Some(content)) = (
-            asset["contentId"].as_str(),
-            asset["contentType"].as_str(),
-            asset["content"].as_str(),
+            field(&["contentId", "content_id", "contentID"]).or_else(|| asset["id"].as_str()),
+            field(&["contentType", "content_type", "mimeType"]),
+            field(&["content", "data", "base64"]),
         ) else {
             continue;
         };
@@ -3382,7 +3396,20 @@ pub(crate) fn resolve_cid_images(html: &str, images: &[(String, String)]) -> Str
     images
         .iter()
         .fold(html.to_owned(), |html, (content_id, data_url)| {
-            html.replace(&format!("cid:{content_id}\""), &format!("{data_url}\""))
+            let double = format!("cid:{content_id}\"");
+            let single = format!("cid:{content_id}'");
+            let pattern = format!(
+                r#"cid:{}(?:@[^"'\s>]*)?(["'\s>])"#,
+                regex::escape(content_id)
+            );
+            match regex::Regex::new(&pattern) {
+                Ok(regex) => regex
+                    .replace_all(&html, format!("{data_url}$1").as_str())
+                    .into_owned(),
+                Err(_) => html
+                    .replace(&double, &format!("{data_url}\""))
+                    .replace(&single, &format!("{data_url}'")),
+            }
         })
 }
 
@@ -5594,6 +5621,18 @@ mod tests {
             resolved,
             r#"<img src="data:image/png;base64,AAA" alt="a"><img src="cid:img-2">"#
         );
+        let html = r#"<img src='cid:img-1'><img src="cid:img-2@nightmail">"#;
+        let resolved = resolve_cid_images(
+            html,
+            &[
+                ("img-1".to_owned(), "data:image/png;base64,AAA".to_owned()),
+                ("img-2".to_owned(), "data:image/png;base64,BBB".to_owned()),
+            ],
+        );
+        assert_eq!(
+            resolved,
+            r#"<img src='data:image/png;base64,AAA'><img src="data:image/png;base64,BBB">"#
+        );
     }
 
     #[test]
@@ -5611,6 +5650,13 @@ mod tests {
         assert_eq!(draft.html, "<p>Testo</p>");
         assert_eq!(draft.preview_text, "");
         assert_eq!(draft.attachments, vec!["attachment_1"]);
+        let draft = loaded_draft(&json!({
+            "draft": {
+                "attachments": [{"id": "a2"}, "a3"],
+                "attachmentIds": ["a4"],
+            },
+        }));
+        assert_eq!(draft.attachments, vec!["a2", "a3", "a4"]);
     }
 
     #[test]

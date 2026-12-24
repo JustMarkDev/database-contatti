@@ -90,6 +90,14 @@ describe("readHtmlLayout", () => {
     expect(html.match(/<img src="data:image\/png;base64,/g)?.length).toBeGreaterThanOrEqual(2);
   });
 
+  it("keeps a picture given only with srcset", async () => {
+    const { html } = await convert(
+      `<img srcset="${PIXEL} 480w" width="120" height="80" alt="Srcset">`,
+    );
+    expect(html).toContain('alt="Srcset"');
+    expect(html).toContain('<img src="data:image/png;base64,');
+  });
+
   it("does not run scripts while reading the page", async () => {
     await readHtmlLayout("<script>parent.hacked=true</script><p onclick='x()'>Ciao</p>");
     expect((window as { hacked?: boolean }).hacked).toBeUndefined();
