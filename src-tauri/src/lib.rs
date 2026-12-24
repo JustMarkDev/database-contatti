@@ -845,8 +845,6 @@ mod tests_schema;
 #[cfg(windows)]
 mod updater;
 
-/// Exercises the delimited import parser from the cargo-fuzz target.
-/// Enabled only by the `fuzzing` feature so the app build is unchanged.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub fn fuzz_parse_delimited(bytes: &[u8]) {

@@ -108,8 +108,6 @@ jobs:
           path: node_modules/.vite/task-cache
           key: ${{ steps.vite-task-cache.outputs.cache-primary-key }}
 
-  # The crate only compiles for Windows and macOS, and the app ships for
-  # Windows only. One Windows runner replaces the old Windows + macOS matrix.
   native-checks:
     name: Windows checks
     needs: detect-changed-areas
