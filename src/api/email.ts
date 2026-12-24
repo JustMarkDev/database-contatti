@@ -37,6 +37,7 @@ export const planEmailCampaign = (input: {
   keepLayout: boolean;
   recipients: RecipientList | null;
   combine: boolean;
+  audience?: CampaignAudience;
 }) => invoke<CampaignPlan>("plan_email_campaign", { ...input, ...aiChoice() });
 export const loadEmailRecipients = (paths: string[], base: RecipientList | null) =>
   invoke<RecipientList>("load_email_recipients", { paths, base });
