@@ -32,10 +32,12 @@ import {
   uploadEmailImage,
 } from "../api/email";
 import {
+  AUDIENCE_KEYS,
   emptyAudience,
   emptyGroup,
   forgetAudience,
   hasAnyFilter,
+  joinRequests,
   loadSession,
   planRequest,
   recallAudience,
@@ -44,6 +46,7 @@ import {
   usesDatabase,
   withRecipientList,
 } from "../features/emailSession";
+import { formatContactKind } from "../features/contactFormat";
 import { describeLayout, documentHtml, readHtmlLayout, safeDocument } from "../features/htmlLayout";
 import {
   cleanDocumentHtml,
@@ -89,15 +92,9 @@ const STATE_LABELS: Record<string, string> = {
   canceled: "Annullata",
 };
 
-const AUDIENCE_GROUPS: {
-  key: "category" | "subcategory" | "macroarea" | "regione";
-  label: string;
-}[] = [
-  { key: "category", label: "Categoria" },
-  { key: "subcategory", label: "Tipo" },
-  { key: "macroarea", label: "Zona" },
-  { key: "regione", label: "Regione" },
-];
+const PERSONAL_REQUEST = "contatti personali";
+
+const contactKindLabel = (kind: string) => `Contatto ${formatContactKind(kind).toLowerCase()}`;
 
 const RECIPIENT_EXTENSIONS = [
   "txt",
@@ -112,8 +109,7 @@ const RECIPIENT_EXTENSIONS = [
   "pdf",
 ];
 
-const RECIPIENT_NOTE =
-  "Partono anche indirizzi fuori dal database o con più categorie. Caricando l'elenco confermi di poter scrivere a queste persone.";
+const RECIPIENT_NOTE = "Inviando confermi di poter scrivere a questi contatti.";
 
 async function pickRecipients(base: RecipientList | null): Promise<RecipientList | null> {
   const selected = await platform.openFiles({
@@ -152,13 +148,13 @@ function errorText(error: unknown) {
 }
 
 function SelectionChips({
-  label,
   selection,
+  format = (value) => value,
   disabled,
   onChange,
 }: {
-  label: string;
   selection: EmailSelection;
+  format?: (value: string) => string;
   disabled?: boolean;
   onChange: (selection: EmailSelection) => void;
 }) {
@@ -169,18 +165,13 @@ function SelectionChips({
   return (
     <>
       {chips.map(({ value, excluded }) => (
-        <span
-          key={`${excluded}-${value}`}
-          className="email-chip"
-          data-excluded={excluded}
-          title={excluded ? `${label} esclusa` : label}
-        >
+        <span key={`${excluded}-${value}`} className="email-chip" data-excluded={excluded}>
           {excluded && <span className="text-faint">tranne</span>}
-          <strong>{value}</strong>
+          <strong>{format(value)}</strong>
           <button
             type="button"
             disabled={disabled}
-            aria-label={`Togli ${value}`}
+            aria-label={`Togli ${format(value)}`}
             onClick={() =>
               onChange(
                 excluded
@@ -530,7 +521,7 @@ function MessageEditor({
       className="native-textarea email-start-message"
       data-empty={empty}
       data-page={page || undefined}
-      data-placeholder="Due righe sull'idea, oppure incolla l'email già pronta, anche da Google Docs con le immagini."
+      data-placeholder="Scrivi l'idea o incolla l'email pronta"
       onInput={sync}
       onPaste={paste}
     />
@@ -593,6 +584,7 @@ function StartForm({
   const [recipientsLoading, setRecipientsLoading] = useState(false);
   const [keepLayout, setKeepLayout] = useState(false);
   const [who, setWho] = useState("");
+  const [added, setAdded] = useState<string[]>([]);
   const [message, setMessage] = useState({ text: "", html: "" });
   const [loading, setLoading] = useState(0);
   const [documentName, setDocumentName] = useState<string | null>(null);
@@ -602,22 +594,34 @@ function StartForm({
   );
   const rich = needsRichMessage(message.text, message.html);
   const images = (message.html.match(/<img\b/gi) ?? []).length;
+  const audience = joinRequests(added, who);
   const ready = proposal !== null || Boolean(message.text.trim()) || images > 0;
   const note = documentLoading
     ? "Leggo la proposta…"
     : loading
       ? "Copio le immagini…"
-      : proposal
-        ? `Proposta caricata da ${proposal.name}: parole, colori e immagini restano com'erano, l'IA scrive solo l'oggetto.`
-        : documentName
-          ? keepLayout
-            ? `Proposta caricata da ${documentName}: titoli, colori e immagini restano com'erano, l'IA scrive solo l'oggetto.`
-            : `Proposta caricata da ${documentName}: l'IA la impagina senza cambiare le parole.`
-          : images
-            ? `${images === 1 ? "1 immagine" : `${images} immagini`} incluse. L'IA impagina senza cambiare le parole.`
-            : rich
-              ? "Testo incollato: l'IA lo impagina senza cambiare le parole."
-              : "";
+      : documentName && !proposal
+        ? documentName
+        : images
+          ? images === 1
+            ? "1 immagine"
+            : `${images} immagini`
+          : "";
+
+  function addRequest(request: string) {
+    const wanted = request.trim();
+    if (!wanted) return;
+    setAdded((current) =>
+      current.some((item) => item.toLowerCase() === wanted.toLowerCase())
+        ? current
+        : [...current, wanted],
+    );
+  }
+
+  function addTyped() {
+    addRequest(who);
+    setWho("");
+  }
 
   async function loadRecipients() {
     setRecipientsLoading(true);
@@ -694,7 +698,7 @@ function StartForm({
                 ? cleanPastedHtml(message.html)
                 : message.text.trim();
             onPrepare({
-              who: who.trim(),
+              who: audience,
               message: proposal?.html ?? body,
               outline:
                 proposal?.outline ??
@@ -717,30 +721,67 @@ function StartForm({
                 {recipientsLoading ? "Leggo…" : recipients ? "Aggiungi elenco" : "Carica elenco"}
               </Button>
             </div>
-            {recipients && (
+            {(recipients || added.length > 0) && (
               <div className="email-chips">
-                <RecipientChip
-                  list={recipients}
-                  disabled={busy}
-                  onRemove={() => setRecipients(null)}
-                />
+                {recipients && (
+                  <RecipientChip
+                    list={recipients}
+                    disabled={busy}
+                    onRemove={() => setRecipients(null)}
+                  />
+                )}
+                {added.map((request) => (
+                  <span className="email-chip" key={request}>
+                    <strong>{request}</strong>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      aria-label={`Togli ${request}`}
+                      onClick={() =>
+                        setAdded((current) => current.filter((item) => item !== request))
+                      }
+                    >
+                      &times;
+                    </button>
+                  </span>
+                ))}
               </div>
             )}
-            <Input
-              aria-label="A chi la mandi"
-              value={who}
-              onChange={(event) => setWho(event.target.value)}
-              placeholder={
-                recipients
-                  ? "Aggiungi anche dal database: es. parrocchie del Nord (facoltativo)"
-                  : "Es. parrocchie del Nord"
-              }
-            />
-            <span className="email-source-hint">
-              {recipients
-                ? RECIPIENT_NOTE
-                : "Puoi anche caricare i tuoi indirizzi: TXT, CSV, Excel, ODS, DOCX o PDF."}
-            </span>
+            <div className="email-inline-ask">
+              <Input
+                aria-label="A chi la mandi"
+                value={who}
+                onChange={(event) => setWho(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  addTyped();
+                }}
+                placeholder="Es. parrocchie del Nord"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!who.trim() || busy}
+                onClick={addTyped}
+              >
+                Aggiungi
+              </Button>
+            </div>
+            {!added.includes(PERSONAL_REQUEST) && (
+              <div className="email-chips">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => addRequest(PERSONAL_REQUEST)}
+                >
+                  + Contatti personali
+                </Button>
+              </div>
+            )}
           </div>
           <div className="email-source">
             <div className="email-source-head">
@@ -759,7 +800,7 @@ function StartForm({
             {proposal ? (
               <div className="email-proposal">
                 <div className="email-chips">
-                  <span className="email-chip" title="Proposta caricata">
+                  <span className="email-chip">
                     <strong>{proposal.name}</strong>
                     <button
                       type="button"
@@ -786,9 +827,6 @@ function StartForm({
                 page={keepLayout}
               />
             )}
-            <span className="email-source-hint">
-              PDF, DOCX, HTML o testo già pronti. Se hai già l'HTML definitivo, caricalo qui.
-            </span>
           </div>
           <div className="email-start-foot">
             <span className="settings-note" aria-live="polite">
@@ -796,7 +834,7 @@ function StartForm({
             </span>
             <Button
               type="submit"
-              disabled={(!who.trim() && !recipients) || !ready || busy || loading > 0}
+              disabled={(!audience && !recipients) || !ready || busy || loading > 0}
             >
               <Icon name="sparkle" size={16} className="size-4" />
               {busy ? "Preparo l'email…" : "Prepara l'email"}
@@ -818,7 +856,7 @@ function RecipientChip({
   onRemove: () => void;
 }) {
   return (
-    <span className="email-chip" title="Elenco caricato">
+    <span className="email-chip">
       <strong>{list.name}</strong>
       <button type="button" disabled={disabled} aria-label="Togli elenco" onClick={onRemove}>
         &times;
@@ -943,7 +981,7 @@ function Composer({
     if (ready?.verdict === "ramp_required") setPacingMode("recommended");
   }, [ready?.verdict]);
   const revise = useCallback(
-    async (instruction: string, label: string) => {
+    async (instruction: string, label: string, problems: string[] = []) => {
       if (!content) return false;
       setAiBusy(label);
       try {
@@ -954,7 +992,7 @@ function Composer({
           html: content.html,
           images: images.map(({ src, name }) => ({ src, name })),
           instruction,
-          problems: [],
+          problems,
           audience: plan?.summary ?? "",
         });
         const next = {
@@ -1480,9 +1518,7 @@ function Composer({
   const aiChanges = ai ? (
     <div className="email-ai-changes">
       <span>
-        {scoreChange
-          ? `Voto da ${scoreChange.from} a ${scoreChange.to}.`
-          : "Email modificata. Il voto complessivo dipende anche da dominio, indirizzo e rodaggio."}
+        {scoreChange ? `Voto da ${scoreChange.from} a ${scoreChange.to}.` : "Email modificata."}
       </span>
       <button
         type="button"
@@ -1620,8 +1656,8 @@ function Composer({
               <p className="email-completing" role="status">
                 <span className="email-spinner" aria-hidden />
                 {completing.audience
-                  ? "L'email è pronta com'era. L'IA sta scrivendo l'oggetto e scegliendo i destinatari: puoi già lavorarci."
-                  : "L'email è pronta com'era. L'IA sta scrivendo l'oggetto: puoi già lavorarci."}
+                  ? "L'IA sta scrivendo l'oggetto e scegliendo i destinatari…"
+                  : "L'IA sta scrivendo l'oggetto…"}
               </p>
             )}
 
@@ -1655,6 +1691,7 @@ function Composer({
                     busy={working}
                     error={problem}
                     overlay={aiBusy}
+                    onImprove={(problems) => void revise("", "Ritocco l'email…", problems)}
                   />
                 )}
               </div>
@@ -1788,8 +1825,10 @@ function Composer({
                           Salta {number(preview.list.recent)} già contattati negli ultimi 30 giorni
                         </label>
                       )}
-                      <p className="settings-note">{RECIPIENT_NOTE}</p>
                     </>
+                  )}
+                  {(recipientList || Boolean(preview?.personal)) && (
+                    <p className="settings-note">{RECIPIENT_NOTE}</p>
                   )}
                   <div className="email-audience-groups" hidden={!databaseFiltered}>
                     {plan.audience.groups.map((group, index) => (
@@ -1808,11 +1847,11 @@ function Composer({
                           </div>
                         )}
                         <div className="email-chips">
-                          {AUDIENCE_GROUPS.map(({ key, label }) => (
+                          {AUDIENCE_KEYS.map((key) => (
                             <SelectionChips
                               key={key}
-                              label={label}
                               selection={group[key]}
+                              format={key === "contactKind" ? contactKindLabel : undefined}
                               disabled={locked}
                               onChange={(selection) =>
                                 updateAudienceGroup(index, { [key]: selection })
@@ -1835,7 +1874,7 @@ function Composer({
                             </span>
                           )}
                           {group.excludeUnknownArea && (
-                            <span className="email-chip" data-excluded="true" title="Zona esclusa">
+                            <span className="email-chip" data-excluded="true">
                               <span className="text-faint">tranne</span>
                               <strong>Senza zona</strong>
                               <button
@@ -1876,9 +1915,9 @@ function Composer({
                   onChange={(event) => setAudienceAsk(event.target.value)}
                   placeholder={
                     databaseFiltered
-                      ? "Cambia: es. solo Lombardia"
+                      ? "Es. solo Lombardia"
                       : recipientList
-                        ? "Aggiungi dal database: es. parrocchie del Nord"
+                        ? "Es. contatti personali"
                         : "Es. parrocchie del Nord"
                   }
                 />

@@ -2666,11 +2666,6 @@
   justify-content: space-between;
   gap: 8px 12px;
 }
-.email-source-hint {
-  color: var(--faint);
-  font-size: 0.75rem;
-  line-height: 1.5;
-}
 .email-start-message {
   min-height: 7.5rem;
   max-height: 26rem;
@@ -3328,19 +3323,23 @@
 }
 .email-score-row {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
   font-variant-numeric: tabular-nums;
 }
-.email-score-row > span:last-child {
+.email-score-row > strong {
   flex-shrink: 0;
 }
 .email-score-note {
   color: var(--muted);
 }
-.email-score-foot {
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
+.email-score-reason {
+  display: flex;
+  min-height: 24px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
 }
 .email-stamp[data-tone="good"] {
   --stamp: var(--success);

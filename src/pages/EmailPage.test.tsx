@@ -41,6 +41,7 @@ const plan = {
       {
         category: { include: ["Parrocchie"], exclude: [] },
         subcategory: { include: [], exclude: [] },
+        contactKind: { include: [], exclude: [] },
         macroarea: { include: [], exclude: [] },
         regione: { include: [], exclude: [] },
         includeUnknownArea: false,
@@ -60,7 +61,6 @@ const finding: CheckFinding = {
   category: "content",
   severity: "warning",
   title: "Parole da spam",
-  fix: "Togli «gratis»",
   area: "Testo",
   fixable: true,
   hint: "Remove spammy wording",
@@ -290,31 +290,118 @@ describe("EmailPage", () => {
     expect(screen.getByText("Parrocchie")).toBeVisible();
   });
 
+  it("adds personal contacts from the first screen next to an uploaded list", async () => {
+    backend();
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    vi.mocked(open).mockResolvedValue(["a.csv"] as never);
+    const list = { id: "l1", name: "a.csv", skipRecent: true };
+    const [group] = plan.audience.groups;
+    const personal = {
+      ...group,
+      category: { include: [], exclude: [] },
+      contactKind: { include: ["personale"], exclude: [] },
+    };
+    const original = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "load_email_recipients") return list;
+      if (command === "plan_email_campaign") {
+        return { ...plan, audience: { groups: [group, personal], list, combine: true } };
+      }
+      if (command === "preview_campaign_audience") {
+        return { total: 70, byArea: [], sample: [], recentlyMailed: 0, personal: 11 };
+      }
+      return original?.(command, args);
+    });
+    render(<EmailPage active onContactsChanged={vi.fn()} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Carica elenco" }));
+    await userEvent.click(await screen.findByRole("button", { name: "+ Contatti personali" }));
+    expect(screen.getByRole("button", { name: "Togli contatti personali" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "+ Contatti personali" })).not.toBeInTheDocument();
+    const who = screen.getByLabelText("A chi la mandi");
+    const add = screen.getByRole("button", { name: "Aggiungi" });
+    expect(add).toBeDisabled();
+    await userEvent.type(who, "scuole");
+    await userEvent.click(add);
+    expect(who).toHaveValue("");
+    await userEvent.click(screen.getByRole("button", { name: "Togli scuole" }));
+    await userEvent.type(who, "parrocchie{Enter}");
+    expect(screen.getByRole("button", { name: "Togli parrocchie" })).toBeVisible();
+    await userEvent.type(screen.getByLabelText("Cosa vuoi dire"), "Nuovo spettacolo");
+    await userEvent.click(screen.getByRole("button", { name: "Prepara l'email" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "plan_email_campaign",
+        expect.objectContaining({
+          request: expect.stringContaining("Destinatari: contatti personali; parrocchie"),
+          recipients: list,
+          combine: true,
+        }),
+      ),
+    );
+    await userEvent.click(await screen.findByRole("tab", { name: /Invia/ }));
+    expect(await screen.findByText("Contatto personale")).toBeVisible();
+    expect(await screen.findByText(/confermi di poter scrivere/)).toBeVisible();
+  });
+
   it("explains the score when hovering the badge", async () => {
     backend({ findings: [finding] });
     render(<EmailPage active onContactsChanged={() => undefined} />);
     await prepare();
     await userEvent.hover(await screen.findByRole("button", { name: /Voto Nightmail/ }));
-    expect(await screen.findByText("92 su 100: ecco cosa toglie punti")).toBeVisible();
-    expect(screen.getByText("Parole da spam. Togli «gratis»")).toBeVisible();
+    expect(await screen.findByText("Parole da spam")).toBeVisible();
+    expect(screen.getByText("−30")).toBeVisible();
   });
 
-  it("splits lost points between the email and the sender", () => {
+  it("retouches the email for one reason of the score only", async () => {
+    backend({ findings: [finding, { ...finding, title: "Link sospetto", fixable: false }] });
+    render(<EmailPage active onContactsChanged={() => undefined} />);
+    await prepare();
+    await userEvent.hover(await screen.findByRole("button", { name: /Voto Nightmail/ }));
+    await screen.findByText("Link sospetto");
+    expect(screen.queryByRole("button", { name: /Link sospetto/ })).not.toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Migliora con l'IA: Parole da spam" }),
+    );
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "revise_email_campaign",
+        expect.objectContaining({
+          input: expect.objectContaining({ problems: [finding.hint], instruction: "" }),
+        }),
+      ),
+    );
+    expect(await screen.findByLabelText("Oggetto")).toHaveValue("Nuovo");
+  });
+
+  it("offers the AI only for reasons that depend on the email", () => {
     const check: ContentCheck = {
       score: 89,
       grade: "B",
       categories: [
         { id: "content", label: "Contenuto", score: 80, weight: 25 },
         { id: "reputation", label: "Reputazione", score: 40, weight: 10 },
-        { id: "size", label: "Peso", score: 100, weight: 65 },
+        { id: "size", label: "Peso", score: 100, weight: 45 },
+        { id: "rendering", label: "Resa", score: 80, weight: 20 },
       ],
-      findings: [finding],
+      findings: [
+        finding,
+        { ...finding, title: "In rodaggio", category: "reputation" },
+        {
+          ...finding,
+          title: "Resa diversa",
+          category: "rendering",
+          severity: "info",
+          hint: "Radius",
+        },
+      ],
     };
-    const { rows, fromText, elsewhere } = scoreReasons(check);
-    expect(rows.map((row) => row.id)).toEqual(["reputation", "content", "size"]);
-    expect(fromText).toBeCloseTo(5);
-    expect(elsewhere).toBeCloseTo(6);
-    expect(rows[1].reasons).toEqual([{ title: finding.title, fix: finding.fix }]);
+    const rows = scoreReasons(check);
+    expect(rows.map((row) => row.id)).toEqual(["reputation", "content", "rendering"]);
+    expect(rows[0].problems).toEqual([]);
+    expect(rows[0].reasons).toEqual([{ title: "In rodaggio", problems: [] }]);
+    expect(rows[1].reasons).toEqual([{ title: finding.title, problems: [finding.hint] }]);
+    expect(rows[1].problems).toEqual([]);
+    expect(rows[2].problems).toEqual(["Radius"]);
   });
 
   it("keeps a DOCX layout and sends it to an uploaded list", async () => {
@@ -543,6 +630,7 @@ describe("EmailPage", () => {
               {
                 category: { include: [], exclude: [] },
                 subcategory: { include: ["Salesiani"], exclude: [] },
+                contactKind: { include: [], exclude: [] },
                 macroarea: { include: ["Nord"], exclude: [] },
                 regione: { include: [], exclude: [] },
                 includeUnknownArea: true,
@@ -551,6 +639,7 @@ describe("EmailPage", () => {
               {
                 category: { include: [], exclude: [] },
                 subcategory: { include: ["Primaria"], exclude: [] },
+                contactKind: { include: [], exclude: [] },
                 macroarea: { include: [], exclude: [] },
                 regione: { include: [], exclude: [] },
                 includeUnknownArea: false,

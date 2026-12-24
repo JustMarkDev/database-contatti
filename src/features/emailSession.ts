@@ -12,12 +12,19 @@ const SESSION_KEY = "email.session.v1";
 const AUDIENCES_KEY = "email.audiences.v1";
 const PASTED_MESSAGE_CHARS = 280;
 
-export const AUDIENCE_KEYS = ["category", "subcategory", "macroarea", "regione"] as const;
+export const AUDIENCE_KEYS = [
+  "category",
+  "subcategory",
+  "contactKind",
+  "macroarea",
+  "regione",
+] as const;
 type AudienceKey = (typeof AUDIENCE_KEYS)[number];
 
 export const emptyGroup = (): AudienceGroup => ({
   category: { include: [], exclude: [] },
   subcategory: { include: [], exclude: [] },
+  contactKind: { include: [], exclude: [] },
   macroarea: { include: [], exclude: [] },
   regione: { include: [], exclude: [] },
   includeUnknownArea: false,
@@ -52,6 +59,13 @@ export function withRecipientList(
     list,
     combine: true,
   };
+}
+
+export function joinRequests(added: string[], typed: string) {
+  return [...added, typed]
+    .map((request) => request.trim())
+    .filter((request) => request !== "")
+    .join("; ");
 }
 
 export function looksPasted(message: string) {
@@ -105,26 +119,25 @@ function isSelection(value: unknown) {
   );
 }
 
-function isGroup(value: unknown): value is AudienceGroup {
-  return (
-    isObject(value) &&
-    typeof value.includeUnknownArea === "boolean" &&
-    typeof value.excludeUnknownArea === "boolean" &&
-    AUDIENCE_KEYS.every((key) => isSelection(value[key]))
-  );
+function storedSelection(value: Record<string, unknown>, key: AudienceKey): unknown {
+  if (key === "contactKind" && value[key] === undefined) return { include: [], exclude: [] };
+  return value[key];
 }
 
-function legacyGroup(value: Record<string, unknown>): AudienceGroup | null {
+function parseGroup(value: unknown, legacy: boolean): AudienceGroup | null {
+  if (!isObject(value)) return null;
   if (typeof value.includeUnknownArea !== "boolean") return null;
-  if (!AUDIENCE_KEYS.every((key) => isSelection(value[key]))) return null;
-  const selection = (key: AudienceKey) => value[key] as EmailSelection;
+  if (!legacy && typeof value.excludeUnknownArea !== "boolean") return null;
+  if (!AUDIENCE_KEYS.every((key) => isSelection(storedSelection(value, key)))) return null;
+  const selection = (key: AudienceKey) => storedSelection(value, key) as EmailSelection;
   return {
     category: selection("category"),
     subcategory: selection("subcategory"),
+    contactKind: selection("contactKind"),
     macroarea: selection("macroarea"),
     regione: selection("regione"),
     includeUnknownArea: value.includeUnknownArea,
-    excludeUnknownArea: false,
+    excludeUnknownArea: !legacy && value.excludeUnknownArea === true,
   };
 }
 
@@ -140,14 +153,18 @@ function isRecipientList(value: unknown): value is RecipientList {
 export function parseAudience(value: unknown): CampaignAudience | null {
   if (!isObject(value)) return null;
   if (Array.isArray(value.groups)) {
-    if (!value.groups.every(isGroup)) return null;
-    const groups = value.groups as AudienceGroup[];
+    const groups: AudienceGroup[] = [];
+    for (const stored of value.groups) {
+      const group = parseGroup(stored, false);
+      if (group === null) return null;
+      groups.push(group);
+    }
     const audience: CampaignAudience = { groups: groups.length > 0 ? groups : [emptyGroup()] };
     if (value.list === undefined || value.list === null) return audience;
     if (!isRecipientList(value.list)) return null;
     return { ...audience, list: value.list, ...(value.combine === true && { combine: true }) };
   }
-  const group = legacyGroup(value);
+  const group = parseGroup(value, true);
   return group ? { groups: [group] } : null;
 }
 

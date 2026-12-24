@@ -23,8 +23,8 @@ bunx tla verification/tla/contactFormat.tla.ts -noTE
 | Model                         | Production code                 | Distinct states | Generated states | Invariants                                                                                                                                                                                                                        |
 | ----------------------------- | ------------------------------- | --------------: | ---------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `contactFormat.tla.ts`        | `src/features/contactFormat.ts` |           1,260 |           41,581 | Formatters return strings; untrusted states match the three known states; method, kind and combined labels match the lookup tables for known, mixed-case and unknown values, including `constructor`, `__proto__` and `toString`. |
-| `emailAudience.tla.ts`        | `src/features/emailSession.ts`  |           1,024 |           12,289 | Audiences built by toggling filters round-trip through `parseAudience` and `isAudience`; two-group audiences round-trip; `emptyAudience()` parses to one empty group; `hasAnyFilter` matches the group/filter specification.      |
-| `emailAudienceParsing.tla.ts` | `src/features/emailSession.ts`  |              27 |              730 | `parseAudience` accepts valid groups, normalizes empty group lists, migrates legacy flat audiences with `excludeUnknownArea: false`, rejects every malformed shape, and agrees with `isAudience`.                                 |
+| `emailAudience.tla.ts`        | `src/features/emailSession.ts`  |           4,096 |           57,345 | Audiences built by toggling filters round-trip through `parseAudience` and `isAudience`; two-group audiences round-trip; `emptyAudience()` parses to one empty group; `hasAnyFilter` matches the group/filter specification.      |
+| `emailAudienceParsing.tla.ts` | `src/features/emailSession.ts`  |              29 |              842 | `parseAudience` accepts valid groups, normalizes empty group lists, migrates legacy flat audiences with `excludeUnknownArea: false`, rejects every malformed shape, and agrees with `isAudience`.                                 |
 | `emailPlan.tla.ts`            | `src/features/emailSession.ts`  |              90 |            8,101 | `looksPasted` matches the HTML/280-character contract; `planRequest` always keeps the trimmed audience, preserves a pasted message, and builds the brief request with `message: null` otherwise.                                  |
 | `pasteHtml.tla.ts`            | `src/features/pasteHtml.ts`     |             132 |            3,037 | `plainTextToHtml` escapes markup, splits paragraphs, keeps single line breaks and trims; `needsRichMessage` matches the length, rich-tag and paragraph-count contract.                                                            |
 
@@ -36,12 +36,12 @@ All five models finish with `0 states left on queue` and no violations.
   containing all known values, case variants, empty/unknown values and JavaScript object prototype
   keys (`constructor`, `__proto__`, `toString`, `valueOf`, `hasOwnProperty`). The prototype keys are
   boundary values for arbitrary strings coming from stored data.
-- `emailAudience.tla.ts`: one editable group with two unknown-area booleans and four filter keys
-  (`category`, `subcategory`, `macroarea`, `regione`). Selections contain at most the single token
+- `emailAudience.tla.ts`: one editable group with two unknown-area booleans and five filter keys
+  (`category`, `subcategory`, `contactKind`, `macroarea`, `regione`). Selections contain at most the single token
   `"Nord"`, toggled on either `include` or `exclude`. A second invariant checks parsing of a
   two-group audience built by duplicating the current group.
-- `emailAudienceParsing.tla.ts`: the state is one of 27 raw inputs selected by `probe`: valid and
-  legacy audiences, empty groups, and malformed values (missing selections or flags, wrong types,
+- `emailAudienceParsing.tla.ts`: the state is one of 29 raw inputs selected by `probe`: valid and
+  legacy audiences, groups saved before `contactKind` existed, empty groups, and malformed values (missing selections or flags, wrong types,
   non-string items, non-object groups, invalid group lists, `null`, numbers, strings, arrays and `{}`).
 - `emailPlan.tla.ts`: `who` ranges over 5 strings; `what` ranges over 18 strings covering empty and
   padded text, plain HTML tags, uppercase and multiline tags, non-tag angle brackets, newlines, 280
