@@ -7,7 +7,7 @@ default-run = "database-contatti"
 
 [lib]
 name = "database_contatti_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -51,6 +51,12 @@ fuzzing = []
 rusqlite = { version = "0.44", features = ["backup", "bundled", "trace"] }
 proptest = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.test]
 opt-level = 1
