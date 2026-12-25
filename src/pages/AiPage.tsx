@@ -45,6 +45,10 @@ const CASCADE_REQUEST: AiStartRequest = {
   cheapSkipSubAbove: 0.88,
 };
 
+const SUBQ_CHECK_MS = 5_000;
+const OPENCODE_RETRY_MS = 15_000;
+const OPENCODE_READY_RECHECK_MS = 5 * 60_000;
+
 type Props = {
   active: boolean;
   onContactsChanged: () => void;
@@ -124,29 +128,45 @@ export function AiPage({
   useEffect(() => {
     if (!active) return;
     let cancelled = false;
+    let opencodePending = false;
+    let opencodeReady = false;
+    let opencodeCheckedAt = 0;
     setAvailabilityLoading(true);
-    const check = () => {
-      const pending = [
-        detectSubq()
-          .then((value) => {
-            if (!cancelled) setSubq(value);
-          })
-          .catch(() => {}),
-        detectOpencode()
-          .then((value) => {
-            if (!cancelled) setOpencode(value);
-          })
-          .catch(() => {}),
-      ];
-      void Promise.all(pending).then(() => {
-        if (!cancelled) setAvailabilityLoading(false);
-      });
+    const checkSubq = () =>
+      detectSubq()
+        .then((value) => {
+          if (!cancelled) setSubq(value);
+        })
+        .catch(() => {});
+    const checkOpencode = async () => {
+      if (opencodePending) return;
+      opencodePending = true;
+      try {
+        const value = await detectOpencode();
+        opencodeReady = value.available;
+        if (!cancelled) setOpencode(value);
+      } catch {
+        opencodeReady = false;
+      } finally {
+        opencodePending = false;
+        opencodeCheckedAt = Date.now();
+      }
     };
-    check();
-    const interval = window.setInterval(check, 5_000);
+    const tick = () => {
+      void checkSubq();
+      const wait = opencodeReady ? OPENCODE_READY_RECHECK_MS : OPENCODE_RETRY_MS;
+      if (Date.now() - opencodeCheckedAt >= wait) void checkOpencode();
+    };
+    const onFocus = () => void checkOpencode();
+    void Promise.all([checkSubq(), checkOpencode()]).then(() => {
+      if (!cancelled) setAvailabilityLoading(false);
+    });
+    const interval = window.setInterval(tick, SUBQ_CHECK_MS);
+    window.addEventListener("focus", onFocus);
     return () => {
       cancelled = true;
       window.clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
     };
   }, [active]);
 
