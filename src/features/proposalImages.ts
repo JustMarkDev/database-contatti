@@ -31,6 +31,11 @@ function opaque(pen: CanvasRenderingContext2D, width: number, height: number) {
   return true;
 }
 
+function holdsPhoto(svg: string) {
+  const [head, body] = [svg.slice(0, svg.indexOf(",")), svg.slice(svg.indexOf(",") + 1)];
+  return /;base64$/i.test(head) && atob(body.replace(/\s/g, "")).includes("<image ");
+}
+
 export async function mailPicture(src: string): Promise<string> {
   const gif = /^data:image\/gif/i.test(src);
   if (MAIL_PICTURE.test(src) && src.length <= (gif ? GIF_CHARS : LIGHT_CHARS)) return src;
@@ -47,7 +52,8 @@ export async function mailPicture(src: string): Promise<string> {
   if (!pen) throw new Error("Immagine non leggibile.");
   pen.imageSmoothingQuality = "high";
   pen.drawImage(image, 0, 0, canvas.width, canvas.height);
-  const type = !vector && opaque(pen, canvas.width, canvas.height) ? "image/jpeg" : "image/png";
+  const photo = !vector || holdsPhoto(src);
+  const type = photo && opaque(pen, canvas.width, canvas.height) ? "image/jpeg" : "image/png";
   return canvas.toDataURL(type, 0.86);
 }
 

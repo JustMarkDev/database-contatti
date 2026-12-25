@@ -1,11 +1,14 @@
 use crate::document_layout::{
-    Align, Block, Kind, Span, render, rgb_color, safe_href, spans_have_text, visible_background,
+    Align, Block, Kind, Span, button_text, light, render, rgb_color, safe_href, spans_have_text,
+    visible_background,
 };
+use crate::photo_text::{Frame, Lettering, MAX_PHOTO_CHARS, Panel, compose, description};
 use base64::Engine;
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Encoding, Object, ObjectId, Stream};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+const LETTER_GAP: char = '\u{2009}';
 const MAX_PAGES: usize = 40;
 const MAX_FORM_DEPTH: usize = 6;
 const MAX_CONTENT_BYTES: usize = 64 * 1024 * 1024;
@@ -15,6 +18,9 @@ const MAX_IMAGES: usize = 60;
 const MAX_PIECES: usize = 200_000;
 const MAX_COLUMNS: usize = 4;
 const GUTTER: f64 = 14.0;
+const OPAQUE: f64 = 0.9;
+const VEIL: f64 = 0.3;
+const MIN_PHOTO: (f64, f64) = (150.0, 60.0);
 const PX_PER_PT: f64 = 4.0 / 3.0;
 const BULLETS: [char; 14] = [
     '•', '●', '▪', '■', '◦', '○', '‣', '·', '➢', '✓', '✔', '\u{f0b7}', '\u{f0a7}', '\u{f0d8}',
@@ -115,6 +121,16 @@ impl Area {
             right: self.right.max(other.right),
             top: self.top.max(other.top),
         }
+    }
+
+    fn common(&self, other: &Self) -> Option<Self> {
+        let area = Self {
+            left: self.left.max(other.left),
+            bottom: self.bottom.max(other.bottom),
+            right: self.right.min(other.right),
+            top: self.top.min(other.top),
+        };
+        (area.right > area.left && area.top > area.bottom).then_some(area)
     }
 
     fn contains(&self, x: f64, y: f64) -> bool {
@@ -294,6 +310,8 @@ struct State {
     scale: f64,
     leading: f64,
     rise: f64,
+    alpha: f64,
+    clip: Option<Area>,
 }
 
 #[derive(Debug, Clone)]
@@ -302,11 +320,19 @@ struct Piece {
     baseline: f64,
     span: Span,
     background: Option<String>,
+    fills: usize,
 }
 
 struct Fill {
     area: Area,
     color: Option<String>,
+    alpha: f64,
+}
+
+impl Fill {
+    fn is_solid(&self) -> bool {
+        self.color.is_some() && self.alpha >= OPAQUE
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -314,6 +340,26 @@ struct Picture {
     area: Area,
     src: String,
     id: Option<ObjectId>,
+    pieces: usize,
+    fills: usize,
+    clip: Option<Area>,
+}
+
+impl Picture {
+    fn shown(&self, page: &Area) -> Option<Area> {
+        let area = self.area.common(page)?;
+        match &self.clip {
+            Some(clip) => area.common(clip),
+            None => Some(area),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Photo {
+    src: String,
+    alt: String,
+    href: Option<String>,
 }
 
 struct Page<'a> {
@@ -473,6 +519,16 @@ fn picture_source(document: &Document, stream: &Stream) -> Option<String> {
     ))
 }
 
+fn clipped(current: Option<Area>, paths: &[Area]) -> Option<Area> {
+    let Some(path) = paths.iter().copied().reduce(|a, b| a.joined(&b)) else {
+        return current;
+    };
+    match current {
+        Some(clip) => Some(clip.common(&path).unwrap_or(clip)),
+        None => Some(path),
+    }
+}
+
 impl<'a> Page<'a> {
     fn resource(
         &self,
@@ -555,6 +611,7 @@ impl<'a> Page<'a> {
                 ..Span::default()
             },
             background,
+            fills: self.fills.len(),
         });
     }
 
@@ -569,7 +626,14 @@ impl<'a> Page<'a> {
             return;
         }
         if let Some(src) = picture_source(self.document, stream) {
-            self.pictures.push(Picture { area, src, id });
+            self.pictures.push(Picture {
+                area,
+                src,
+                id,
+                pieces: self.pieces.len(),
+                fills: self.fills.len(),
+                clip: state.clip,
+            });
         } else {
             self.skipped += 1;
         }
@@ -588,6 +652,7 @@ impl<'a> Page<'a> {
                 self.fills.push(Fill {
                     area: *area,
                     color: state.color.clone(),
+                    alpha: state.alpha,
                 });
             }
         }
@@ -611,6 +676,7 @@ impl<'a> Page<'a> {
         let mut line_matrix = IDENTITY;
         let mut paths: Vec<Area> = Vec::new();
         let mut points: Vec<(f64, f64)> = Vec::new();
+        let mut clipping = false;
         for operation in &content.operations {
             let operands = &operation.operands;
             let values = numbers(operands);
@@ -638,6 +704,18 @@ impl<'a> Page<'a> {
                         state.font = Some(name.clone());
                     }
                     state.size = value(0);
+                }
+                "gs" => {
+                    if let Some(Object::Name(name)) = operands.first()
+                        && let Some(alpha) = self
+                            .resource(resources, b"ExtGState", name)
+                            .and_then(|graphics| resolve(document, graphics))
+                            .and_then(dictionary)
+                            .and_then(|graphics| entry(document, graphics, b"ca"))
+                            .and_then(number)
+                    {
+                        state.alpha = alpha;
+                    }
                 }
                 "Tc" => state.char_space = value(0),
                 "Tw" => state.word_space = value(0),
@@ -742,9 +820,17 @@ impl<'a> Page<'a> {
                     points.clear();
                     let stroke = matches!(operation.operator.as_str(), "S" | "s");
                     self.paint(&paths, &state, stroke);
+                    if std::mem::take(&mut clipping) {
+                        state.clip = clipped(state.clip, &paths);
+                    }
                     paths.clear();
                 }
+                "W" | "W*" => clipping = true,
                 "n" => {
+                    paths.extend(Area::of(&points));
+                    if std::mem::take(&mut clipping) {
+                        state.clip = clipped(state.clip, &paths);
+                    }
                     paths.clear();
                     points.clear();
                 }
@@ -797,8 +883,15 @@ enum Shape {
         size: f64,
         background: Option<String>,
     },
-    Picture(String),
+    Picture(Photo),
     Rule,
+    Button {
+        href: String,
+        label: String,
+        color: String,
+        fill: String,
+        behind: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -861,7 +954,10 @@ fn line_elements(mut pieces: Vec<Piece>) -> Vec<Element> {
                         && !spaced
                         && let Some(last) = spans.last_mut()
                     {
-                        last.text.push(' ');
+                        let single = piece.span.text.chars().count() == 1
+                            && gap <= size * 0.45
+                            && last.text.chars().last().is_some_and(char::is_alphanumeric);
+                        last.text.push(if single { LETTER_GAP } else { ' ' });
                     }
                     *area = area.joined(&piece.area);
                     *largest = largest.max(size);
@@ -896,7 +992,25 @@ fn line_elements(mut pieces: Vec<Piece>) -> Vec<Element> {
         lines.extend(current);
     }
     lines.retain(|line| !line.text().trim().is_empty());
+    for line in &mut lines {
+        settle_letter_gaps(line);
+    }
     lines
+}
+
+fn settle_letter_gaps(line: &mut Element) {
+    let text = line.text();
+    let gaps = text.matches(LETTER_GAP).count();
+    if gaps == 0 {
+        return;
+    }
+    let letters = text.chars().filter(|char| char.is_alphanumeric()).count();
+    let spread = gaps >= 3 && gaps * 10 >= letters * 6;
+    if let Shape::Line { spans, .. } = &mut line.content {
+        for span in spans {
+            span.text = span.text.replace(LETTER_GAP, if spread { "" } else { " " });
+        }
+    }
 }
 
 fn mark_bullets(elements: &mut [Element], dots: &[Area]) {
@@ -1057,11 +1171,12 @@ fn flow(elements: Vec<Element>, bounds: (f64, f64), limit: f64) -> Vec<Block> {
                 size,
                 background,
             } => (spans, baseline, size, background),
-            Shape::Picture(src) => {
+            Shape::Picture(Photo { src, alt, href }) => {
                 blocks.extend(open.take().map(|open| open.block));
                 blocks.push(Block::new(Kind::Image {
                     src,
-                    alt: String::new(),
+                    alt,
+                    href,
                     width: if element.area.width() >= width * 0.85 && width > 200.0 {
                         600.0
                     } else {
@@ -1074,6 +1189,26 @@ fn flow(elements: Vec<Element>, bounds: (f64, f64), limit: f64) -> Vec<Block> {
             Shape::Rule => {
                 blocks.extend(open.take().map(|open| open.block));
                 blocks.push(Block::new(Kind::Rule));
+                continue;
+            }
+            Shape::Button {
+                href,
+                label,
+                color,
+                fill,
+                behind,
+            } => {
+                blocks.extend(open.take().map(|open| open.block));
+                blocks.push(
+                    Block::new(Kind::Button {
+                        href,
+                        label,
+                        color,
+                        fill,
+                        align,
+                    })
+                    .on(behind.as_ref()),
+                );
                 continue;
             }
         };
@@ -1097,7 +1232,7 @@ fn flow(elements: Vec<Element>, bounds: (f64, f64), limit: f64) -> Vec<Block> {
                 .next()
                 .map_or(0, |word| word.chars().count());
             let room = limit - current.area.right;
-            let full = room <= first_word as f64 * size * 0.5 + size * 0.8;
+            let full = room <= first_word as f64 * size * 0.6 + size;
             let fits = if item {
                 element.area.left > current.left + size * 0.3
             } else {
@@ -1139,6 +1274,9 @@ fn flow(elements: Vec<Element>, bounds: (f64, f64), limit: f64) -> Vec<Block> {
 fn column_blocks(group: Vec<Vec<Element>>, bounds: (f64, f64)) -> Vec<Block> {
     let mut intervals = columns_of(group.first().map(Vec::as_slice).unwrap_or_default());
     for band in &group {
+        if columns_of(band).len() != intervals.len() {
+            continue;
+        }
         for (own, other) in intervals.iter_mut().zip(columns_of(band)) {
             *own = (own.0.min(other.0), own.1.max(other.1));
         }
@@ -1212,16 +1350,95 @@ fn column_blocks(group: Vec<Vec<Element>>, bounds: (f64, f64)) -> Vec<Block> {
             .filter(|block| !matches!(block.kind, Kind::Image { .. } | Kind::Rule))
             .all(|block| block.background.as_ref() == Some(first))
     });
-    let columns = columns
-        .into_iter()
-        .map(|blocks| {
-            blocks
-                .into_iter()
-                .map(|block| Block::new(block.kind))
-                .collect()
-        })
-        .collect();
     vec![Block::new(Kind::Columns(columns)).on(shared.as_ref())]
+}
+
+fn continues_column(group: &[Vec<Element>], band: &[Element]) -> bool {
+    let ([element], Some(first), Some(last)) = (band, group.first(), group.last()) else {
+        return false;
+    };
+    let Shape::Line { size, .. } = &element.content else {
+        return false;
+    };
+    let columns = columns_of(first);
+    last.iter().any(|above| {
+        let Shape::Line { size: other, .. } = &above.content else {
+            return false;
+        };
+        let gap = above.area.bottom - element.area.top;
+        let next = columns
+            .iter()
+            .map(|column| column.0)
+            .find(|left| *left > above.area.left + GUTTER)
+            .unwrap_or(f64::MAX);
+        (above.area.left - element.area.left).abs() <= 2.0
+            && (size - other).abs() <= size * 0.08
+            && gap <= size * 0.9
+            && element.area.right < next
+    })
+}
+
+fn page_color(fills: &[Fill], page: &Area) -> Option<String> {
+    fills
+        .iter()
+        .rev()
+        .find(|fill| {
+            let width = fill.area.right.min(page.right) - fill.area.left.max(page.left);
+            let height = fill.area.top.min(page.top) - fill.area.bottom.max(page.bottom);
+            width >= page.width() * 0.95 && height >= page.height() * 0.9
+        })
+        .and_then(|fill| visible_background(fill.color.clone()))
+}
+
+fn mark_buttons(elements: &mut [Element], fills: &[Fill], page: &Area) {
+    for element in elements {
+        let Shape::Line {
+            spans,
+            baseline,
+            size,
+            background: Some(fill),
+        } = &element.content
+        else {
+            continue;
+        };
+        let Some(href) = spans
+            .iter()
+            .find_map(|span| span.href.as_deref())
+            .and_then(safe_href)
+        else {
+            continue;
+        };
+        if spans
+            .iter()
+            .any(|span| span.href.as_ref() != Some(&href) && !span.text.trim().is_empty())
+        {
+            continue;
+        }
+        let center = (
+            (element.area.left + element.area.right) / 2.0,
+            baseline + size * 0.3,
+        );
+        let mut under = fills.iter().rev().filter(|fill| {
+            fill.area.height() >= size * 0.9 && fill.area.contains(center.0, center.1)
+        });
+        let framed = under.next().is_some_and(|fill| {
+            fill.area.height() <= size * 5.0 && fill.area.width() <= page.width() * 0.6
+        });
+        let behind = under
+            .map(|below| visible_background(below.color.clone()))
+            .find(|below| below.as_ref() != Some(fill))
+            .flatten();
+        if !framed {
+            continue;
+        }
+        element.content = Shape::Button {
+            href,
+            label: element.text().trim().to_owned(),
+            color: button_text(spans.first().and_then(|span| span.color.as_ref()), fill),
+            fill: fill.clone(),
+            behind,
+        };
+    }
 }
 
 fn page_blocks(elements: Vec<Element>, page: Area) -> Vec<Block> {
@@ -1252,6 +1469,10 @@ fn page_blocks(elements: Vec<Element>, page: Area) -> Vec<Block> {
     for band in bands(elements) {
         let columns = columns_of(&band);
         if columns.len() < 2 {
+            if continues_column(&group, &band) {
+                group.push(band);
+                continue;
+            }
             if !group.is_empty() {
                 blocks.extend(column_blocks(std::mem::take(&mut group), bounds));
             }
@@ -1262,8 +1483,8 @@ fn page_blocks(elements: Vec<Element>, page: Area) -> Vec<Block> {
             blocks.extend(flow(std::mem::take(&mut single), bounds, bounds.1));
         }
         if group
-            .last()
-            .is_some_and(|last| !compatible(&columns_of(last), &columns))
+            .first()
+            .is_some_and(|first| !compatible(&columns_of(first), &columns))
         {
             blocks.extend(column_blocks(std::mem::take(&mut group), bounds));
         }
@@ -1341,13 +1562,159 @@ fn is_page_number(text: &str) -> bool {
             .all(|char| char.is_ascii_digit() || matches!(char, '/' | '-'))
 }
 
-fn page_elements(
-    document: &Document,
-    id: ObjectId,
-    seen_text: &mut HashSet<String>,
-    seen_pictures: &mut BTreeMap<ObjectId, usize>,
-    skipped: &mut usize,
-) -> Option<Vec<Element>> {
+fn covers(picture: &Picture, page: &Area) -> bool {
+    picture
+        .shown(page)
+        .is_some_and(|shown| shown.width() * shown.height() >= page.width() * page.height() * 0.8)
+}
+
+fn letter_photos(page: &mut Page, area: &Area, repeated: &HashSet<ObjectId>) -> Vec<Element> {
+    let mut lettered = Vec::new();
+    let mut pictures = Vec::new();
+    for picture in std::mem::take(&mut page.pictures) {
+        let template =
+            covers(&picture, area) && picture.id.is_some_and(|id| repeated.contains(&id));
+        let photo = if template {
+            None
+        } else {
+            letter_photo(&mut page.pieces, &page.fills, &picture, area)
+        };
+        match photo {
+            Some(element) => lettered.push(element),
+            None => pictures.push(picture),
+        }
+    }
+    page.pictures = pictures;
+    lettered
+}
+
+fn letter_photo(
+    pieces: &mut Vec<Piece>,
+    fills: &[Fill],
+    picture: &Picture,
+    page: &Area,
+) -> Option<Element> {
+    let shown = picture.shown(page)?;
+    if shown.width() < MIN_PHOTO.0 || shown.height() < MIN_PHOTO.1 {
+        return None;
+    }
+    let center = |piece: &Piece| {
+        (
+            (piece.area.left + piece.area.right) / 2.0,
+            piece.baseline + piece.area.height() * 0.3,
+        )
+    };
+    let above = |index: usize, piece: &Piece| {
+        let (x, y) = center(piece);
+        index >= picture.pieces && shown.contains(x, y)
+    };
+    let hrefs: HashSet<String> = pieces
+        .iter()
+        .enumerate()
+        .filter(|(index, piece)| above(*index, piece))
+        .filter_map(|(_, piece)| piece.span.href.clone())
+        .collect();
+    let single = hrefs.len() == 1;
+    let covered = |piece: &Piece| {
+        let (x, y) = center(piece);
+        fills
+            .iter()
+            .take(piece.fills)
+            .skip(picture.fills)
+            .any(|fill| fill.is_solid() && fill.area.contains(x, y))
+    };
+    let chosen: Vec<bool> = pieces
+        .iter()
+        .enumerate()
+        .map(|(index, piece)| {
+            above(index, piece)
+                && match piece.span.href {
+                    Some(_) => single,
+                    None => !covered(piece),
+                }
+        })
+        .collect();
+    let chars: usize = pieces
+        .iter()
+        .zip(&chosen)
+        .filter(|(_, chosen)| **chosen)
+        .map(|(piece, _)| piece.span.text.trim().chars().count())
+        .sum();
+    if chars == 0 || chars > MAX_PHOTO_CHARS {
+        return None;
+    }
+    let mut picked = Vec::new();
+    let mut left = Vec::new();
+    for (index, piece) in std::mem::take(pieces).into_iter().enumerate() {
+        if chosen[index] {
+            picked.push(piece);
+        } else {
+            left.push(piece);
+        }
+    }
+    let frame = |area: &Area| Frame {
+        x: (area.left - shown.left) * PX_PER_PT,
+        y: (shown.top - area.top) * PX_PER_PT,
+        width: area.width() * PX_PER_PT,
+        height: area.height() * PX_PER_PT,
+    };
+    let light_text = picked.iter().any(|piece| {
+        visible_background(piece.span.color.clone()).is_none() && piece.span.color.is_some()
+    });
+    let panels: Vec<Panel> = fills
+        .iter()
+        .skip(picture.fills)
+        .filter(|fill| fill.area.common(&shown).is_some())
+        .filter(|fill| {
+            !fill.is_solid()
+                || !left.iter().any(|piece| {
+                    let (x, y) = center(piece);
+                    fill.area.contains(x, y)
+                })
+        })
+        .filter_map(|fill| {
+            let (color, alpha) = match &fill.color {
+                Some(color) => (color.clone(), fill.alpha),
+                None if light_text => ("#000000".to_owned(), VEIL),
+                None => return None,
+            };
+            Some(Panel {
+                frame: frame(&fill.area),
+                color,
+                alpha,
+            })
+        })
+        .collect();
+    let letterings: Vec<Lettering> = picked
+        .iter()
+        .map(|piece| Lettering {
+            x: (piece.area.left - shown.left) * PX_PER_PT,
+            baseline: (shown.top - piece.baseline) * PX_PER_PT,
+            width: Some(piece.area.width() * PX_PER_PT),
+            align: Align::Left,
+            spans: vec![piece.span.clone()],
+        })
+        .collect();
+    let src = compose(
+        &picture.src,
+        (shown.width() * PX_PER_PT, shown.height() * PX_PER_PT),
+        frame(&picture.area),
+        &panels,
+        &letterings,
+    );
+    *pieces = left;
+    let lines: Vec<String> = line_elements(picked).iter().map(Element::text).collect();
+    Some(Element {
+        area: shown,
+        content: Shape::Picture(Photo {
+            src,
+            alt: description(lines.iter().map(String::as_str)),
+            href: hrefs.into_iter().next().filter(|_| single),
+        }),
+    })
+}
+
+fn read_page(document: &Document, id: ObjectId) -> Option<Page<'_>> {
     let bytes = document
         .get_page_content_with_limit(id, MAX_CONTENT_BYTES)
         .ok()?;
@@ -1383,11 +1750,11 @@ fn page_elements(
             scale: 1.0,
             leading: 0.0,
             rise: 0.0,
+            alpha: 1.0,
+            clip: None,
         },
         0,
     );
-    *skipped += page.skipped;
-    let area = page_area(document, id);
     for (link, href) in page_links(document, id) {
         for piece in &mut page.pieces {
             let center = (piece.area.left + piece.area.right) / 2.0;
@@ -1396,9 +1763,20 @@ fn page_elements(
             }
         }
     }
+    Some(page)
+}
+
+fn page_elements(
+    mut page: Page,
+    area: Area,
+    repeated: &HashSet<ObjectId>,
+    seen_text: &mut HashSet<String>,
+    seen_pictures: &mut BTreeMap<ObjectId, usize>,
+) -> (Vec<Element>, Option<String>) {
+    let lettered = letter_photos(&mut page, &area, repeated);
     let margin = area.height() * 0.1;
     let edge = |own: &Area| own.bottom >= area.top - margin || own.top <= area.bottom + margin;
-    let has_text = !page.pieces.is_empty();
+    let has_text = !page.pieces.is_empty() || !lettered.is_empty();
     let mut elements = line_elements(page.pieces);
     mark_bullets(&mut elements, &page.dots);
     elements.retain(|element| {
@@ -1408,10 +1786,10 @@ fn page_elements(
         let text = element.text();
         !is_page_number(text.trim()) && seen_text.insert(text.trim().to_owned())
     });
+    mark_buttons(&mut elements, &page.fills, &area);
+    let color = page_color(&page.fills, &area);
     for picture in page.pictures {
-        let covers =
-            picture.area.width() * picture.area.height() >= area.width() * area.height() * 0.8;
-        if covers && has_text {
+        if covers(&picture, &area) && has_text {
             continue;
         }
         if let Some(id) = picture.id {
@@ -1423,9 +1801,14 @@ fn page_elements(
         }
         elements.push(Element {
             area: picture.area,
-            content: Shape::Picture(picture.src),
+            content: Shape::Picture(Photo {
+                src: picture.src,
+                alt: String::new(),
+                href: None,
+            }),
         });
     }
+    elements.extend(lettered);
     let rules: Vec<Area> = page
         .rules
         .into_iter()
@@ -1437,7 +1820,7 @@ fn page_elements(
             content: Shape::Rule,
         }));
     }
-    Some(elements)
+    (elements, color)
 }
 
 fn continue_paragraph(blocks: &mut [Block], next: &mut Vec<Block>) {
@@ -1477,18 +1860,33 @@ pub(crate) fn pdf_layout(bytes: &[u8]) -> Result<(String, usize), String> {
     let mut seen_text = HashSet::new();
     let mut seen_pictures = BTreeMap::new();
     let mut blocks: Vec<Block> = Vec::new();
+    let pages: Vec<(Page, Area)> = document
+        .get_pages()
+        .into_values()
+        .take(MAX_PAGES)
+        .filter_map(|id| Some((read_page(&document, id)?, page_area(&document, id))))
+        .collect();
+    let mut backdrops = HashSet::new();
+    let mut repeated = HashSet::new();
+    for (page, area) in &pages {
+        let ids: HashSet<ObjectId> = page
+            .pictures
+            .iter()
+            .filter(|picture| covers(picture, area))
+            .filter_map(|picture| picture.id)
+            .collect();
+        for id in ids {
+            if !backdrops.insert(id) {
+                repeated.insert(id);
+            }
+        }
+    }
     let mut skipped = 0;
-    for id in document.get_pages().into_values().take(MAX_PAGES) {
-        let Some(elements) = page_elements(
-            &document,
-            id,
-            &mut seen_text,
-            &mut seen_pictures,
-            &mut skipped,
-        ) else {
-            continue;
-        };
-        let mut next = page_blocks(elements, page_area(&document, id));
+    for (page, area) in pages {
+        skipped += page.skipped;
+        let (elements, color) =
+            page_elements(page, area, &repeated, &mut seen_text, &mut seen_pictures);
+        let mut next = light(page_blocks(elements, area), color.as_ref());
         continue_paragraph(&mut blocks, &mut next);
         blocks.extend(next);
     }
@@ -1630,6 +2028,106 @@ mod tests {
             "{html}"
         );
         assert!(!html.contains("Pagina"), "{html}");
+    }
+
+    #[test]
+    fn letters_drawn_one_by_one_stay_words() {
+        let piece = |text: &str, left: f64, width: f64| Piece {
+            area: Area {
+                left,
+                right: left + width,
+                bottom: 0.0,
+                top: 10.0,
+            },
+            baseline: 2.0,
+            span: Span {
+                text: text.to_owned(),
+                ..Span::default()
+            },
+            background: None,
+            fills: 0,
+        };
+        let spread = "ARTE 27"
+            .chars()
+            .enumerate()
+            .map(|(index, char)| piece(&char.to_string(), index as f64 * 9.0, 6.5))
+            .collect();
+        assert_eq!(line_elements(spread)[0].text(), "ARTE 27");
+        let words = vec![
+            piece("Vieni", 0.0, 25.0),
+            piece("a", 28.0, 5.0),
+            piece("scuola", 36.0, 30.0),
+        ];
+        assert_eq!(line_elements(words)[0].text(), "Vieni a scuola");
+    }
+
+    #[test]
+    fn a_dark_pdf_page_becomes_a_light_email() {
+        let html = pdf_html(&pdf(&[
+            "0.05 0.05 0.05 rg 0 0 600 800 re f 1 1 1 rg BT /F1 14 Tf 72 700 Td (Testo chiaro su fondo scuro) Tj ET",
+        ]))
+        .unwrap();
+        assert!(!html.contains("<section"), "{html}");
+        assert!(!html.contains("#ffffff"), "{html}");
+        assert!(html.contains("Testo chiaro su fondo scuro"), "{html}");
+    }
+
+    fn drawn(html: &str) -> String {
+        let start = html.find("base64,").unwrap() + 7;
+        let data = html[start..].split('"').next().unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn a_title_over_a_pdf_photo_is_drawn_on_it() {
+        let html = pdf_html(&pdf(&["\
+            q 500 0 0 300 50 450 cm /Im Do Q 1 g BT /F2 40 Tf 80 600 Td (Festa) Tj ET \
+            0 g BT /F1 12 Tf 60 400 Td (Testo sotto la foto) Tj ET"]))
+        .unwrap();
+        assert!(
+            html.starts_with("<img src=\"data:image/svg+xml;base64,"),
+            "{html}"
+        );
+        assert!(html.contains("alt=\"Festa\" width=\"100%\""), "{html}");
+        assert!(!html.contains(">Festa<"), "{html}");
+        assert!(html.contains("Testo sotto la foto</p>"), "{html}");
+        let svg = drawn(&html);
+        assert!(
+            svg.contains(">Festa</tspan>") && svg.contains("<image "),
+            "{svg}"
+        );
+        assert!(
+            svg.contains("fill=\"#ffffff\" font-weight=\"700\""),
+            "{svg}"
+        );
+    }
+
+    #[test]
+    fn a_cropped_photo_under_a_gradient_keeps_its_title() {
+        let html = pdf_html(&pdf(&["\
+            q 50 500 400 200 re W n q 400 0 0 600 50 300 cm /Im Do Q \
+            /Pattern cs /P1 scn 50 500 400 200 re f Q 1 g BT /F2 40 Tf 80 600 Td (Festa) Tj ET \
+            0 g BT /F1 12 Tf 60 400 Td (Testo sotto la foto) Tj ET"]))
+        .unwrap();
+        assert!(html.contains("alt=\"Festa\""), "{html}");
+        let svg = drawn(&html);
+        assert!(svg.contains("viewBox=\"0 0 533.33 266.67\""), "{svg}");
+        assert!(svg.contains("fill-opacity=\"0.30\""), "{svg}");
+    }
+
+    #[test]
+    fn a_full_page_photo_with_a_title_is_kept_but_a_template_is_not() {
+        let page = |title: &str| {
+            format!("q 600 0 0 800 0 0 cm /Im Do Q 1 g BT /F2 40 Tf 80 600 Td ({title}) Tj ET")
+        };
+        let one = pdf_html(&pdf(&[&page("Copertina")])).unwrap();
+        assert!(one.contains("alt=\"Copertina\""), "{one}");
+        let many = pdf_html(&pdf(&[&page("Uno"), &page("Due")])).unwrap();
+        assert!(!many.contains("<img"), "{many}");
+        assert!(many.contains("Uno") && many.contains("Due"), "{many}");
     }
 
     #[test]

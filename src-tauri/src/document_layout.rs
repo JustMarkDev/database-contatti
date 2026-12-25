@@ -1,7 +1,10 @@
+use crate::photo_text::Float;
 use std::collections::BTreeMap;
 
 const MAX_TEXT_CHARS: usize = 300_000;
 const EMAIL_WIDTH_PX: f64 = 600.0;
+const LINK_ON_DARK: &str = "#8ab4f8";
+const INK: &str = "#181818";
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Span {
@@ -39,15 +42,24 @@ pub(crate) enum Kind {
         alt: String,
         width: f64,
         align: Align,
+        href: Option<String>,
     },
     Rule,
     Columns(Vec<Vec<Block>>),
+    Button {
+        href: String,
+        label: String,
+        color: String,
+        fill: String,
+        align: Align,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Block {
     pub(crate) kind: Kind,
     pub(crate) background: Option<String>,
+    pub(crate) float: Option<Float>,
 }
 
 impl Block {
@@ -55,6 +67,7 @@ impl Block {
         Self {
             kind,
             background: None,
+            float: None,
         }
     }
 
@@ -73,11 +86,18 @@ impl Block {
         self
     }
 
+    pub(crate) fn floating(mut self, float: Option<Float>) -> Self {
+        self.float = float;
+        self
+    }
+
     fn has_text(&self) -> bool {
         match &self.kind {
             Kind::Text { spans, .. } | Kind::Item { spans, .. } => spans_have_text(spans),
             Kind::Columns(columns) => columns.iter().flatten().any(Block::has_text),
-            Kind::Image { .. } | Kind::Rule => false,
+            Kind::Button { .. } => true,
+            Kind::Image { src, .. } => src.starts_with("data:image/svg"),
+            Kind::Rule => false,
         }
     }
 }
@@ -116,6 +136,22 @@ pub(crate) fn visible_background(color: Option<String>) -> Option<String> {
     color.filter(|color| luminance(color) < 0.985)
 }
 
+fn is_dark(color: &str) -> bool {
+    luminance(color) < 0.5
+}
+
+fn link_color(color: Option<&String>, background: Option<&String>) -> Option<String> {
+    let behind = background?;
+    match color {
+        Some(color) if (luminance(color) - luminance(behind)).abs() >= 0.2 => Some(color.clone()),
+        _ => is_dark(behind).then(|| LINK_ON_DARK.to_owned()),
+    }
+}
+
+pub(crate) fn button_text(color: Option<&String>, fill: &str) -> String {
+    readable(color, Some(&fill.to_owned())).unwrap_or_else(|| INK.to_owned())
+}
+
 fn readable(color: Option<&String>, background: Option<&String>) -> Option<String> {
     match background.map(|background| luminance(background)) {
         Some(behind) => match color {
@@ -132,17 +168,109 @@ fn readable(color: Option<&String>, background: Option<&String>) -> Option<Strin
     }
 }
 
-fn saturated(color: &str) -> bool {
-    let channel = |start: usize| {
+fn channels(color: &str) -> [f64; 3] {
+    [1, 3, 5].map(|start| {
         color
             .get(start..start + 2)
             .and_then(|part| u8::from_str_radix(part, 16).ok())
-            .unwrap_or_default()
+            .map_or(0.0, |value| f64::from(value) / 255.0)
+    })
+}
+
+fn strength(color: &str) -> f64 {
+    let channels = channels(color);
+    channels.iter().copied().fold(0.0, f64::max) - channels.iter().copied().fold(1.0, f64::min)
+}
+
+fn saturated(color: &str) -> bool {
+    strength(color) > 24.0 / 255.0
+}
+
+fn contrast_on_white(color: &str) -> f64 {
+    let [red, green, blue] = channels(color).map(|value| {
+        if value <= 0.040_45 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    1.05 / (0.2126 * red + 0.7152 * green + 0.0722 * blue + 0.05)
+}
+
+fn text_on_light(color: &str, size: f64) -> String {
+    let wanted = if size >= 24.0 { 3.0 } else { 4.5 };
+    let mut out = if saturated(color) {
+        channels(color)
+    } else {
+        [(1.0 - luminance(color)) * 0.9; 3]
     };
-    let channels = [channel(1), channel(3), channel(5)];
-    let max = channels.iter().max().copied().unwrap_or_default();
-    let min = channels.iter().min().copied().unwrap_or_default();
-    max - min > 24
+    loop {
+        let shade = rgb_color(out[0], out[1], out[2]);
+        if contrast_on_white(&shade) >= wanted {
+            return shade;
+        }
+        out = out.map(|channel| channel * 0.94);
+    }
+}
+
+fn surface_on_light(color: &str) -> String {
+    let [red, green, blue] = channels(color).map(|channel| 1.0 - (1.0 - channel) * 0.07);
+    rgb_color(red, green, blue)
+}
+
+pub(crate) fn light(blocks: Vec<Block>, page: Option<&String>) -> Vec<Block> {
+    match page {
+        Some(page) => blocks
+            .into_iter()
+            .map(|block| light_block(block, page))
+            .collect(),
+        None => blocks,
+    }
+}
+
+fn light_block(mut block: Block, page: &String) -> Block {
+    let own = block.background.take().filter(|color| color != page);
+    let muted = own
+        .as_ref()
+        .is_none_or(|color| is_dark(color) && strength(color) <= 80.0 / 255.0);
+    let turned = is_dark(page) && muted;
+    block.background = match own {
+        Some(color) if turned => Some(surface_on_light(&color)),
+        own => own,
+    };
+    match &mut block.kind {
+        Kind::Text { spans, .. } | Kind::Item { spans, .. } if turned => {
+            for span in spans {
+                let size = span.size.unwrap_or(16.0);
+                span.color = span.color.take().map(|color| text_on_light(&color, size));
+            }
+        }
+        Kind::Columns(columns) => {
+            let shared = block.background.clone();
+            for column in columns {
+                *column = std::mem::take(column)
+                    .into_iter()
+                    .map(|cell| {
+                        let plain = cell.background.is_none();
+                        let cell = light_block(cell, page);
+                        if plain {
+                            cell.on(shared.as_ref())
+                        } else {
+                            cell
+                        }
+                    })
+                    .collect();
+            }
+        }
+        Kind::Button { color, fill, .. }
+            if block.background.is_none() && luminance(fill) > 0.88 =>
+        {
+            *fill = INK.to_owned();
+            *color = "#ffffff".to_owned();
+        }
+        _ => {}
+    }
+    block
 }
 
 pub(crate) fn escape(text: &str) -> String {
@@ -245,7 +373,7 @@ fn same_format(a: &Span, b: &Span) -> bool {
         && a.href == b.href
 }
 
-fn inline_html(spans: &[Span], heading: bool) -> String {
+fn inline_html(spans: &[Span], heading: bool, background: Option<&String>) -> String {
     let mut merged: Vec<Span> = Vec::new();
     for span in spans {
         match merged.last_mut() {
@@ -279,7 +407,12 @@ fn inline_html(spans: &[Span], heading: bool) -> String {
                 out = format!("<strong>{out}</strong>");
             }
             match span.href.as_deref().and_then(safe_href) {
-                Some(href) => format!("<a href=\"{}\">{out}</a>", escape(&href)),
+                Some(href) => {
+                    let color = link_color(span.color.as_ref(), background)
+                        .map(|color| format!(" style=\"color:{color}\""))
+                        .unwrap_or_default();
+                    format!("<a href=\"{}\"{color}>{out}</a>", escape(&href))
+                }
                 None => out,
             }
         })
@@ -357,7 +490,7 @@ fn text_html(
             }
             let content = lines
                 .iter()
-                .map(|line| inline_html(line, level > 0))
+                .map(|line| inline_html(line, level > 0, background))
                 .collect::<Vec<_>>()
                 .join("<br>");
             format!(
@@ -369,25 +502,92 @@ fn text_html(
         .collect()
 }
 
-fn image_html(src: &str, alt: &str, width: f64, align: Align) -> String {
+fn image_html(src: &str, alt: &str, width: f64, align: Align, href: Option<&String>) -> String {
     let width = if width >= EMAIL_WIDTH_PX * 0.8 {
         "100%".to_owned()
     } else {
         format!("{}", width.max(16.0).round())
     };
-    format!(
+    let image = format!(
         "<img src=\"{}\" alt=\"{}\" width=\"{width}\"{}>",
         escape(src),
         escape(alt),
         align_attr(align)
-    )
+    );
+    match href.and_then(|href| safe_href(href)) {
+        Some(href) => format!("<a href=\"{}\">{image}</a>", escape(&href)),
+        None => image,
+    }
+}
+
+fn button_html(href: &str, label: &str, color: &str, fill: &str, align: Align) -> String {
+    let (href, label, align) = (escape(href), escape(label), align_attr(align));
+    let style = format!(
+        "background-color:{fill};color:{color};border-radius:8px;padding:12px 24px;font-weight:700"
+    );
+    format!("<a data-button href=\"{href}\"{align} style=\"{style}\">{label}</a>")
+}
+
+fn shared_background(blocks: &[Block]) -> Option<&String> {
+    let mut colored = blocks
+        .iter()
+        .filter(|block| !matches!(block.kind, Kind::Image { .. } | Kind::Rule));
+    let first = colored.next()?.background.as_ref()?;
+    colored
+        .all(|block| block.background.as_ref() == Some(first))
+        .then_some(first)
+}
+
+fn columns_html(
+    columns: &[Vec<Block>],
+    own: Option<&String>,
+    background: Option<&String>,
+    body: u32,
+) -> String {
+    let mut out = format!("<div data-columns=\"{}\">", columns.len());
+    for column in columns {
+        let cell = shared_background(column).or(own);
+        match cell.filter(|cell| Some(*cell) != background) {
+            Some(cell) => out.push_str(&format!(
+                "<div data-column style=\"background-color:{cell};padding:12px 12px 4px 12px\">{}</div>",
+                blocks_html(column, Some(cell), body)
+            )),
+            None => out.push_str(&format!(
+                "<div data-column>{}</div>",
+                blocks_html(column, background, body)
+            )),
+        }
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn list_html(ordered: bool, items: &[&[Span]], background: Option<&String>) -> String {
+    let all: Vec<Span> = items
+        .iter()
+        .flat_map(|spans| spans.iter().cloned())
+        .collect();
+    let style = style_attr(&text_style(&all, background));
+    let texts = items.iter().map(|spans| {
+        split_lines(spans)
+            .into_iter()
+            .map(trimmed)
+            .filter(|line| !line.is_empty())
+            .map(|line| inline_html(&line, false, background))
+            .collect::<Vec<_>>()
+            .join("<br>")
+    });
+    let tag = if ordered { "ol" } else { "ul" };
+    let texts: String = texts.map(|text| format!("<li>{text}</li>")).collect();
+    format!("<{tag}{style}>{texts}</{tag}>")
 }
 
 fn blocks_html(blocks: &[Block], background: Option<&String>, body: u32) -> String {
     let mut out = String::new();
     let mut index = 0;
     while index < blocks.len() {
-        match &blocks[index].kind {
+        let block = &blocks[index];
+        match &block.kind {
             Kind::Text {
                 level,
                 align,
@@ -398,17 +598,25 @@ fn blocks_html(blocks: &[Block], background: Option<&String>, body: u32) -> Stri
                 alt,
                 width,
                 align,
-            } => out.push_str(&image_html(src, alt, *width, *align)),
-            Kind::Rule => out.push_str("<hr>"),
-            Kind::Columns(columns) => {
-                out.push_str(&format!("<div data-columns=\"{}\">", columns.len()));
-                for column in columns {
-                    out.push_str("<div data-column>");
-                    out.push_str(&blocks_html(column, background, body));
-                    out.push_str("</div>");
-                }
-                out.push_str("</div>");
+                href,
+            } => out.push_str(&image_html(src, alt, *width, *align, href.as_ref())),
+            Kind::Rule if background.is_some_and(|color| is_dark(color)) => {
+                out.push_str("<hr style=\"border-top-color:#4a4a4a\">");
             }
+            Kind::Rule => out.push_str("<hr>"),
+            Kind::Columns(columns) => out.push_str(&columns_html(
+                columns,
+                block.background.as_ref(),
+                background,
+                body,
+            )),
+            Kind::Button {
+                href,
+                label,
+                color,
+                fill,
+                align,
+            } => out.push_str(&button_html(href, label, color, fill, *align)),
             Kind::Item { ordered, .. } => {
                 let mut items: Vec<&[Span]> = Vec::new();
                 while let Some(Block {
@@ -428,25 +636,7 @@ fn blocks_html(blocks: &[Block], background: Option<&String>, body: u32) -> Stri
                     }
                     index += 1;
                 }
-                let all: Vec<Span> = items
-                    .iter()
-                    .flat_map(|spans| spans.iter().cloned())
-                    .collect();
-                let tag = if *ordered { "ol" } else { "ul" };
-                out.push_str(&format!(
-                    "<{tag}{}>",
-                    style_attr(&text_style(&all, background))
-                ));
-                for spans in items {
-                    let lines: Vec<String> = split_lines(spans)
-                        .into_iter()
-                        .map(trimmed)
-                        .filter(|line| !line.is_empty())
-                        .map(|line| inline_html(&line, false))
-                        .collect();
-                    out.push_str(&format!("<li>{}</li>", lines.join("<br>")));
-                }
-                out.push_str(&format!("</{tag}>"));
+                out.push_str(&list_html(*ordered, &items, background));
                 continue;
             }
         }
@@ -589,5 +779,69 @@ mod tests {
         assert!(html.contains("&lt;b&gt; &amp; "));
         assert!(!html.contains("javascript"));
         assert!(html.contains("<a href=\"https://example.org/?a=1&amp;b=&quot;2&quot;\">sì</a>"));
+    }
+
+    #[test]
+    fn a_dark_page_becomes_a_light_email() {
+        let page = "#0b0b0d".to_owned();
+        let gold = "#d9a441".to_owned();
+        let tile = "#1a1a20".to_owned();
+        let colored = |text: &str, color: &str| Span {
+            color: Some(color.to_owned()),
+            ..span(text)
+        };
+        let html = render(light(
+            vec![
+                Block::paragraph(Align::Left, vec![colored("Programma", "#f2efe6")])
+                    .on(Some(&page)),
+                Block::paragraph(Align::Left, vec![colored("Oro", &gold)]).on(Some(&page)),
+                Block::new(Kind::Columns(vec![
+                    vec![
+                        Block::paragraph(Align::Left, vec![colored("Uno", "#ffffff")])
+                            .on(Some(&tile)),
+                    ],
+                    vec![
+                        Block::paragraph(Align::Left, vec![colored("Due", "#ffffff")])
+                            .on(Some(&tile)),
+                    ],
+                ]))
+                .on(Some(&page)),
+                Block::paragraph(Align::Center, vec![colored("Prenotate", "#1a1204")])
+                    .on(Some(&gold)),
+                Block::new(Kind::Button {
+                    href: "https://example.org/prenota".to_owned(),
+                    label: "Prenota".to_owned(),
+                    color: "#111111".to_owned(),
+                    fill: "#ffffff".to_owned(),
+                    align: Align::Center,
+                })
+                .on(Some(&page)),
+            ],
+            Some(&page),
+        ))
+        .unwrap();
+        assert!(
+            !html.contains("#0b0b0d") && !html.contains("#1a1a20"),
+            "{html}"
+        );
+        assert!(!html.contains("#f2efe6"), "{html}");
+        assert!(
+            html.contains(">Oro</p>") && !html.contains("color:#d9a441;font"),
+            "{html}"
+        );
+        assert_eq!(
+            html.matches("<div data-column style=\"background-color:#efefef")
+                .count(),
+            2,
+            "{html}"
+        );
+        assert!(
+            html.contains("<section style=\"background-color:#d9a441"),
+            "{html}"
+        );
+        assert!(
+            html.contains("background-color:#181818;color:#ffffff"),
+            "{html}"
+        );
     }
 }

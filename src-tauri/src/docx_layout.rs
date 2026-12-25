@@ -1,6 +1,7 @@
 use crate::document_layout::{
-    Align, Block, Kind, Span, hex_color, render, spans_have_text, visible_background,
+    Align, Block, Kind, Span, hex_color, light, render, spans_have_text, visible_background,
 };
+use crate::photo_text::{Float, Flow, Frame, Layer, Sheet};
 use base64::Engine;
 use quick_xml::events::{BytesStart, Event};
 use std::collections::HashMap;
@@ -13,6 +14,7 @@ const MAX_DEPTH: usize = 160;
 const MAX_STYLE_DEPTH: usize = 20;
 const MAX_COLUMNS: usize = 4;
 const EMU_PER_PX: f64 = 9525.0;
+const TWIPS_PER_PX: f64 = 15.0;
 
 type Archive<'a> = zip::ZipArchive<Cursor<&'a [u8]>>;
 
@@ -191,6 +193,7 @@ impl Props {
             strike: toggle(node.child("strike")),
             caps: toggle(node.child("caps")),
             hidden: toggle(node.child("vanish")),
+            background: node.child("shd").map(|node| shading(Some(node)).flatten()),
             color: node
                 .child("color")
                 .map(|color| color.value().and_then(hex_color)),
@@ -254,6 +257,8 @@ struct Reader<'a> {
     relations: HashMap<String, (String, String)>,
     images: usize,
     skipped: usize,
+    sheet: Sheet,
+    new_page: bool,
 }
 
 fn read_xml(archive: &mut Archive, name: &str) -> Result<Option<Node>, String> {
@@ -365,15 +370,17 @@ struct Paragraph {
     spans: Vec<Span>,
     blocks: Vec<Block>,
     field: Field,
+    shade: Option<Option<String>>,
 }
 
 impl Paragraph {
     fn flush(&mut self, ordered: Option<bool>) {
         let spans = std::mem::take(&mut self.spans);
+        let shade = self.shade.take().flatten();
         if !spans_have_text(&spans) {
             return;
         }
-        let background = self.props.background.clone().flatten();
+        let background = shade.or_else(|| self.props.background.clone().flatten());
         let level = self.props.level.unwrap_or(0);
         let kind = match ordered {
             Some(ordered) if level == 0 => Kind::Item { ordered, spans },
@@ -390,6 +397,50 @@ impl Paragraph {
 fn hyperlink_target(instruction: &str) -> Option<String> {
     let rest = instruction.trim().strip_prefix("HYPERLINK")?;
     rest.split('"').nth(1).map(str::to_owned)
+}
+
+fn inside(group: &Node, shape: &Node, frame: Frame) -> Option<Frame> {
+    let pair = |node: &Node, name: &str, keys: [&str; 2]| {
+        let node = node.child(name)?;
+        let value = |key: &str| node.attribute(key)?.parse::<f64>().ok();
+        Some((value(keys[0])?, value(keys[1])?))
+    };
+    let whole = group.path(&["grpSpPr", "xfrm"])?;
+    let own = shape.path(&["spPr", "xfrm"])?;
+    let origin = pair(whole, "chOff", ["x", "y"])?;
+    let space = pair(whole, "chExt", ["cx", "cy"])?;
+    let offset = pair(own, "off", ["x", "y"])?;
+    let size = pair(own, "ext", ["cx", "cy"])?;
+    let (across, down) = (
+        frame.width / space.0.max(1.0),
+        frame.height / space.1.max(1.0),
+    );
+    Some(Frame {
+        x: frame.x + (offset.0 - origin.0) * across,
+        y: frame.y + (offset.1 - origin.1) * down,
+        width: size.0 * across,
+        height: size.1 * down,
+    })
+}
+
+fn sheet(body: &Node) -> Sheet {
+    let section = body.find("sectPr");
+    let size = |part: &str, name: &str, usual: f64| {
+        section
+            .and_then(|section| section.child(part))
+            .and_then(|node| node.attribute(name))
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(usual)
+            / TWIPS_PER_PX
+    };
+    Sheet {
+        width: size("pgSz", "w", 11906.0),
+        height: size("pgSz", "h", 16838.0),
+        left: size("pgMar", "left", 1134.0),
+        top: size("pgMar", "top", 1134.0),
+        right: size("pgMar", "right", 1134.0),
+        bottom: size("pgMar", "bottom", 1134.0),
+    }
 }
 
 impl Reader<'_> {
@@ -454,15 +505,116 @@ impl Reader<'_> {
         ))
     }
 
+    fn placement(&self, drawing: &Node) -> Option<(Frame, bool)> {
+        let extent = drawing.find("extent")?;
+        let size = |name: &str| {
+            extent
+                .attribute(name)
+                .and_then(|value| value.parse::<f64>().ok())
+                .map(|emu| emu / EMU_PER_PX)
+        };
+        let (width, height) = (size("cx")?, size("cy")?);
+        let Some(anchor) = drawing.find("anchor") else {
+            return Some((
+                Frame {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height,
+                },
+                false,
+            ));
+        };
+        let sheet = &self.sheet;
+        let place = |name: &str, page: (f64, f64), text: f64, size: f64| {
+            let node = anchor.child(name)?;
+            let from = node.attribute("relativeFrom").unwrap_or_default();
+            let (start, space) = if from == "page" {
+                (-page.0, page.1)
+            } else {
+                (0.0, text)
+            };
+            let offset = node
+                .child("posOffset")
+                .and_then(|node| node.text.trim().parse::<f64>().ok())
+                .map(|emu| emu / EMU_PER_PX);
+            let aligned = match node.child("align").map(|node| node.text.trim()) {
+                Some("center") => (space - size) / 2.0,
+                Some("right" | "bottom" | "outside") => space - size,
+                _ => 0.0,
+            };
+            Some((
+                start + offset.unwrap_or(aligned),
+                !matches!(from, "paragraph" | "line"),
+            ))
+        };
+        let (x, _) = place(
+            "positionH",
+            (sheet.left, sheet.width),
+            sheet.text_width(),
+            width,
+        )?;
+        let (y, from_page) = place(
+            "positionV",
+            (sheet.top, sheet.height),
+            sheet.text_height(),
+            height,
+        )?;
+        Some((
+            Frame {
+                x,
+                y,
+                width,
+                height,
+            },
+            from_page,
+        ))
+    }
+
+    fn text_layer(&self, shape: &Node) -> Layer {
+        let light = shape
+            .path(&["style", "fontRef"])
+            .and_then(|font| font.children.first())
+            .and_then(Node::value)
+            .is_some_and(|value| matches!(value, "lt1" | "bg1"));
+        Layer::Text {
+            panel: self.solid_fill(shape),
+            ink: if light { "#ffffff" } else { "#000000" },
+            middle: shape
+                .child("bodyPr")
+                .and_then(|body| body.attribute("anchor"))
+                == Some("ctr"),
+        }
+    }
+
     fn drawing(&mut self, node: &Node, paragraph: &mut Paragraph, ordered: Option<bool>) {
         let behind = node
             .find("anchor")
             .and_then(|anchor| anchor.attribute("behindDoc"))
             == Some("1");
+        let placement = self.placement(node);
+        let group = node.find("wgp");
+        let float = |shape: Option<&Node>, layer: Layer| {
+            let (frame, from_page) = placement?;
+            let frame = match group {
+                Some(group) => inside(group, shape?, frame)?,
+                None => frame,
+            };
+            Some(Float {
+                frame,
+                from_page,
+                layer,
+            })
+        };
+        let mut shapes = Vec::new();
+        node.outside("pic", "txbxContent", &mut shapes);
         let mut pictures = Vec::new();
         node.outside("blip", "txbxContent", &mut pictures);
         if pictures.is_empty() {
             node.outside("imagedata", "txbxContent", &mut pictures);
+        }
+        if shapes.len() != pictures.len() {
+            shapes.clear();
         }
         let extent = node
             .find("extent")
@@ -474,8 +626,8 @@ impl Reader<'_> {
             .find("docPr")
             .and_then(|properties| properties.attribute("descr"))
             .unwrap_or_default();
-        if !(behind && extent > 500.0) && width >= 12.0 {
-            for picture in pictures {
+        if width >= 12.0 {
+            for (index, picture) in pictures.into_iter().enumerate() {
                 let Some(src) = picture
                     .attribute("embed")
                     .or_else(|| picture.attribute("id"))
@@ -486,30 +638,44 @@ impl Reader<'_> {
                 };
                 paragraph.flush(ordered);
                 let background = paragraph.props.background.clone().flatten();
+                let place = float(shapes.get(index).copied(), Layer::Photo { behind });
                 paragraph.blocks.push(
                     Block::new(Kind::Image {
                         src,
                         alt: alt.to_owned(),
-                        width,
+                        width: place.as_ref().map_or(width, |place| place.frame.width),
                         align: paragraph.props.align.unwrap_or_default(),
+                        href: None,
                     })
-                    .on(background.as_ref()),
+                    .on(background.as_ref())
+                    .floating(place),
                 );
             }
         }
         let mut boxes = Vec::new();
         node.outside("txbxContent", "txbxContent", &mut boxes);
+        let mut shapes = Vec::new();
+        node.outside("wsp", "txbxContent", &mut shapes);
+        shapes.retain(|shape| shape.find("txbxContent").is_some());
+        if shapes.len() != boxes.len() {
+            shapes.clear();
+        }
         let background = if boxes.len() == 1 {
             self.solid_fill(node)
         } else {
             None
         };
-        for content in boxes {
+        for (index, content) in boxes.into_iter().enumerate() {
             paragraph.flush(ordered);
+            let place = shapes
+                .get(index)
+                .and_then(|shape| float(Some(shape), self.text_layer(shape)));
             let inner = self.blocks(content);
-            paragraph
-                .blocks
-                .extend(inner.into_iter().map(|block| block.on(background.as_ref())));
+            paragraph.blocks.extend(
+                inner
+                    .into_iter()
+                    .map(|block| block.on(background.as_ref()).floating(place.clone())),
+            );
         }
     }
 
@@ -526,7 +692,9 @@ impl Reader<'_> {
             .and_then(Node::value)
             .map(|id| self.style(id, 0))
             .unwrap_or_default();
-        let props = Props::run(properties).over(&style).over(&paragraph.props);
+        let own = Props::run(properties).over(&style);
+        let shade = own.background.clone().flatten();
+        let props = own.over(&paragraph.props);
         let hidden = props.hidden.unwrap_or(false);
         for child in &node.children {
             let text = match child.name.as_str() {
@@ -543,6 +711,10 @@ impl Reader<'_> {
                     .is_none_or(|kind| kind == "textWrapping") =>
                 {
                     "\n".to_owned()
+                }
+                "br" | "lastRenderedPageBreak" => {
+                    self.new_page = true;
+                    continue;
                 }
                 "cr" => "\n".to_owned(),
                 "noBreakHyphen" => "-".to_owned(),
@@ -576,6 +748,13 @@ impl Reader<'_> {
                 _ => continue,
             };
             let href = href.cloned().or_else(|| paragraph.field.active.clone());
+            if !text.trim().is_empty() {
+                match &paragraph.shade {
+                    Some(known) if *known != shade => paragraph.shade = Some(None),
+                    Some(_) => {}
+                    None => paragraph.shade = Some(shade.clone()),
+                }
+            }
             paragraph.spans.push(Span {
                 text: text.replace(['\r', '\u{ad}'], ""),
                 bold: props.bold.unwrap_or(false),
@@ -632,6 +811,7 @@ impl Reader<'_> {
             spans: Vec::new(),
             blocks: Vec::new(),
             field: Field::default(),
+            shade: None,
         };
         self.inline(node, None, &mut paragraph, ordered);
         paragraph.flush(ordered);
@@ -702,13 +882,14 @@ impl Reader<'_> {
             });
         let columns = cells
             .into_iter()
-            .map(|(blocks, _)| {
+            .map(|(blocks, background)| {
                 blocks
                     .into_iter()
                     .flat_map(|block| match block.kind {
                         Kind::Columns(inner) => inner.into_iter().flatten().collect(),
-                        kind => vec![Block::new(kind)],
+                        _ => vec![block],
                     })
+                    .map(|block| block.on(background.as_ref()))
                     .collect()
             })
             .collect();
@@ -716,20 +897,26 @@ impl Reader<'_> {
     }
 
     fn blocks(&mut self, node: &Node) -> Vec<Block> {
-        let mut blocks = Vec::new();
+        let mut flow = Flow::new(self.sheet);
         for child in &node.children {
             match child.name.as_str() {
-                "p" => blocks.extend(self.paragraph(child)),
+                "p" => {
+                    self.new_page = false;
+                    let blocks = self.paragraph(child);
+                    flow.add(blocks, self.new_page);
+                }
                 "tbl" => {
                     for row in child.children.iter().filter(|node| node.name == "tr") {
-                        blocks.extend(self.row(row));
+                        flow.add(self.row(row), false);
                     }
                 }
-                "sdt" | "sdtContent" | "ins" | "customXml" => blocks.extend(self.blocks(child)),
+                "sdt" | "sdtContent" | "ins" | "customXml" => {
+                    flow.add(self.blocks(child), false);
+                }
                 _ => {}
             }
         }
-        blocks
+        flow.finish()
     }
 
     fn header(&mut self, body: &Node) -> Result<Vec<Block>, String> {
@@ -778,6 +965,14 @@ pub(crate) fn docx_layout(bytes: &[u8]) -> Result<(String, usize), String> {
     let numbering = read_xml(&mut archive, "word/numbering.xml")?;
     let theme = read_xml(&mut archive, "word/theme/theme1.xml")?;
     let relations = relations(&mut archive, "word/_rels/document.xml.rels")?;
+    let colored = read_xml(&mut archive, "word/settings.xml")?
+        .as_ref()
+        .and_then(|root| root.path(&["settings", "displayBackgroundShape"]))
+        .is_some_and(|node| toggle(Some(node)).unwrap_or(false));
+    let page = document
+        .path(&["document", "background"])
+        .filter(|_| colored)
+        .and_then(|node| visible_background(node.attribute("color").and_then(hex_color)));
     let mut defaults = Props::default();
     let mut default_paragraph = None;
     let mut style_nodes = HashMap::new();
@@ -801,6 +996,9 @@ pub(crate) fn docx_layout(bytes: &[u8]) -> Result<(String, usize), String> {
             style_nodes.insert(id, node);
         }
     }
+    let body = document
+        .path(&["document", "body"])
+        .ok_or("DOCX non valido: manca il testo")?;
     let mut reader = Reader {
         archive,
         styles: style_nodes,
@@ -811,13 +1009,12 @@ pub(crate) fn docx_layout(bytes: &[u8]) -> Result<(String, usize), String> {
         relations,
         images: 0,
         skipped: 0,
+        sheet: sheet(body),
+        new_page: false,
     };
-    let body = document
-        .path(&["document", "body"])
-        .ok_or("DOCX non valido: manca il testo")?;
     let mut blocks = reader.header(body)?;
     blocks.extend(reader.blocks(body));
-    let html = render(blocks).ok_or("Il DOCX non contiene testo")?;
+    let html = render(light(blocks, page.as_ref())).ok_or("Il DOCX non contiene testo")?;
     Ok((html, reader.skipped))
 }
 
@@ -913,6 +1110,46 @@ pub(crate) mod tests {
         );
         assert_eq!(html.matches("Casella").count(), 1, "{html}");
         assert!(html.contains("background-color:#fff2cc"), "{html}");
+    }
+
+    fn drawn(html: &str) -> String {
+        let start = html.find("data:image/svg+xml;base64,").unwrap() + 26;
+        let data = html[start..].split('"').next().unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    const PHOTO: &str = r#"<w:drawing><wp:anchor behindDoc="1"><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="5715000" cy="1905000"/><wp:docPr descr="Foto"/><pic:pic><a:blip r:embed="rId1"/></pic:pic></wp:anchor></w:drawing>"#;
+
+    #[test]
+    fn a_title_written_over_a_word_photo_is_drawn_on_it() {
+        let empty = "<w:p/>".repeat(8);
+        let html = docx_html(&docx(&format!(
+            r#"<w:p><w:r>{PHOTO}</w:r><w:r><w:rPr><w:sz w:val="72"/><w:color w:val="FFFFFF"/></w:rPr><w:t>Festa</w:t></w:r></w:p>{empty}<w:p><w:r><w:t>Testo sotto la foto</w:t></w:r></w:p>"#
+        )))
+        .unwrap();
+        assert!(html.starts_with("<img src=\"data:image/svg+xml"), "{html}");
+        assert!(html.contains("alt=\"Festa\" width=\"100%\""), "{html}");
+        assert!(!html.contains(">Festa<"), "{html}");
+        assert!(html.contains("Testo sotto la foto</p>"), "{html}");
+        assert!(drawn(&html).contains(">Festa</tspan>"), "{html}");
+    }
+
+    #[test]
+    fn a_text_box_over_a_word_photo_is_drawn_on_it() {
+        let label = r#"<w:drawing><wp:anchor behindDoc="0"><wp:positionH relativeFrom="column"><wp:posOffset>952500</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>476250</wp:posOffset></wp:positionV><wp:extent cx="2857500" cy="952500"/><wps:wsp><wps:style><a:fontRef><a:schemeClr val="lt1"/></a:fontRef></wps:style><wps:txbx><w:txbxContent><w:p><w:r><w:t>Mostra</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr anchor="ctr"/></wps:wsp></wp:anchor></w:drawing>"#;
+        let html = docx_html(&docx(&format!(
+            "<w:p><w:r>{}</w:r><w:r>{label}</w:r></w:p><w:p><w:r><w:t>Corpo</w:t></w:r></w:p>",
+            PHOTO.replace("behindDoc=\"1\"", "behindDoc=\"0\"")
+        )))
+        .unwrap();
+        assert!(html.contains("alt=\"Mostra\""), "{html}");
+        assert!(html.contains("Corpo</p>"), "{html}");
+        let svg = drawn(&html);
+        assert!(svg.contains("fill=\"#ffffff\">Mostra</tspan>"), "{svg}");
+        assert!(svg.contains("x=\"109.60\""), "{svg}");
     }
 
     #[test]

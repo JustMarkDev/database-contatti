@@ -1,3 +1,19 @@
+import {
+  contrasts,
+  hex,
+  INK,
+  isDark,
+  luminance,
+  over,
+  painted,
+  px,
+  sameColor,
+  WHITE,
+  type Rgb,
+} from "./colors";
+import { lightenPage } from "./lightPage";
+import { flattenPhotoTexts, photoBehind } from "./photoText";
+
 const FRAME_WIDTH = 700;
 const EMAIL_WIDTH = 600;
 const IMAGE_WAIT_MS = 4000;
@@ -9,9 +25,6 @@ const INVISIBLE = /\u00ad|\u034f|[\u200b-\u200f\u2060\ufeff]/g;
 const LAZY_SOURCES = ["data-src", "data-original", "data-lazy-src", "data-lazy"];
 const LAZY_SETS = ["data-srcset", "data-lazy-srcset"];
 const PLACEHOLDER = /^data:image\/[^,]{1,60},.{0,1000}$/is;
-const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/i;
-
-type Rgb = [number, number, number];
 
 type TextStyle = {
   color: Rgb;
@@ -34,22 +47,27 @@ type Edges = { left: number; right: number; top: number; bottom: number };
 
 type Box = { element: Element; background: Rgb; border: string[]; radius: number };
 
-type Block = { html: string; box: Box | null; area: Edges; bleed: boolean };
+type Block = {
+  html: string;
+  quoted: string | null;
+  box: Box | null;
+  card: Box | null;
+  area: Edges;
+  bleed: boolean;
+};
 
-type Context = { box: Box | null; column: Element | null; fill: Rgb | null };
+type Context = {
+  box: Box | null;
+  card: Box | null;
+  column: Element | null;
+  fill: Rgb | null;
+};
 
 export type HtmlLayout = { html: string; title: string; previewText: string; page: string };
 
-const WHITE: Rgb = [255, 255, 255];
-
-const luminance = ([red, green, blue]: Rgb) => (0.299 * red + 0.587 * green + 0.114 * blue) / 255;
-
-const hex = (color: Rgb) =>
-  `#${color.map((channel) => Math.round(channel).toString(16).padStart(2, "0")).join("")}`;
-
-const sameColor = (a: Rgb, b: Rgb) => a.every((channel, index) => Math.abs(channel - b[index]) < 3);
-
-const px = (value: string) => Number.parseFloat(value) || 0;
+const BROWSER_LINK: Rgb = [0, 0, 238];
+const LINK_ON_DARK: Rgb = [138, 180, 248];
+const BLOCK_MARGIN = 16;
 
 function escapeText(text: string) {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -58,36 +76,6 @@ function escapeText(text: string) {
 const escapeAttr = (text: string) => escapeText(text).replace(/"/g, "&quot;");
 
 const cleanText = (text: string) => text.replace(INVISIBLE, "").replace(/\s+/g, " ").trim();
-
-function parseColor(value: string): [number, number, number, number] | null {
-  const match = /^rgba?\(([^)]+)\)$/.exec(value.trim());
-  if (match) {
-    const parts = match[1]
-      .split(/[\s,/]+/)
-      .filter(Boolean)
-      .map(Number);
-    if (parts.length >= 3 && parts.every(Number.isFinite)) {
-      return [parts[0], parts[1], parts[2], parts[3] ?? 1];
-    }
-  }
-  if (!value || value === "transparent" || value === "none") return null;
-  const canvas = document.createElement("canvas");
-  canvas.width = 1;
-  canvas.height = 1;
-  const pen = canvas.getContext("2d", { willReadFrequently: true });
-  if (!pen) return null;
-  pen.fillStyle = value;
-  pen.fillRect(0, 0, 1, 1);
-  const [red, green, blue, alpha] = pen.getImageData(0, 0, 1, 1).data;
-  return [red, green, blue, alpha / 255];
-}
-
-function over(value: string, behind: Rgb): Rgb | null {
-  const color = parseColor(value);
-  if (!color || color[3] < 0.04) return null;
-  const alpha = color[3];
-  return [0, 1, 2].map((index) => color[index] * alpha + behind[index] * (1 - alpha)) as Rgb;
-}
 
 function readable(color: Rgb, behind: Rgb): Rgb | null {
   const light = luminance(color);
@@ -100,6 +88,12 @@ function readable(color: Rgb, behind: Rgb): Rgb | null {
   return luminance(behind) < 0.5 ? WHITE : [28, 28, 28];
 }
 
+function linkColor(color: Rgb, behind: Rgb): Rgb | null {
+  const usable = !sameColor(color, BROWSER_LINK) && contrasts(color, behind);
+  if (usable) return color;
+  return isDark(behind) ? LINK_ON_DARK : null;
+}
+
 class LayoutReader {
   private readonly blocks: Block[] = [];
   private preheader = "";
@@ -109,13 +103,17 @@ class LayoutReader {
     this.view = document.defaultView as Window & typeof globalThis;
   }
 
-  read(): HtmlLayout {
-    this.container(this.document.body, { box: null, column: null, fill: null }, this.blocks);
+  read(): Omit<HtmlLayout, "page"> {
+    this.container(
+      this.document.body,
+      { box: null, card: null, column: null, fill: null },
+      this.blocks,
+    );
+    const heading = this.document.querySelector<HTMLElement>("[data-heading]")?.dataset.heading;
     return {
       html: this.render(this.blocks),
-      title: cleanText(this.document.title),
+      title: cleanText(this.document.title) || cleanText(heading ?? ""),
       previewText: this.preheader,
-      page: documentHtml(this.document),
     };
   }
 
@@ -154,10 +152,7 @@ class LayoutReader {
   }
 
   private backgroundSrc(element: Element) {
-    const value = this.style(element).backgroundImage;
-    if (!value || value === "none") return null;
-    const match = CSS_URL.exec(value);
-    const src = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").trim();
+    const src = photoBehind(element);
     return /^(https?:|data:image\/|cid:)/i.test(src) ? src : null;
   }
 
@@ -179,11 +174,7 @@ class LayoutReader {
   }
 
   private background(element: Element, behind: Rgb): Rgb | null {
-    const style = this.style(element);
-    const color = over(style.backgroundColor, behind);
-    if (color) return color;
-    const gradient = /gradient\(.*?(rgba?\([^)]+\))/.exec(style.backgroundImage);
-    return gradient ? over(gradient[1], behind) : null;
+    return painted(this.style(element), behind);
   }
 
   private border(element: Element, behind: Rgb) {
@@ -223,7 +214,16 @@ class LayoutReader {
     };
   }
 
-  private placed(element: Element) {
+  private placed(start: Element) {
+    let element = start;
+    while (
+      element.parentElement?.matches("table,tbody,thead,tr") &&
+      Math.abs(
+        element.parentElement.getBoundingClientRect().width - element.getBoundingClientRect().width,
+      ) <= 6
+    ) {
+      element = element.parentElement;
+    }
     const parent = element.parentElement ?? this.document.body;
     const rect = element.getBoundingClientRect();
     const block = this.blockParent(element);
@@ -246,7 +246,24 @@ class LayoutReader {
   }
 
   private behind(context: Context): Rgb {
-    return context.fill ?? context.box?.background ?? WHITE;
+    return context.fill ?? this.surrounding(context);
+  }
+
+  private surrounding(context: Context): Rgb {
+    return (context.card ?? context.box)?.background ?? WHITE;
+  }
+
+  private weight(element: Element) {
+    return cleanText(element.textContent ?? "").length + this.pictures(element).length * 200;
+  }
+
+  private onDarkPage(element: Element, context: Context) {
+    const page = context.box;
+    return (
+      page !== null &&
+      isDark(page.background) &&
+      this.weight(element) < this.weight(page.element) * 0.85
+    );
   }
 
   private entered(element: Element, context: Context): Context {
@@ -257,11 +274,84 @@ class LayoutReader {
     const border = this.border(element, behind);
     if (!changes && border.length === 0) return context;
     const color = background ?? behind;
-    if (border.length === 0 && luminance(color) > 0.985) return { ...context, box: null };
+    const box = { element, background: color, border, radius: this.radius(element) };
+    if (this.onDarkPage(element, context)) {
+      if (context.card) return changes ? { ...context, fill: background } : context;
+      return !changes && this.onlyRules(border) ? context : { ...context, card: box };
+    }
+    if (border.length === 0 && luminance(color) > 0.985) {
+      return { ...context, box: null, card: null };
+    }
+    return { ...context, box, card: null };
+  }
+
+  private onlyRules(border: string[]) {
+    return border.length > 0 && !border.some((style) => /^border-(left|right)/.test(style));
+  }
+
+  private edgeRules(element: Element, inner: Context, outer: Context) {
+    const none = { top: false, bottom: false };
+    if (inner !== outer || outer.column || outer.card || !outer.box) return none;
+    const border = this.border(element, this.behind(outer));
+    if (!isDark(outer.box.background) || !this.onlyRules(border)) return none;
     return {
-      ...context,
-      box: { element, background: color, border, radius: this.radius(element) },
+      top: border.some((style) => style.startsWith("border-top")),
+      bottom: border.some((style) => style.startsWith("border-bottom")),
     };
+  }
+
+  private rule(element: Element, context: Context, side: "top" | "bottom" = "top") {
+    const behind = this.behind(context);
+    if (!isDark(behind)) return "<hr>";
+    const style = this.style(element);
+    const drawn = px(style.getPropertyValue(`border-${side}-width`)) > 0;
+    const color =
+      (drawn && over(style.getPropertyValue(`border-${side}-color`), behind)) ||
+      this.background(element, behind);
+    return color ? `<hr style="border-top-color:${hex(color)}">` : "<hr>";
+  }
+
+  private surface(cell: Element, context: Context): Box | null {
+    const behind = this.behind(context);
+    let element = cell;
+    for (;;) {
+      const background = this.background(element, behind);
+      if (background && !sameColor(background, behind)) {
+        return {
+          element,
+          background,
+          border: this.border(element, behind),
+          radius: this.radius(element),
+        };
+      }
+      const filled = Array.from(element.childNodes).filter((node) =>
+        node.nodeType === 1
+          ? this.hasContent(node as Element)
+          : node.nodeType === 3 && cleanText(node.textContent ?? "") !== "",
+      );
+      const [only] = filled;
+      if (filled.length !== 1 || only.nodeType !== 1) return null;
+      const next = only as Element;
+      if (next.matches("a,img") || this.style(next).display.startsWith("inline")) return null;
+      element = next;
+    }
+  }
+
+  private cellStyles(surface: Box) {
+    const style = this.style(surface.element);
+    const side = (value: string) => Math.round(Math.min(24, Math.max(10, px(value))));
+    const [top, right, bottom, left] = [
+      side(style.paddingTop),
+      side(style.paddingRight),
+      side(style.paddingBottom),
+      side(style.paddingLeft),
+    ];
+    return [
+      `background-color:${hex(surface.background)}`,
+      `padding:${top}px ${right}px ${Math.max(4, bottom - BLOCK_MARGIN)}px ${left}px`,
+      ...surface.border,
+      surface.radius > 0 && `border-radius:${surface.radius}px`,
+    ].filter((item): item is string => Boolean(item));
   }
 
   private container(element: Element, outer: Context, out: Block[]) {
@@ -271,14 +361,23 @@ class LayoutReader {
     }
     const button = this.soleButton(element, outer);
     if (button) {
-      this.push(out, this.button(button, element, outer), element, outer);
+      this.button(button, element, outer, out);
       return;
     }
     if (!this.hasContent(element)) {
-      if (this.isDivider(element, outer)) this.push(out, "<hr>", element, outer);
+      if (this.isDivider(element, outer)) {
+        this.push(out, this.rule(element, outer), element, outer);
+      }
       return;
     }
     const context = this.entered(element, outer);
+    const edges = this.edgeRules(element, context, outer);
+    if (edges.top) this.push(out, this.rule(element, context), element, context);
+    this.content(element, context, out);
+    if (edges.bottom) this.push(out, this.rule(element, context, "bottom"), element, context);
+  }
+
+  private content(element: Element, context: Context, out: Block[]) {
     const background = this.backgroundSrc(element);
     if (background) this.backgroundImage(element, background, context, out);
     const rows = this.rows(element);
@@ -330,7 +429,7 @@ class LayoutReader {
     }
     if (tag === "HR") {
       flush();
-      this.push(out, "<hr>", element, context);
+      this.push(out, this.rule(element, context), element, context);
       return;
     }
     if (tag === "IMG") {
@@ -341,7 +440,7 @@ class LayoutReader {
     }
     if (tag === "A" && this.looksLikeButton(element, context)) {
       flush();
-      this.push(out, this.button(element, element, context), element, context);
+      this.button(element, element, context, out);
       return;
     }
     if ((tag === "UL" || tag === "OL") && this.style(element).listStyleType !== "none") {
@@ -417,7 +516,7 @@ class LayoutReader {
     return element.getBoundingClientRect().width <= EMAIL_WIDTH * 0.7 ? links[0] : null;
   }
 
-  private button(link: Element, frame: Element, context: Context) {
+  private button(link: Element, frame: Element, context: Context, out: Block[]) {
     const behind = this.behind(context);
     const background = this.background(link, behind) ?? this.background(frame, behind);
     const inside = this.style(link);
@@ -430,17 +529,27 @@ class LayoutReader {
         ),
       );
     const color = over(inside.color, background ?? behind);
+    const [top, left] = [padding("Top") || 12, padding("Left") || 24];
     const styles = [
       background && `background-color:${hex(background)}`,
       color && `color:${hex(readable(color, background ?? behind) ?? color)}`,
       ...this.border(frame, behind),
       `border-radius:${Math.max(this.radius(link), this.radius(frame))}px`,
-      `padding:${padding("Top") || 12}px ${padding("Left") || 24}px`,
+      `padding:${top}px ${left}px`,
       `font-size:${Math.min(48, Math.max(12, Math.round(px(inside.fontSize)) || 16))}px`,
       `font-weight:${Number(inside.fontWeight) >= 600 ? 700 : 400}`,
     ].filter(Boolean);
     const label = this.transformed(cleanText(link.textContent ?? ""), inside.textTransform);
-    return `<a data-button href="${escapeAttr(this.link(link) ?? "")}" align="${this.placed(frame)}" style="${styles.join(";")}">${escapeText(label)}</a>`;
+    const href = escapeAttr(this.link(link) ?? "");
+    const align = this.placed(frame);
+    const text = escapeText(label);
+    this.push(
+      out,
+      `<a data-button href="${href}" align="${align}" style="${styles.join(";")}">${text}</a>`,
+      frame,
+      context,
+      `<p align="${align}" style="padding:${top}px 0px"><a href="${href}" style="${[...styles, "text-decoration:none"].join(";")}">${text}</a></p>`,
+    );
   }
 
   private backgroundImage(element: Element, src: string, context: Context, out: Block[]) {
@@ -457,13 +566,7 @@ class LayoutReader {
     const align = this.placed(element);
     const alt = cleanText(element.getAttribute("aria-label") ?? "");
     const tag = `<img src="${escapeAttr(src)}" alt="${escapeAttr(alt)}" width="${width}"${align === "left" ? "" : ` align="${align}"`}>`;
-    const frame = context.box?.element.getBoundingClientRect().width ?? 0;
-    out.push({
-      html: tag,
-      box: context.box,
-      area: rect,
-      bleed: frame > 0 && rect.width >= frame * 0.97,
-    });
+    this.picture(tag, rect, context, out);
   }
 
   private image(image: HTMLImageElement, context: Context, out: Block[]) {
@@ -477,18 +580,22 @@ class LayoutReader {
       attribute.endsWith("%") && !rect.width ? px(attribute) >= 80 : shown >= space * 0.8;
     const width = wide ? "100%" : String(Math.min(EMAIL_WIDTH, Math.max(16, Math.round(shown))));
     const align = this.placed(image);
+    const radius = this.radius(image);
     const tag = `<img src="${escapeAttr(image.getAttribute("src") ?? "")}" alt="${escapeAttr(
       cleanText(image.getAttribute("alt") ?? ""),
-    )}" width="${width}"${align === "left" ? "" : ` align="${align}"`}>`;
+    )}" width="${width}"${align === "left" ? "" : ` align="${align}"`}${this.styleAttr(
+      radius > 0 ? [`border-radius:${radius}px`] : [],
+    )}>`;
     const anchor = image.closest("a[href]");
     const href = anchor && this.link(anchor);
-    const frame = context.box?.element.getBoundingClientRect().width ?? 0;
-    out.push({
-      html: href ? `<a href="${escapeAttr(href)}">${tag}</a>` : tag,
-      box: context.box,
-      area: rect,
-      bleed: frame > 0 && rect.width >= frame * 0.97,
-    });
+    this.picture(href ? `<a href="${escapeAttr(href)}">${tag}</a>` : tag, rect, context, out);
+  }
+
+  private picture(html: string, area: DOMRect, { box }: Context, out: Block[]) {
+    const frame = box?.element.getBoundingClientRect().width ?? 0;
+    const bleed =
+      box !== null && !isDark(box.background) && frame > 0 && area.width >= frame * 0.97;
+    out.push({ html, quoted: null, box, card: null, area, bleed });
   }
 
   private list(element: Element, tag: string, context: Context, out: Block[]) {
@@ -506,11 +613,20 @@ class LayoutReader {
     const lines = items.map((item) => this.lines(item)).filter((item) => item.length > 0);
     const main = this.dominant(lines.flatMap((item) => item.flat()));
     if (!main) return;
-    const html = lines
-      .map((item) => `<li>${item.map((line) => this.inline(line, main)).join("<br>")}</li>`)
-      .join("");
-    const styles = this.textStyles(main, context);
-    this.push(out, `<${tag}${this.styleAttr(styles)}>${html}</${tag}>`, element, context);
+    const behind = this.behind(context);
+    const texts = lines.map((item) =>
+      item.map((line) => this.inline(line, main, behind)).join("<br>"),
+    );
+    const styles = this.styleAttr(this.textStyles(main, context));
+    this.push(
+      out,
+      `<${tag}${styles}>${texts.map((text) => `<li>${text}</li>`).join("")}</${tag}>`,
+      element,
+      context,
+      texts
+        .map((text, index) => `<p${styles}>${tag === "ol" ? `${index + 1}.` : "•"} ${text}</p>`)
+        .join(""),
+    );
     for (const image of this.pictures(element)) {
       this.image(image as HTMLImageElement, context, out);
     }
@@ -557,11 +673,13 @@ class LayoutReader {
     if (!context.column && !narrow && cells.length <= MAX_COLUMNS) {
       const columns = cells.map((cell) => {
         const blocks: Block[] = [];
-        this.container(cell, { ...context, column: cell }, blocks);
-        return `<div data-column>${blocks.map((block) => block.html).join("")}</div>`;
+        const card = this.surface(cell, context) ?? context.card;
+        this.container(cell, { ...context, card, column: cell, fill: null }, blocks);
+        const styles = this.styleAttr(card ? this.cellStyles(card) : []);
+        return `<div data-column${styles}>${blocks.map((block) => block.html).join("")}</div>`;
       });
       const html = `<div data-columns="${columns.length}">${columns.join("")}</div>`;
-      this.push(out, html, cells[0], context, cells[cells.length - 1]);
+      this.push(out, html, cells[0], context, null, cells[cells.length - 1]);
       return;
     }
     if (cells.every((cell) => this.isPlainText(cell, context))) {
@@ -706,9 +824,13 @@ class LayoutReader {
     return [hex(style.color), Math.round(style.size), style.weight >= 600, style.spacing].join("|");
   }
 
-  private inline(line: Segment[], main: TextStyle) {
-    const merged: (Segment & { bold: boolean })[] = [];
+  private inline(line: Segment[], main: TextStyle, behind: Rgb) {
+    const merged: (Segment & { bold: boolean; tint: string | null })[] = [];
     for (const segment of line) {
+      const color = segment.style.color;
+      const tinted = !sameColor(color, main.color) && contrasts(color, behind);
+      const shade = segment.href ? linkColor(color, behind) : tinted ? color : null;
+      const tint = shade && hex(shade);
       const bold = segment.style.weight >= 600 && main.weight < 600;
       const last = merged[merged.length - 1];
       const same =
@@ -716,11 +838,12 @@ class LayoutReader {
         last.href === segment.href &&
         (segment.text.trim() === "" ||
           (last.bold === bold &&
+            last.tint === tint &&
             last.italic === segment.italic &&
             last.underline === segment.underline &&
             last.strike === segment.strike));
       if (same) last.text += segment.text;
-      else merged.push({ ...segment, bold });
+      else merged.push({ ...segment, bold, tint });
     }
     return merged
       .map((segment) => {
@@ -730,13 +853,15 @@ class LayoutReader {
         if (segment.underline && !segment.href) out = `<u>${out}</u>`;
         if (segment.italic) out = `<em>${out}</em>`;
         if (segment.bold) out = `<strong>${out}</strong>`;
-        return segment.href ? `<a href="${escapeAttr(segment.href)}">${out}</a>` : out;
+        const color = segment.tint ? ` style="color:${segment.tint}"` : "";
+        if (segment.href) return `<a href="${escapeAttr(segment.href)}"${color}>${out}</a>`;
+        return color ? `<span${color}>${out}</span>` : out;
       })
       .join("");
   }
 
   private textStyles(main: TextStyle, context: Context) {
-    const section = context.box?.background ?? WHITE;
+    const section = this.surrounding(context);
     const filled =
       context.fill !== null && Math.abs(luminance(main.color) - luminance(section)) < 0.2;
     const behind = filled ? this.behind(context) : section;
@@ -772,21 +897,33 @@ class LayoutReader {
     for (const { main, lines } of groups) {
       const styles = this.textStyles(main, context);
       const bold = main.weight >= 600;
-      if (bold !== level > 0) styles.push(`font-weight:${bold ? 700 : 400}`);
-      const html = lines.map((line) => this.inline(line, main)).join("<br>");
+      const weight = `font-weight:${bold ? 700 : 400}`;
+      const placed = align === "left" ? "" : ` align="${align}"`;
+      const behind = this.behind(context);
+      const html = lines.map((line) => this.inline(line, main, behind)).join("<br>");
+      const quoted = bold ? [...styles, weight] : styles;
+      if (bold !== level > 0) styles.push(weight);
       this.push(
         out,
-        `<${tag}${align === "left" ? "" : ` align="${align}"`}${this.styleAttr(styles)}>${html}</${tag}>`,
+        `<${tag}${placed}${this.styleAttr(styles)}>${html}</${tag}>`,
         owner,
         context,
+        `<p${placed}${this.styleAttr(quoted)}>${html}</p>`,
       );
     }
   }
 
-  private push(out: Block[], html: string, first: Element, context: Context, last = first) {
+  private push(
+    out: Block[],
+    html: string,
+    first: Element,
+    { box, card }: Context,
+    quoted: string | null = null,
+    last = first,
+  ) {
     const start = this.inner(first);
     const area = last === first ? start : { ...start, right: this.inner(last).right };
-    out.push({ html, box: context.box, area, bleed: false });
+    out.push({ html, quoted, box, card: quoted ? card : null, area, bleed: false });
   }
 
   private render(blocks: Block[]) {
@@ -799,10 +936,11 @@ class LayoutReader {
     return groups
       .map((group, index) => {
         const { box, bleed } = group[0];
-        const html = group.map((block) => block.html).join("");
+        const html = this.withCards(group);
         if (!box) return html;
         const starts = groups[index - 1]?.[0].box !== box;
         const ends = groups[index + 1]?.[0].box !== box;
+        const { radius } = box;
         const padding = bleed ? "0px" : this.padding(group, box, starts, ends);
         const styles = [
           `background-color:${hex(box.background)}`,
@@ -812,22 +950,55 @@ class LayoutReader {
               (starts || !style.startsWith("border-top")) &&
               (ends || !style.startsWith("border-bottom")),
           ),
-          starts && ends && box.radius > 0 ? `border-radius:${box.radius}px` : "",
+          starts && ends && radius > 0 ? `border-radius:${radius}px` : "",
         ].filter(Boolean);
         return `<section style="${styles.join(";")}">${html}</section>`;
       })
       .join("");
   }
 
+  private withCards(blocks: Block[]) {
+    const parts: Block[][] = [];
+    for (const block of blocks) {
+      const last = parts[parts.length - 1];
+      if (last && block.card && last[0].card === block.card) last.push(block);
+      else parts.push([block]);
+    }
+    return parts
+      .map((part) => {
+        const { card } = part[0];
+        return card ? this.quote(part, card) : part.map((block) => block.html).join("");
+      })
+      .join("");
+  }
+
+  private quote(part: Block[], card: Box) {
+    const styles = [
+      `background-color:${hex(card.background)}`,
+      `color:${hex(isDark(card.background) ? WHITE : INK)}`,
+      `padding:${this.padding(part, card, true, true)}`,
+      ...card.border,
+      card.radius > 0 && `border-radius:${card.radius}px`,
+    ].filter(Boolean);
+    const html = part.map((block) => block.quoted ?? "").join("");
+    return `<blockquote style="${styles.join(";")}">${html}</blockquote>`;
+  }
+
   private padding(group: Block[], box: Box, starts: boolean, ends: boolean) {
     const frame = box.element.getBoundingClientRect();
     if (frame.width === 0) return "16px 24px";
-    const clamp = (value: number) => Math.round(Math.min(64, Math.max(0, value)));
+    const pictures = group.every((block) => block.html.startsWith("<img"));
+    const clamp = (value: number) =>
+      Math.round(Math.min(40, Math.max(pictures ? 0 : BLOCK_MARGIN, value)));
     const top = starts ? group[0].area.top - frame.top : 8;
-    const bottom = ends ? frame.bottom - group[group.length - 1].area.bottom : 8;
+    const bottom = ends
+      ? Math.max(8, frame.bottom - group[group.length - 1].area.bottom - BLOCK_MARGIN)
+      : 8;
     const left = Math.min(...group.map((block) => block.area.left)) - frame.left;
     const right = frame.right - Math.max(...group.map((block) => block.area.right));
-    return [top, right, bottom, left].map((side) => `${clamp(side)}px`).join(" ");
+    return [clamp(top), clamp(right), Math.round(Math.min(40, bottom)), clamp(left)]
+      .map((side) => `${side}px`)
+      .join(" ");
   }
 }
 
@@ -920,7 +1091,10 @@ export async function readHtmlLayout(html: string): Promise<HtmlLayout> {
         window.setTimeout(resolve, IMAGE_WAIT_MS);
       }),
     ]);
-    return new LayoutReader(inside).read();
+    const page = documentHtml(inside);
+    await flattenPhotoTexts(inside);
+    await lightenPage(inside);
+    return { ...new LayoutReader(inside).read(), page };
   } finally {
     frame.remove();
   }
@@ -928,13 +1102,15 @@ export async function readHtmlLayout(html: string): Promise<HtmlLayout> {
 
 export function describeLayout(html: string, title: string, documentName: string) {
   const parsed = new DOMParser().parseFromString(html, "text/html");
+  for (const line of Array.from(parsed.querySelectorAll("br"))) line.replaceWith(" ");
   const texts = (selector: string) =>
     Array.from(parsed.querySelectorAll(selector))
       .map((node) => cleanText(node.textContent ?? ""))
       .filter(Boolean);
   const fileName = documentName.replace(/\.[^.]+$/, "");
   const heading = texts("h1")[0] ?? texts("h2,h3")[0];
-  const subject = title || heading || texts("p")[0] || fileName;
+  const cover = cleanText(parsed.querySelector("img[alt]")?.getAttribute("alt") ?? "");
+  const subject = title || heading || cover || texts("p")[0] || fileName;
   const previewText = texts("p").find((text) => text.length >= 20 && text !== subject) ?? "";
   return {
     name: (fileName || subject).slice(0, 120),
