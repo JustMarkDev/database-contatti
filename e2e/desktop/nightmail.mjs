@@ -4,7 +4,26 @@ import { randomUUID } from "node:crypto";
 
 const MIB = 1024 * 1024;
 
-export async function startNightmail(files) {
+const withoutCids = {
+  validateBlockHtml: () => {},
+  renderBlockHtml: (html) => html,
+  preview: {
+    emulateMany: (html, { clients }) =>
+      clients.map((client) => ({ client, html: html.replace(/ src="cid:[^"]*"/g, "") })),
+  },
+};
+
+const SMALL =
+  "font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:13px;line-height:1.5;color:#595959";
+const FOOTER = `<p style="${SMALL};margin:24px 0 0"><a href="https://example.org/unsubscribe" style="color:#595959;text-decoration:underline">Unsubscribe</a></p><p style="${SMALL};margin:8px 0 0">Via Roma 1, Milano</p>`;
+const PAGE_END = /<\/td>\s*<\/tr>\s*<\/table>\s*<\/td>\s*<\/tr>\s*<\/table>\s*<\/body>/i;
+
+function withFooter(html) {
+  const end = html.search(PAGE_END);
+  return end < 0 ? html + FOOTER : html.slice(0, end) + FOOTER + html.slice(end);
+}
+
+export async function startNightmail(files, real = withoutCids) {
   const attachments = new Map();
   const campaigns = new Map();
   const refused = [];
@@ -17,6 +36,11 @@ export async function startNightmail(files) {
   const accept = (draft) => {
     const cids = [...(draft.html ?? "").matchAll(/cid:([\w.@-]+)/g)].map((match) => match[1]);
     const known = (draft.attachments ?? []).map((id) => attachments.get(id)?.contentId);
+    try {
+      real.validateBlockHtml(draft.html ?? "");
+    } catch (error) {
+      return problem(422, "CAMPAIGN_CONTENT_INVALID", error.message);
+    }
     if (cids.some((cid) => !known.includes(cid))) {
       return problem(422, "CAMPAIGN_CONTENT_INVALID", "cid senza allegato");
     }
@@ -29,6 +53,8 @@ export async function startNightmail(files) {
     return null;
   };
 
+  const rendered = (draft) => withFooter(real.renderBlockHtml(draft.html));
+
   function answer(method, path, body) {
     if (path === "/v1/settings/workspace") {
       return { body: { name: "E2E", postalAddress: "Via Roma 1, Milano" } };
@@ -37,7 +63,7 @@ export async function startNightmail(files) {
       return { body: { data: [{ name: "example.org", sending: "verified" }] } };
     }
     if (path === "/v1/emails/preview") {
-      return { body: { previews: body.clients.map((client) => ({ client, html: body.html })) } };
+      return { body: { previews: real.preview.emulateMany(body.html, body) } };
     }
     if (path === "/v1/attachments" && method === "POST") {
       const bytes = Buffer.from(body.content, "base64");
@@ -58,7 +84,7 @@ export async function startNightmail(files) {
     }
     const one = /^\/v1\/campaigns\/([^/]+)(\/preview)?$/.exec(path);
     const campaign = one && campaigns.get(one[1]);
-    if (campaign && one[2]) return { body: { html: campaign.draft.html, text: "" } };
+    if (campaign && one[2]) return { body: { html: rendered(campaign.draft), text: "" } };
     if (campaign && method === "PATCH") {
       const error = accept(body.draft);
       if (error) return error;
@@ -92,6 +118,11 @@ export async function startNightmail(files) {
     campaigns,
     refused,
     emailBytes,
+    page: (draft) =>
+      (draft.attachments ?? []).reduce((html, id) => {
+        const { contentId, contentType, content } = attachments.get(id);
+        return html.replaceAll(`cid:${contentId}`, `data:${contentType};base64,${content}`);
+      }, rendered(draft)),
     reset() {
       attachments.clear();
       campaigns.clear();

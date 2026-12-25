@@ -1,14 +1,25 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { connect, sleep, until } from "./cdp.mjs";
 import { cases, pictures } from "./fixtures.mjs";
 import { startNightmail } from "./nightmail.mjs";
 
 const EMAIL_LIMIT = 25 * 1024 * 1024;
 const binary = resolve(process.env.E2E_APP ?? "src-tauri/target/debug/database-contatti.exe");
-const only = process.argv.slice(2);
+const only = process.argv.slice(2).filter((name) => !name.includes("="));
+const own = process.argv.slice(2).flatMap((name) => {
+  const [path, expected] = name.split("=");
+  return expected
+    ? [{ name: basename(path), path: resolve(path), expected: Number(expected), folder: null }]
+    : [];
+});
+const real = process.env.NIGHTMAIL_CODE
+  ? await import(pathToFileURL(resolve(process.env.NIGHTMAIL_CODE)).href)
+  : undefined;
 const shards = Number(process.env.E2E_SHARDS ?? 3);
 const root = mkdtempSync(join(tmpdir(), "proposte-e2e-"));
 const shots = process.env.E2E_SHOTS;
@@ -18,7 +29,7 @@ writeFileSync(recipients, "email\nmario.rossi@example.org\n");
 const files = new Map();
 
 async function launch(index) {
-  const nightmail = await startNightmail(files);
+  const nightmail = await startNightmail(files, real);
   const port = 9400 + index;
   const child = spawn(binary, [], {
     stdio: "ignore",
@@ -83,8 +94,61 @@ async function launch(index) {
 
 async function photograph(app, name) {
   if (!shots) return;
+  await app.send("Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 1700,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  await sleep(400);
   const { data } = await app.send("Page.captureScreenshot", { format: "png" });
   writeFileSync(join(shots, `${name}.png`), Buffer.from(data, "base64"));
+}
+
+const radios = (app, group) =>
+  app.evaluate(
+    (label) =>
+      [...document.querySelectorAll(`[aria-label="${label}"] [role="radio"]`)].map((node) =>
+        node.textContent.trim(),
+      ),
+    group,
+  );
+
+async function choose(app, group, label) {
+  await app.evaluate(
+    ([name, text]) =>
+      [...document.querySelectorAll(`[aria-label="${name}"] [role="radio"]`)]
+        .find((node) => node.textContent.trim() === text)
+        .click(),
+    [group, label],
+  );
+  await sleep(60);
+}
+
+async function viewsWithoutImages(app, name, expected) {
+  const wrong = [];
+  let views = 0;
+  for (const program of await radios(app, "Programma")) {
+    await choose(app, "Programma", program);
+    for (const screen of await radios(app, "Schermo")) {
+      await choose(app, "Schermo", screen);
+      const themes = await radios(app, "Tema");
+      for (const theme of themes.length ? themes : ["Chiaro"]) {
+        if (themes.length) await choose(app, "Tema", theme);
+        const view = `${program} ${screen} ${theme}`;
+        const ready = await until(view, () =>
+          app.evaluate(() => {
+            const page = document.querySelector('[title="Anteprima dell\'email"]')?.srcdoc;
+            return page ? { images: (page.match(/<img[^>]+src="data:image/g) ?? []).length } : null;
+          }),
+        ).catch(() => ({ images: 0 }));
+        views += 1;
+        if (ready.images !== expected) wrong.push(`${view}: ${ready.images}`);
+        if (process.env.E2E_VIEWS) await photograph(app, `${name}-${view.replaceAll(" ", "-")}`);
+      }
+    }
+  }
+  return { views, wrong };
 }
 
 async function check({ app, nightmail, state, press }, { name, expected, path, folder }) {
@@ -108,7 +172,7 @@ async function check({ app, nightmail, state, press }, { name, expected, path, f
         const editor = document.querySelector('[aria-label="Cosa vuoi dire"]');
         return (
           document.querySelector('[aria-label="Togli proposta"]') !== null ||
-          editor?.textContent.includes("Proposta")
+          Boolean(editor?.textContent.trim() || editor?.querySelector("img"))
         );
       }),
     45_000,
@@ -153,7 +217,13 @@ async function check({ app, nightmail, state, press }, { name, expected, path, f
       ).catch(() => ({ ready: 0, raw: 0 }))
     : { ready: 0, raw: 0 };
   await photograph(app, name);
+  if (shots && campaign) writeFileSync(join(shots, `${name}.html`), nightmail.page(draft));
+  const { views, wrong } = campaign
+    ? await viewsWithoutImages(app, name, expected)
+    : { views: 0, wrong: [] };
   const ok =
+    views > 0 &&
+    wrong.length === 0 &&
     cids.length === expected &&
     visible.ready === expected &&
     bytes <= EMAIL_LIMIT &&
@@ -170,8 +240,9 @@ async function check({ app, nightmail, state, press }, { name, expected, path, f
     shown,
     sent: cids.length,
     preview: visible.ready,
+    views: `${views - wrong.length}/${views}`,
     mib: +(bytes / 1048576).toFixed(1),
-    notes: [...new Set([...nightmail.refused, ...toasts])].join(" · "),
+    notes: [...new Set([...nightmail.refused, ...wrong, ...toasts])].join(" · "),
   };
 }
 
@@ -181,9 +252,12 @@ let failures = 0;
 try {
   const art = await pictures(sessions[0].app);
   files.set("foto.jpg", art.jpg);
-  const all = cases(root, art, sessions[0].nightmail.url).filter(
-    ({ name }) => only.length === 0 || only.includes(name),
-  );
+  const all = [
+    ...own,
+    ...cases(root, art, sessions[0].nightmail.url).filter(({ name }) =>
+      only.length === 0 ? own.length === 0 : only.includes(name),
+    ),
+  ];
   const others = Math.min(shards, all.length) - 1;
   sessions.push(
     ...(await Promise.all(Array.from({ length: Math.max(0, others) }, (_, i) => launch(i + 1)))),
@@ -200,7 +274,7 @@ try {
         }));
         if (!result.ok) failures += 1;
         console.log(
-          `${result.ok ? "ok  " : "NO  "} ${result.name.padEnd(26)} attese ${result.expected} · lette ${result.shown ?? "-"} · inviate ${result.sent ?? "-"} · in anteprima ${result.preview ?? "-"} · ${result.mib ?? "-"} MiB ${result.notes}`,
+          `${result.ok ? "ok  " : "NO  "} ${result.name.padEnd(26)} attese ${result.expected} · lette ${result.shown ?? "-"} · inviate ${result.sent ?? "-"} · in anteprima ${result.preview ?? "-"} · viste ${result.views ?? "-"} · ${result.mib ?? "-"} MiB ${result.notes}`,
         );
       }
     }),
@@ -215,6 +289,6 @@ try {
     child.kill();
   }
   await sleep(1000);
-  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 }
 process.exit(failures === 0 ? 0 : 1);

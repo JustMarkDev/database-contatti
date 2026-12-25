@@ -802,6 +802,7 @@ mod mcp;
 pub mod parsing;
 mod pdf_layout;
 mod pdf_text;
+mod photo_text;
 mod public_datasets;
 pub mod schema;
 mod search_pause;

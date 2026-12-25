@@ -58,6 +58,8 @@ const KEPT_STYLES = [
   "letter-spacing",
   "padding",
   "border-radius",
+  "border-top-color",
+  "text-decoration",
 ];
 
 function layoutAttrs(element: Element) {
@@ -94,7 +96,7 @@ function convert(node: Node, layout: boolean): string {
     case "BR":
       return "<br>";
     case "HR":
-      return "<hr>";
+      return `<hr${attrs}>`;
     case "IMG": {
       const src = element.getAttribute("src") ?? "";
       if (!/^(https?:\/\/|data:image\/)/i.test(src)) return "";
@@ -107,7 +109,7 @@ function convert(node: Node, layout: boolean): string {
       const href = element.getAttribute("href") ?? "";
       const body = inner();
       return /^(https?:|mailto:|tel:)/i.test(href)
-        ? `<a href="${escapeAttr(href)}">${body}</a>`
+        ? `<a${layout && element.hasAttribute("data-button") ? " data-button" : ""} href="${escapeAttr(href)}"${attrs}>${body}</a>`
         : body;
     }
     case "H1":
@@ -140,7 +142,9 @@ function convert(node: Node, layout: boolean): string {
     case "SPAN":
     case "FONT": {
       const body = inner();
-      return body.trim() ? inlineWrap(element, body) : body;
+      if (!body.trim()) return body;
+      const wrapped = inlineWrap(element, body);
+      return attrs.includes("color:") ? `<span${attrs}>${wrapped}</span>` : wrapped;
     }
     case "P":
     case "DIV":
@@ -156,7 +160,7 @@ function convert(node: Node, layout: boolean): string {
         return `<div data-columns="${element.children.length}">${inner()}</div>`;
       }
       if (layout && element.hasAttribute("data-column")) {
-        return `<div data-column>${inner()}</div>`;
+        return `<div data-column${attrs}>${inner()}</div>`;
       }
       return hasBlockChild(element) ? inner() : `<p${attrs}>${inner()}</p>`;
     default:

@@ -813,6 +813,9 @@ static INVALID_STYLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::n
     regex::Regex::new(r"(?i)\bstyle\b[^<]*<([a-z][a-z0-9]*)>").expect("regex")
 });
 
+static SPAN_TAG: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</?span\b[^>]*>").expect("regex"));
+
 const PLAIN_STYLES: [&str; 3] = ["color", "background-color", "font-size"];
 
 fn keep_styles(html: &str, tag: &str, kept: &[&str]) -> String {
@@ -852,6 +855,10 @@ fn relaxed_html(html: &str, error: &str) -> Option<String> {
         return None;
     }
     let tag = INVALID_STYLE.captures(error)?.get(1)?.as_str();
+    if tag.eq_ignore_ascii_case("span") {
+        let relaxed = SPAN_TAG.replace_all(html, "").into_owned();
+        return (relaxed != html).then_some(relaxed);
+    }
     [&PLAIN_STYLES[..], &[]]
         .into_iter()
         .map(|kept| keep_styles(html, tag, kept))
@@ -880,20 +887,15 @@ pub(crate) fn safe_styles(html: &str) -> String {
             let tag = &captures[1];
             let attributes = captures.get(2).map_or("", |value| value.as_str());
             let lower = tag.to_ascii_lowercase();
-            let keep = !INLINE_TAGS.contains(&lower.as_str())
-                && (lower != "a" || attributes.contains("data-button"))
-                && lower != "span";
-            let attributes = if lower == "span" {
-                if attributes.to_ascii_lowercase().contains("uppercase") {
+            let keep = !INLINE_TAGS.contains(&lower.as_str());
+            let attributes =
+                if lower == "span" && attributes.to_ascii_lowercase().contains("uppercase") {
                     STYLE_ATTR
                         .replace_all(attributes, " style=\"text-transform:uppercase\"")
                         .into_owned()
                 } else {
-                    attributes.to_owned()
-                }
-            } else {
-                clean_style_attr(attributes, keep)
-            };
+                    clean_style_attr(attributes, keep)
+                };
             format!("<{tag}{attributes}>")
         })
         .into_owned()
@@ -921,7 +923,8 @@ sezione colorata <section style=\"…\">…</section> (non annidata, non dentro 
 font-size (12–48px), font-weight (400–700), line-height (1–2, senza unità), letter-spacing (0–4px), text-decoration, padding (max 64px), \
 border-color, border-style, border-width (max 4px, anche per lato come border-top-width), border-radius (max 24px), \
 width, height. Colori sempre in esadecimale #rrggbb. Niente scorciatoie come border o margin, niente text-align (usa l'attributo align), niente font-family. \
-Il pulsante sta da solo, mai dentro <p>; <strong>, <em> e i link nel testo non hanno style. Vietati: table, div semplici, span, \
+Il pulsante sta da solo, mai dentro <p>; <strong> ed <em> non hanno style; i link nel testo possono avere solo style=\"color:#rrggbb\", \
+e su sfondo scuro serve un colore chiaro. Vietati: table, div semplici, span, \
 class, id, script, style, commenti, <html>/<body>, immagini http:// o data:, qualsiasi altro CSS. Colori con \
 contrasto leggibile. Non scrivere il link per disiscriversi né l'indirizzo postale: li aggiunge Nightmail.";
 
@@ -932,7 +935,9 @@ un'immagine forte aprila a tutta larghezza (width=\"100%\"); poi un titolo <h1> 
 divisi in blocchi brevi con sottotitoli <h2>, elenchi per i punti chiave e colonne <div data-columns=\"2\"> per \
 affiancare immagine e testo; il messaggio o l'offerta principale in una <section> con sfondo tenue, padding \
 24–32px e border-radius 12–16px; un solo pulsante evidente per l'azione principale con verbo concreto, \
-ripetuto in fondo solo se l'email è lunga; chiusura cordiale e firma. Palette di due colori coerente con le \
+ripetuto in fondo solo se l'email è lunga; chiusura cordiale e firma. L'email è sempre chiara: il fondo \
+resta bianco come il piè di pagina di Nightmail, mai una <section> scura o colorata che racchiuda tutta l'email o la \
+chiuda in fondo; il colore va in titoli, pulsanti e riquadri. Palette di due colori coerente con le \
 immagini e con il tema, sempre ad alto contrasto; testo 16–17px con line-height 1.6. Frasi corte e concrete, \
 tono cortese e caldo, niente gergo da spam. Ogni immagine con alt descrittivo e accompagnata da testo: \
 l'email deve funzionare anche a immagini spente.";
@@ -3405,6 +3410,46 @@ async fn inline_images(nightmail: &Nightmail, attachment_ids: &[String]) -> Vec<
     images
 }
 
+static DOUBLE_QUOTED_ALT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?is)\salt\s*=\s*"([^"]*)""#).expect("valid alt regex")
+});
+
+static MARKED_IMAGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(?is)<img\b([^>]*?\salt=")cid:([\w.@-]+)\|([^>]*>)"#)
+        .expect("valid marked image regex")
+});
+
+pub(crate) fn mark_cid_images(html: &str) -> String {
+    IMG_TAG
+        .replace_all(html, |captures: &regex::Captures| {
+            let tag = &captures[0];
+            let Some(content_id) = captures
+                .get(1)
+                .or_else(|| captures.get(2))
+                .and_then(|src| src.as_str().trim().strip_prefix("cid:"))
+            else {
+                return tag.to_owned();
+            };
+            let alt = DOUBLE_QUOTED_ALT
+                .captures(tag)
+                .map_or_else(String::new, |alt| alt[1].to_owned());
+            let rest = DOUBLE_QUOTED_ALT.replace(&tag[4..], "");
+            format!("<img alt=\"cid:{content_id}|{alt}\"{rest}")
+        })
+        .into_owned()
+}
+
+pub(crate) fn restore_cid_images(html: &str, images: &[(String, String)]) -> String {
+    let restored = MARKED_IMAGE.replace_all(html, |captures: &regex::Captures| {
+        let (before, content_id, after) = (&captures[1], &captures[2], &captures[3]);
+        match images.iter().find(|(id, _)| id == content_id) {
+            Some((_, data_url)) => format!("<img src=\"{data_url}\"{before}{after}"),
+            None => format!("<img{before}{after}"),
+        }
+    });
+    resolve_cid_images(&restored, images)
+}
+
 pub(crate) fn resolve_cid_images(html: &str, images: &[(String, String)]) -> String {
     images
         .iter()
@@ -3817,7 +3862,7 @@ pub(crate) async fn mail_client_preview(
     let preview = preview?;
     let campaign = campaign?;
     let rendered_body = client_request(
-        preview["html"].as_str().unwrap_or_default(),
+        &mark_cid_images(preview["html"].as_str().unwrap_or_default()),
         &[client],
         theme,
         Some(device),
@@ -3840,7 +3885,7 @@ pub(crate) async fn mail_client_preview(
         device,
         theme,
     );
-    preview.html = resolve_cid_images(&preview.html, &images);
+    preview.html = restore_cid_images(&preview.html, &images);
     Ok(preview)
 }
 
@@ -3870,7 +3915,7 @@ pub(crate) async fn mail_client_previews(
     let clients: Vec<&str> = MAIL_CLIENTS.iter().map(|(client, _, _)| *client).collect();
     let theme = if dark { "dark" } else { "light" };
     let rendered_body = client_request(
-        preview["html"].as_str().unwrap_or_default(),
+        &mark_cid_images(preview["html"].as_str().unwrap_or_default()),
         &clients,
         theme,
         None,
@@ -3893,7 +3938,7 @@ pub(crate) async fn mail_client_previews(
         .map(|(client, _, _)| {
             let mut preview =
                 client_preview(&rendered, &linted, client, default_device(client), theme);
-            preview.html = resolve_cid_images(&preview.html, &images);
+            preview.html = restore_cid_images(&preview.html, &images);
             preview
         })
         .collect())
@@ -5172,7 +5217,7 @@ mod tests {
             safe_styles(
                 r#"<p align="center"><a data-button href="https://example.com" align="center">Vai</a></p><p>Ciao <strong style="color:#000">Sergio</strong> <a href="https://example.com" style="color:#8a1c1c">sito</a></p>"#
             ),
-            r#"<a data-button href="https://example.com" align="center">Vai</a><p>Ciao <strong>Sergio</strong> <a href="https://example.com">sito</a></p>"#
+            r#"<a data-button href="https://example.com" align="center">Vai</a><p>Ciao <strong>Sergio</strong> <a href="https://example.com" style="color:#8a1c1c">sito</a></p>"#
         );
     }
 
@@ -5233,6 +5278,14 @@ mod tests {
                 "Nightmail: Unsupported <table> in campaign content. (CAMPAIGN_CONTENT_INVALID)"
             ),
             None
+        );
+        assert_eq!(
+            relaxed_html(
+                r##"<p>Ciao <span style="color:#db2777">a colori</span></p>"##,
+                "Nightmail: Invalid style value on <span>. (CAMPAIGN_CONTENT_INVALID)"
+            )
+            .as_deref(),
+            Some("<p>Ciao a colori</p>")
         );
         let shown = content_problem(error);
         assert!(shown.contains("Invalid style value on <p>."), "{shown}");
@@ -5621,6 +5674,24 @@ mod tests {
             assert_eq!(campaign_html(&previous), body);
         }
         assert_eq!(campaign_html("  "), "");
+    }
+
+    #[test]
+    fn cid_images_survive_a_client_preview_that_drops_their_source() {
+        let sent = mark_cid_images(
+            r#"<p>a</p><img src="cid:img-1" alt="Foto &quot;bella&quot;" width="300"><img src="cid:img-2"><img src="https://a.test/b.png" alt="Web">"#,
+        );
+        let answered = sent
+            .replace(" src=\"cid:img-1\"", "")
+            .replace(" src=\"cid:img-2\"", "");
+        assert!(!answered.contains("src=\"cid:"), "{answered}");
+        assert_eq!(
+            restore_cid_images(
+                &answered,
+                &[("img-1".to_owned(), "data:image/png;base64,AAA".to_owned())],
+            ),
+            r#"<p>a</p><img src="data:image/png;base64,AAA" alt="Foto &quot;bella&quot;" width="300"><img alt=""><img src="https://a.test/b.png" alt="Web">"#
+        );
     }
 
     #[test]

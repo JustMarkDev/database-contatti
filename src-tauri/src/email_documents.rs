@@ -329,10 +329,37 @@ fn plain_text(bytes: &[u8]) -> Result<String, String> {
     Ok(text)
 }
 
+fn markdown(text: &str) -> pulldown_cmark::Parser<'_> {
+    pulldown_cmark::Parser::new_ext(
+        text,
+        pulldown_cmark::Options::ENABLE_STRIKETHROUGH | pulldown_cmark::Options::ENABLE_TABLES,
+    )
+}
+
+fn markdown_has_pictures(text: &str) -> bool {
+    use pulldown_cmark::{Event, Tag};
+    markdown(text).any(|event| match event {
+        Event::Start(Tag::Image { .. }) => true,
+        Event::Html(html) | Event::InlineHtml(html) => html.to_ascii_lowercase().contains("<img"),
+        _ => false,
+    })
+}
+
+fn markdown_page(text: &str) -> String {
+    let mut body = String::new();
+    pulldown_cmark::html::push_html(&mut body, markdown(text));
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{font-family:sans-serif;font-size:16px;line-height:1.6}}img{{max-width:100%}}</style></head><body>{body}</body></html>"
+    )
+}
+
 fn extract(name: String, extension: String, bytes: &[u8]) -> Result<EmailDocument, String> {
     let (kind, content, skipped) = match extension.as_str() {
         "pdf" | "docx" => formatted(&extension, bytes)?,
         "html" | "htm" => ("html".to_owned(), html_text(bytes)?, 0),
+        "md" | "markdown" if markdown_has_pictures(&plain_text(bytes)?) => {
+            ("html".to_owned(), markdown_page(&plain_text(bytes)?), 0)
+        }
         "txt" | "md" | "markdown" => ("text".to_owned(), plain_text(bytes)?, 0),
         _ => {
             return Err("Formato non supportato: usa PDF, DOCX, HTML, TXT o Markdown".to_owned());
@@ -424,6 +451,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text.kind, "text");
+    }
+
+    #[test]
+    fn markdown_with_pictures_becomes_a_page() {
+        let read = |text: &str| extract("a.md".into(), "md".into(), text.as_bytes()).unwrap();
+        let page = read("# Titolo\n\n![Foto](img/a.jpg)\n\nTesto **forte**\n");
+        assert_eq!(page.kind, "html");
+        assert!(page.content.contains("<h1>Titolo</h1>"), "{}", page.content);
+        assert!(
+            page.content.contains("<img src=\"img/a.jpg\" alt=\"Foto\""),
+            "{}",
+            page.content
+        );
+        assert_eq!(read("# Titolo\n\nSolo testo\n").kind, "text");
     }
 
     #[test]
