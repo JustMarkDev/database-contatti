@@ -59,7 +59,6 @@ struct DetectedHeaders {
 pub(crate) struct ParsedRows {
     pub(crate) contacts: Vec<ImportContact>,
     pub(crate) warnings: Vec<String>,
-    pub(crate) row_errors: Vec<RowParseError>,
     pub(crate) rows_without_candidates: usize,
     pub(crate) source_rows: Vec<ParsedSourceRow>,
 }
@@ -96,7 +95,7 @@ pub(crate) fn parse_file(file: &ImportFile) -> Result<ParsedFile, String> {
     {
         parse_workbook(file)
     } else if lower.ends_with(".csv") || lower.ends_with(".tsv") {
-        parse_delimited(file, b';')
+        parse_delimited_with_quoting(file, b';', true)
     } else if lower.ends_with(".txt") {
         parse_delimited_with_quoting(file, b';', false)
     } else {
@@ -137,7 +136,7 @@ pub(crate) fn parse_odt(file: &ImportFile) -> Result<ParsedFile, String> {
         contacts: parsed.contacts,
         parsed_rows: rows.len(),
         warnings: parsed.warnings,
-        row_errors: parsed.row_errors,
+        row_errors: Vec::new(),
         rows_without_candidates: parsed.rows_without_candidates,
         source_rows: parsed.source_rows,
         encoding: "UTF-8 (OpenDocument XML)".to_owned(),
@@ -261,6 +260,12 @@ fn constrain_to_western_european(
     }
 }
 
+fn detect_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+    detector.feed(bytes, true);
+    constrain_to_western_european(detector.guess(Some(b"it"), chardetng::Utf8Detection::Deny))
+}
+
 pub(crate) fn decode_text(bytes: &[u8]) -> (String, Option<String>) {
     let (encoding, body) = match bytes {
         [0xEF, 0xBB, 0xBF, rest @ ..] => (encoding_rs::UTF_8, rest),
@@ -268,14 +273,7 @@ pub(crate) fn decode_text(bytes: &[u8]) -> (String, Option<String>) {
         [0xFE, 0xFF, rest @ ..] => (encoding_rs::UTF_16BE, rest),
         _ => match std::str::from_utf8(bytes) {
             Ok(text) => return (text.to_owned(), None),
-            Err(_) => {
-                let mut detector =
-                    chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
-                detector.feed(bytes, true);
-
-                let guess = detector.guess(Some(b"it"), chardetng::Utf8Detection::Deny);
-                (constrain_to_western_european(guess), bytes)
-            }
+            Err(_) => (detect_encoding(bytes), bytes),
         },
     };
     let (decoded, used_encoding, had_replacements) = encoding.decode(body);
@@ -300,15 +298,7 @@ fn detected_encoding_label(bytes: &[u8]) -> &'static str {
         [0xFF, 0xFE, ..] => encoding_rs::UTF_16LE.name(),
         [0xFE, 0xFF, ..] => encoding_rs::UTF_16BE.name(),
         _ if std::str::from_utf8(bytes).is_ok() => encoding_rs::UTF_8.name(),
-        _ => {
-            let mut detector =
-                chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
-            detector.feed(bytes, true);
-            constrain_to_western_european(
-                detector.guess(Some(b"it"), chardetng::Utf8Detection::Deny),
-            )
-            .name()
-        }
+        _ => detect_encoding(bytes).name(),
     }
 }
 
@@ -403,7 +393,6 @@ pub(crate) fn parse_workbook(file: &ImportFile) -> Result<ParsedFile, String> {
                 } else {
                     contacts.extend(parsed.contacts);
                 }
-                row_errors.extend(parsed.row_errors);
                 rows_without_candidates += parsed.rows_without_candidates;
                 source_rows.extend(parsed.source_rows);
                 warnings.extend(parsed.warnings);
@@ -445,13 +434,6 @@ pub(crate) fn parse_workbook(file: &ImportFile) -> Result<ParsedFile, String> {
         malformed_rows: 0,
         failed_sheets,
     })
-}
-
-pub(crate) fn parse_delimited(
-    file: &ImportFile,
-    fallback_delimiter: u8,
-) -> Result<ParsedFile, String> {
-    parse_delimited_with_quoting(file, fallback_delimiter, true)
 }
 
 pub(crate) fn parse_delimited_with_quoting(
@@ -505,7 +487,7 @@ pub(crate) fn parse_delimited_with_quoting(
         }
     }
     if quoting
-        && let Some(source_row) = unclosed_quote_start_line(&text)
+        && let Some((source_row, raw_record)) = unclosed_quote_record(&text, delimiter)
         && !row_errors
             .iter()
             .any(|error| error.source_row == source_row)
@@ -514,16 +496,10 @@ pub(crate) fn parse_delimited_with_quoting(
             sheet: None,
             source_row,
             message: "Campo CSV tra virgolette non chiuso a fine file".to_owned(),
-            raw_record: text
-                .lines()
-                .skip(source_row.saturating_sub(1))
-                .collect::<Vec<_>>()
-                .join("\n")
-                .into(),
+            raw_record: Some(raw_record),
         });
     }
     let parsed = parse_rows_with_diagnostics(file, None, &rows);
-    row_errors.extend(parsed.row_errors);
     let mut source_rows = parsed.source_rows;
     for error in &row_errors {
         if let Some(source_row) = source_rows
@@ -560,9 +536,7 @@ pub(crate) fn parse_delimited_with_quoting(
         contacts: parsed.contacts,
         warnings,
         row_errors,
-        rows_without_candidates: parsed
-            .rows_without_candidates
-            .saturating_sub(malformed_count),
+        rows_without_candidates: parsed.rows_without_candidates,
         source_rows,
         encoding: encoding_label,
         delimiter: Some(delimiter_name(delimiter).to_owned()),
@@ -574,29 +548,38 @@ pub(crate) fn parse_delimited_with_quoting(
     })
 }
 
-fn unclosed_quote_start_line(text: &str) -> Option<usize> {
+fn unclosed_quote_record(text: &str, delimiter: u8) -> Option<(usize, String)> {
     let bytes = text.as_bytes();
     let mut in_quotes = false;
-    let mut start_line = None;
-    let mut line = 1usize;
+    let mut at_field_start = true;
+    let mut record = 1usize;
+    let mut record_start = 0usize;
     let mut index = 0usize;
     while index < bytes.len() {
-        match bytes[index] {
-            b'"' if in_quotes && bytes.get(index + 1) == Some(&b'"') => index += 1,
-            b'"' => {
-                in_quotes = !in_quotes;
-                if in_quotes {
-                    start_line = Some(line);
+        let byte = bytes[index];
+        if in_quotes {
+            if byte == b'"' {
+                if bytes.get(index + 1) == Some(&b'"') {
+                    index += 1;
                 } else {
-                    start_line = None;
+                    in_quotes = false;
                 }
             }
-            b'\n' => line += 1,
-            _ => {}
+        } else if at_field_start && byte == b'"' {
+            in_quotes = true;
+            at_field_start = false;
+        } else if byte == delimiter {
+            at_field_start = true;
+        } else if byte == b'\n' {
+            record += 1;
+            record_start = index + 1;
+            at_field_start = true;
+        } else {
+            at_field_start = false;
         }
         index += 1;
     }
-    in_quotes.then_some(start_line.unwrap_or(line))
+    in_quotes.then(|| (record, text[record_start..].to_owned()))
 }
 
 pub(crate) fn parse_text(file: &ImportFile) -> Result<ParsedFile, String> {
@@ -612,7 +595,7 @@ pub(crate) fn parse_text(file: &ImportFile) -> Result<ParsedFile, String> {
         parsed_rows: rows.len(),
         contacts: parsed.contacts,
         warnings: parsed.warnings,
-        row_errors: parsed.row_errors,
+        row_errors: Vec::new(),
         rows_without_candidates: parsed.rows_without_candidates,
         source_rows: parsed.source_rows,
         encoding: "UTF-8 (lossy)".to_owned(),
@@ -625,7 +608,7 @@ pub(crate) fn parse_text(file: &ImportFile) -> Result<ParsedFile, String> {
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn parse_rows(
     file: &ImportFile,
     sheet: Option<String>,
@@ -738,7 +721,6 @@ pub(crate) fn parse_rows_with_diagnostics(
     ParsedRows {
         contacts: extracted.contacts,
         warnings,
-        row_errors: Vec::new(),
         rows_without_candidates: extracted.rows_without_candidates,
         source_rows: extracted.source_rows,
     }
@@ -1163,21 +1145,7 @@ pub(crate) fn canonical_country(value: &str) -> Option<String> {
         | "ch"
         | "che"
         | "confederazioneelvetica" => Some("Svizzera".to_owned()),
-        _ => Some(
-            value
-                .split_whitespace()
-                .map(|word| {
-                    let mut chars = word.chars();
-                    chars.next().map_or_else(String::new, |first| {
-                        first
-                            .to_uppercase()
-                            .chain(chars.flat_map(char::to_lowercase))
-                            .collect()
-                    })
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
+        _ => Some(crate::lead_directories::title_case(value)),
     }
 }
 
@@ -1380,7 +1348,7 @@ pub(crate) fn school_subcategory(value: &str) -> Option<String> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn detect_headers(rows: &[Vec<String>]) -> Option<(usize, Vec<String>)> {
     detect_headers_detailed(rows).map(|headers| (headers.index, headers.values))
 }
@@ -2328,36 +2296,28 @@ pub(crate) fn normalize_obfuscated_email_text(value: &str) -> (Cow<'_, str>, &'s
     (Cow::Owned(normalized), method)
 }
 
+fn file_stem_words(file: &ImportFile) -> Option<Vec<String>> {
+    let path = display_name(file);
+    let stem = std::path::Path::new(&path).file_stem()?;
+    Some(
+        stem.to_string_lossy()
+            .chars()
+            .map(|c| if c == '_' || c == '-' { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
 pub(crate) fn file_stem_category(file: &ImportFile) -> Option<String> {
-    let name = if file.relative_path.is_empty() {
-        file.name.as_str()
-    } else {
-        file.relative_path.as_str()
-    };
-    let stem = std::path::Path::new(name).file_stem()?.to_string_lossy();
-    let category = stem
-        .chars()
-        .map(|c| if c == '_' || c == '-' { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+    let category = file_stem_words(file)?.join(" ").to_lowercase();
     (!category.is_empty()).then_some(category)
 }
 
 pub(crate) fn subcategory_from_file(file: &ImportFile) -> Option<String> {
-    let name = if file.relative_path.is_empty() {
-        file.name.as_str()
-    } else {
-        file.relative_path.as_str()
-    };
-    let stem = std::path::Path::new(name).file_stem()?.to_string_lossy();
-    let words: Vec<String> = stem
-        .chars()
-        .map(|c| if c == '_' || c == '-' { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
+    let words: Vec<String> = file_stem_words(file)?
+        .into_iter()
         .filter(|word| {
             let normalized = word.to_lowercase();
             !matches!(
@@ -2374,21 +2334,15 @@ pub(crate) fn subcategory_from_file(file: &ImportFile) -> Option<String> {
                     | "altro"
             ) && !normalized.chars().all(|c| c.is_ascii_digit())
         })
-        .map(str::to_owned)
         .collect();
     (!words.is_empty()).then(|| words.join(" "))
 }
-
 pub(crate) fn category_hints(file: &ImportFile) -> Vec<String> {
     let mut hints = Vec::new();
     if let Some(file_category) = file_stem_category(file) {
         hints.push(file_category);
     }
-    let path = if file.relative_path.is_empty() {
-        &file.name
-    } else {
-        &file.relative_path
-    };
+    let path = display_name(file);
     for part in path.split(['/', '\\', '.', '_', '-']) {
         let normalized = part.trim().to_lowercase();
         if normalized.len() < 3 {
@@ -2530,10 +2484,7 @@ pub(crate) fn infer_source_url(raw_fields: &BTreeMap<String, String>) -> Option<
     .or_else(|| {
         raw_fields.values().find_map(|value| {
             let trimmed = value.trim();
-            (trimmed.starts_with("http://")
-                || trimmed.starts_with("https://")
-                || trimmed.starts_with("www."))
-            .then(|| trimmed.to_owned())
+            looks_like_url(trimmed).then(|| trimmed.to_owned())
         })
     })
 }

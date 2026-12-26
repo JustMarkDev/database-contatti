@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 import { cn } from "../lib/utils";
@@ -61,15 +61,12 @@ export function MultiFilter({
   ]
     .filter(Boolean)
     .join(", ");
-  const stateOf = useMemo(
-    () => (option: string) =>
-      current.include.includes(option)
-        ? "include"
-        : current.exclude.includes(option)
-          ? "exclude"
-          : "neutral",
-    [current],
-  );
+  const stateOf = (option: string) =>
+    current.include.includes(option)
+      ? "include"
+      : current.exclude.includes(option)
+        ? "exclude"
+        : "neutral";
   return (
     <div className="multi-filter" data-active={activeCount > 0}>
       <Popover open={open} onOpenChange={handleOpenChange}>

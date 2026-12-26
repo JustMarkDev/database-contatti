@@ -27,7 +27,7 @@
     "test:corpus": "cargo test --release --manifest-path src-tauri/Cargo.toml corpus_extraction_matches_committed_baseline -- --ignored --nocapture",
     "test:cascade": "cargo test --release --manifest-path src-tauri/Cargo.toml cascade_snap_luna_live_benchmark -- --ignored --nocapture --test-threads=1",
     "test:snap-tuning": "cargo test --release --manifest-path src-tauri/Cargo.toml snap_tuning_live_benchmark -- --ignored --nocapture --test-threads=1",
-    "test:performance": "cargo test --release --locked --manifest-path src-tauri/Cargo.toml app_performance_ -- --ignored --nocapture --test-threads=1",
+    "test:performance": "cargo test --release --locked --manifest-path src-tauri/Cargo.toml app_performance_ -- --ignored --nocapture --test-threads=1 && cargo test --release --locked --manifest-path src-tauri/Cargo.toml benchmark_ -- --ignored --nocapture --test-threads=1",
     "audit": "bun audit && cargo audit --file src-tauri/Cargo.lock --target-os macos --target-os windows",
     "prepare": "vp config"
   },

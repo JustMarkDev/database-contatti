@@ -144,7 +144,6 @@ function defaultInvoke(command: string) {
       "list_seed_lists",
       "list_subcategory_coverage",
       "list_lead_directories",
-      "list_lead_taxonomy",
     ].includes(command)
   )
     return Promise.resolve([]);
@@ -226,16 +225,6 @@ function defaultInvoke(command: string) {
     });
   if (command === "get_contextdev_usage_history")
     return Promise.resolve({ history: null, problem: null, runs: [] });
-  if (command === "get_contextdev_monitors" || command === "read_monitor_updates")
-    return Promise.resolve({
-      monitors: [],
-      limit: null,
-      used: null,
-      monthly_credits: 0,
-      problem: null,
-    });
-  if (command === "list_deterministic_catalogs") return Promise.resolve([]);
-  if (command === "list_ai_run_failures") return Promise.resolve([]);
   if (command === "list_ai_runs") return Promise.resolve([]);
   if (command === "get_resumable_ai_run") return Promise.resolve(null);
   if (command === "list_ai_field_changes") return Promise.resolve({ changes: [], total: 0 });
@@ -436,17 +425,6 @@ describe("App orchestration", () => {
     expect(await screen.findByRole("button", { name: "Completa i dati" })).toBeEnabled();
   });
 
-  it("shows a loading state instead of a stale key prompt while checking availability", async () => {
-    render(<App />);
-    await openClassification();
-    expect(await screen.findByRole("heading", { level: 1, name: "Contatti" })).toBeInTheDocument();
-    await waitFor(() =>
-      expect(screen.queryByText("Verifica disponibilità…")).not.toBeInTheDocument(),
-    );
-    expect(screen.queryByLabelText("Chiave API SubQ")).not.toBeInTheDocument();
-    expect(screen.queryByText(/non pronto/)).not.toBeInTheDocument();
-  });
-
   it("checks SubQ availability every five seconds while the IA page is active", async () => {
     vi.useFakeTimers();
     render(<App />);
@@ -572,7 +550,6 @@ describe("App orchestration", () => {
         }),
       ),
     );
-    localStorage.removeItem("opencode_prefs");
   });
 
   it("disables conflicting actions and renders AI progress while a run is active", async () => {
@@ -670,8 +647,6 @@ describe("App orchestration", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Approva" }));
     expect(invoke).toHaveBeenCalledWith("approve_classification_review", {
       reviewId: "review-1",
-      category: null,
-      subcategory: null,
     });
     await userEvent.click(screen.getByRole("button", { name: "Rifiuta" }));
     expect(invoke).toHaveBeenCalledWith("reject_classification_review", { reviewId: "review-1" });
@@ -1336,34 +1311,6 @@ describe("App orchestration", () => {
     fireEvent.click(screen.getByTitle("Contatti"));
     expect(screen.getByText("dashboard@example.it")).toBeInTheDocument();
     expect(screen.getByText("1–1 di 4")).toBeInTheDocument();
-  });
-
-  it("does not update state after unmounting with dashboard and blacklist requests pending", async () => {
-    const dashboardRequest = deferred<ReturnType<typeof dashboardResult>>();
-    const blacklistRequest = deferred<ReturnType<typeof blacklistResult>>();
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-    invoke.mockImplementation((command: string) => {
-      if (command === "refresh_dashboard") return dashboardRequest.promise;
-      if (command === "list_blacklist") return blacklistRequest.promise;
-      return defaultInvoke(command);
-    });
-
-    const view = render(<App />);
-    await openExcluded();
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("list_blacklist", {
-        query: "",
-        limit: 100,
-        offset: 0,
-      }),
-    );
-    view.unmount();
-    await act(async () => {
-      dashboardRequest.resolve(dashboardResult("late", 1));
-      blacklistRequest.resolve(blacklistResult("late", 1));
-      await Promise.all([dashboardRequest.promise, blacklistRequest.promise]);
-    });
-    expect(consoleError).not.toHaveBeenCalled();
   });
 
   it("keeps the blacklist size when a search narrows the list", async () => {

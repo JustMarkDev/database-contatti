@@ -421,43 +421,7 @@ function useNightmailDraft(
       });
   }, []);
 
-  const flush = useCallback(async (snapshot: EmailContent | null) => {
-    if (!snapshot) return idRef.current;
-    generation.current += 1;
-    const current = generation.current;
-    setSaving(true);
-    const job = queue.current
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          const saved = await saveEmailDraft({ id: idRef.current, ...snapshot });
-          if (saved.contentError) {
-            if (current === generation.current) setContentError(saved.contentError);
-            throw new Error(saved.contentError);
-          }
-          if (saved.id) {
-            idRef.current = saved.id;
-            if (current === generation.current) setDraftId(saved.id);
-          }
-          if (current === generation.current) {
-            setContentError(null);
-            setError(null);
-          }
-          return idRef.current;
-        } catch (failure) {
-          if (current === generation.current) setError(errorText(failure));
-          throw failure;
-        }
-      });
-    queue.current = job.catch(() => undefined);
-    try {
-      return await job;
-    } finally {
-      if (current === generation.current) setSaving(false);
-    }
-  }, []);
-
-  return { draftId, review, saving, error, contentError, adopt, recheck, flush };
+  return { draftId, review, saving, error, contentError, adopt, recheck };
 }
 
 function readDataUrl(file: File) {
@@ -1065,6 +1029,7 @@ function Composer({
   const [aiBusy, setAiBusy] = useState<string | null>(null);
   const [completing, setCompleting] = useState(false);
   const completion = useRef(0);
+  const revisionRun = useRef(0);
   const [ask, setAsk] = useState("");
   const [audienceAsk, setAudienceAsk] = useState("");
   const [ready, setReady] = useState<CampaignSummary | null>(null);
@@ -1124,12 +1089,11 @@ function Composer({
   }, [drafting, active]);
 
   const currentScore = nightmail.review?.check?.score ?? null;
-  useEffect(() => {
-    if (ready?.verdict === "ramp_required") setPacingMode("recommended");
-  }, [ready?.verdict]);
   const revise = useCallback(
     async (instruction: string, label: string, problems: string[] = []) => {
       if (!content) return false;
+      const session = completion.current;
+      const runId = ++revisionRun.current;
       setAiBusy(label);
       try {
         const revision = await reviseEmailCampaign({
@@ -1142,6 +1106,7 @@ function Composer({
           problems,
           audience: plan?.summary ?? "",
         });
+        if (session !== completion.current || runId !== revisionRun.current) return false;
         const next = {
           ...content,
           subject: revision.subject,
@@ -1172,10 +1137,12 @@ function Composer({
         }
         return true;
       } catch (error) {
-        toast.error(errorText(error));
+        if (session === completion.current && runId === revisionRun.current) {
+          toast.error(errorText(error));
+        }
         return false;
       } finally {
-        setAiBusy(null);
+        if (runId === revisionRun.current) setAiBusy(null);
       }
     },
     [content, images, currentScore, nightmail.draftId],
@@ -1473,6 +1440,7 @@ function Composer({
       try {
         target = await attachEmailAudience(nightmail.draftId, plan.audience);
         setReady(target);
+        if (target.verdict === "ramp_required") setPacingMode("recommended");
         onCampaignsChanged();
       } catch (error) {
         toast.error(errorText(error));
@@ -1496,10 +1464,6 @@ function Composer({
       effectiveMode === "perDay" && validPerDay
         ? Math.max(1, Math.ceil((target.eligible ?? 0) / desiredPerDay))
         : null;
-    if (effectiveMode === "perDay" && !validPerDay) {
-      toast.error("Il limite giornaliero deve essere almeno 100.");
-      return;
-    }
     const eligible = target.eligible ?? 0;
     const hourly = senderStatus?.perHour ?? null;
     const fullEstimate = durationLabel(
@@ -1558,7 +1522,7 @@ function Composer({
     clear();
     if (id) {
       forgetAudience(id);
-      await discardEmailDraft(id).catch(() => undefined);
+      await discardEmailDraft(id).catch((error) => toast.error(errorText(error)));
       onCampaignsChanged();
     }
   }

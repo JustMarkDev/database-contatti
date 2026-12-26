@@ -1,4 +1,4 @@
-use crate::ai_runs::{count_deterministic_catalog_matches, run_deterministic_catalog_pass};
+use crate::ai_runs::run_deterministic_catalog_pass;
 use crate::{
     AI_LEASE_SECONDS, APP_SESSION_ID, AiClassificationRequest, AiEnrichmentReport, AiProgress,
     load_ai_candidate_ids, new_contact_id, normalize_orphaned_ai_runs, open_db, process_ai_run,
@@ -6,7 +6,7 @@ use crate::{
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use tauri::Emitter;
 
-fn empty_run_report() -> AiEnrichmentReport {
+pub(crate) fn empty_run_report() -> AiEnrichmentReport {
     AiEnrichmentReport {
         processed: 0,
         updated: 0,
@@ -49,7 +49,11 @@ fn is_transient_database_busy(error: &str) -> bool {
         || error.contains("database is busy")
 }
 
-fn spawn_ai_run(app: tauri::AppHandle, run_id: String, mut request: AiClassificationRequest) {
+pub(crate) fn spawn_ai_run(
+    app: tauri::AppHandle,
+    run_id: String,
+    mut request: AiClassificationRequest,
+) {
     tauri::async_runtime::spawn(async move {
         match prepare_selection(&app, request.selection.clone()).await {
             Ok(selection) => {
@@ -89,14 +93,6 @@ fn spawn_ai_run(app: tauri::AppHandle, run_id: String, mut request: AiClassifica
             Err(error) => mark_ai_run_failed(&app, &run_id, &error),
         }
     });
-}
-
-pub(crate) fn spawn_ai_run_for_resume(
-    app: tauri::AppHandle,
-    run_id: String,
-    request: AiClassificationRequest,
-) {
-    spawn_ai_run(app, run_id, request);
 }
 
 pub(crate) async fn prepare_selection(
@@ -150,15 +146,6 @@ pub(crate) async fn prepare_selection(
         _ => {}
     }
     selection.normalize()
-}
-
-#[tauri::command]
-pub(crate) async fn start_geographic_enrichment(
-    app: tauri::AppHandle,
-    mut request: AiClassificationRequest,
-) -> Result<AiEnrichmentReport, String> {
-    request.mode = "geography".to_owned();
-    start_ai_classification(app, request).await
 }
 
 fn create_ai_run(
@@ -379,239 +366,6 @@ pub(crate) fn process_deterministic_only_run(
         },
     );
     Ok(report)
-}
-
-#[tauri::command]
-pub(crate) async fn start_deterministic_classification(
-    app: tauri::AppHandle,
-    expected_match_count: Option<usize>,
-) -> Result<AiEnrichmentReport, String> {
-    crate::database::blocking(move || run_deterministic_classification(&app, expected_match_count))
-        .await
-}
-
-fn run_deterministic_classification(
-    app: &tauri::AppHandle,
-    expected_match_count: Option<usize>,
-) -> Result<AiEnrichmentReport, String> {
-    let run_id = new_contact_id();
-    {
-        let candidates = {
-            let db = open_db(app)?;
-            load_ai_candidate_ids(&db, "full")?
-        };
-        let mut db = open_db(app)?;
-        let now = chrono::Utc::now().timestamp();
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
-        normalize_orphaned_ai_runs(&tx, now)?;
-        let active: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM ai_classification_runs
-                 WHERE status IN ('running','pausing','paused')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        if active != 0 {
-            return Err(
-                "Concludi o annulla l'esecuzione attiva o in pausa prima del passo deterministico"
-                    .to_owned(),
-            );
-        }
-        let (catalog_id, catalog_version): (String, String) = tx
-            .query_row(
-                "SELECT id,semantic_version FROM deterministic_rule_catalogs WHERE status='active'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|_| "Nessun catalogo deterministico attivo".to_owned())?;
-        let deterministic_total = match expected_match_count {
-            Some(count) => count,
-            None => count_deterministic_catalog_matches(&tx, &catalog_id)?,
-        };
-        let model = format!("deterministic/{catalog_version}");
-        let request = serde_json::json!({
-            "mode": "deterministic_only",
-            "deterministic_only": true,
-            "catalog_id": catalog_id,
-        });
-        tx.execute(
-            "INSERT INTO ai_classification_runs(
-                id,model,profile,prompt_version,status,total,started_at,request_json,
-                owner_session,lease_expires_at,provider,deterministic_catalog_id,mode
-             ) VALUES(?1,?2,?3,?4,'running',?5,?6,?7,?8,?9,'deterministic',?10,?11)",
-            params![
-                run_id,
-                model,
-                crate::ai_runs::AI_PROFILE_LABEL,
-                format!("deterministic-{catalog_version}"),
-                deterministic_total as i64,
-                chrono::Utc::now().to_rfc3339(),
-                request.to_string(),
-                APP_SESSION_ID.as_str(),
-                now + AI_LEASE_SECONDS,
-                catalog_id,
-                "deterministic_only",
-            ],
-        )
-        .map_err(|error| error.to_string())?;
-        for (ordinal, contact_id) in candidates.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO ai_run_candidates(run_id,contact_id,ordinal) VALUES(?1,?2,?3)",
-                params![run_id, contact_id, ordinal as i64],
-            )
-            .map_err(|error| error.to_string())?;
-        }
-        tx.commit().map_err(|error| error.to_string())?;
-    }
-
-    process_deterministic_only_run(app, &run_id)
-}
-
-#[tauri::command]
-pub(crate) async fn retry_failed_contacts(
-    app: tauri::AppHandle,
-    origin_run_id: String,
-    mut request: AiClassificationRequest,
-) -> Result<AiEnrichmentReport, String> {
-    request.force = true;
-    request.thinking = true;
-    request.timeout_seconds = request.timeout_seconds.max(600);
-    request.selection = prepare_selection(&app, request.selection).await?;
-    let provider = request.selection.provider.clone();
-    let model = request.selection.run_model_label();
-    let run_id = new_contact_id();
-    let request = {
-        let (app, run_id) = (app.clone(), run_id.clone());
-        let mut request = request;
-        crate::database::blocking(move || {
-            let mut db = open_db(&app)?;
-            let tx = db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| error.to_string())?;
-            let origin_mode: String = tx.query_row(
-                "SELECT mode FROM ai_classification_runs WHERE id=?1 AND status='completed_with_errors'",
-                params![origin_run_id],
-                |row| row.get(0),
-            ).map_err(|_| "L'esecuzione di origine non è terminata con errori".to_owned())?;
-            request.mode = origin_mode;
-            let active: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM ai_classification_runs WHERE status IN ('running','pausing','paused')",
-                [], |row| row.get(0),
-            ).map_err(|error| error.to_string())?;
-            if active != 0 {
-                return Err("Concludi o annulla l'esecuzione attiva o in pausa prima di riprovare".to_owned());
-            }
-            let failed = {
-                let mut statement = tx.prepare(
-                    "SELECT contact_id FROM ai_run_candidates WHERE run_id=?1 AND status='error' ORDER BY ordinal",
-                ).map_err(|error| error.to_string())?;
-
-                statement
-                    .query_map(params![origin_run_id], |row| row.get::<_, String>(0))
-                    .map_err(|error| error.to_string())?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| error.to_string())?
-            };
-            if failed.is_empty() {
-                return Err("L'esecuzione non contiene contatti non riusciti".to_owned());
-            }
-            let catalog_id: Option<String> = tx
-                .query_row(
-                    "SELECT deterministic_catalog_id FROM ai_classification_runs WHERE id=?1",
-                    params![origin_run_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|error| error.to_string())?
-                .flatten();
-            tx.execute(
-                "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at,request_json,owner_session,lease_expires_at,provider,parent_run_id,deterministic_catalog_id)
-                 VALUES(?1,?2,?3,'taxonomy-v9-batch','running',?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![run_id, model, crate::ai_runs::AI_PROFILE_LABEL, failed.len() as i64, chrono::Utc::now().to_rfc3339(), serde_json::to_string(&request).map_err(|error| error.to_string())?, APP_SESSION_ID.as_str(), chrono::Utc::now().timestamp() + AI_LEASE_SECONDS, provider, origin_run_id, catalog_id],
-            )
-            .map_err(|error| error.to_string())?;
-            for (ordinal, contact_id) in failed.iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO ai_run_candidates(run_id,contact_id,ordinal) VALUES(?1,?2,?3)",
-                    params![run_id, contact_id, ordinal as i64],
-                )
-                .map_err(|error| error.to_string())?;
-            }
-            tx.commit().map_err(|error| error.to_string())?;
-            Ok(request)
-        })
-        .await?
-    };
-    spawn_ai_run(app, run_id, request);
-    Ok(empty_run_report())
-}
-
-#[tauri::command]
-pub(crate) async fn start_deterministic_recheck(
-    app: tauri::AppHandle,
-    mut request: AiClassificationRequest,
-) -> Result<AiEnrichmentReport, String> {
-    request.force = true;
-    request.mode = "full".to_owned();
-    request.thinking = true;
-    request.timeout_seconds = request.timeout_seconds.max(600);
-    request.selection = prepare_selection(&app, request.selection).await?;
-    let provider = request.selection.provider.clone();
-    let model = request.selection.run_model_label();
-    let run_id = new_contact_id();
-    let request = {
-        let (app, run_id) = (app.clone(), run_id.clone());
-        crate::database::blocking(move || {
-            let mut db = open_db(&app)?;
-            let tx = db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| error.to_string())?;
-            let active: i64 = tx.query_row("SELECT COUNT(*) FROM ai_classification_runs WHERE status IN ('running','pausing','paused')", [], |row| row.get(0)).map_err(|error| error.to_string())?;
-            if active != 0 {
-                return Err("Concludi o annulla l'esecuzione attiva o in pausa prima del riesame".to_owned());
-            }
-            let catalog_id: String = tx
-                .query_row(
-                    "SELECT id FROM deterministic_rule_catalogs WHERE status='active'",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|_| "Nessun catalogo deterministico attivo".to_owned())?;
-            let contact_ids = {
-                let mut statement = tx.prepare("SELECT contact_id FROM deterministic_recheck_queue WHERE catalog_id=?1 ORDER BY created_at,contact_id").map_err(|error| error.to_string())?;
-
-                statement
-                    .query_map(params![catalog_id], |row| row.get::<_, String>(0))
-                    .map_err(|error| error.to_string())?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| error.to_string())?
-            };
-            if contact_ids.is_empty() {
-                return Err("Nessun contatto richiede il riesame deterministico".to_owned());
-            }
-            let now = chrono::Utc::now().timestamp();
-            tx.execute(
-                "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at,request_json,owner_session,lease_expires_at,provider,deterministic_catalog_id)
-                 VALUES(?1,?2,?3,'taxonomy-v9-batch','running',?4,?5,?6,?7,?8,?9,?10)",
-                params![run_id, model, crate::ai_runs::AI_PROFILE_LABEL, contact_ids.len() as i64, chrono::Utc::now().to_rfc3339(), serde_json::to_string(&request).map_err(|error| error.to_string())?, APP_SESSION_ID.as_str(), now + AI_LEASE_SECONDS, provider, catalog_id],
-            ).map_err(|error| error.to_string())?;
-            for (ordinal, contact_id) in contact_ids.into_iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO ai_run_candidates(run_id,contact_id,ordinal) VALUES(?1,?2,?3)",
-                    params![run_id, contact_id, ordinal as i64],
-                )
-                .map_err(|error| error.to_string())?;
-            }
-            tx.commit().map_err(|error| error.to_string())?;
-            Ok(request)
-        })
-        .await?
-    };
-    spawn_ai_run(app, run_id, request);
-    Ok(empty_run_report())
 }
 
 #[cfg(test)]

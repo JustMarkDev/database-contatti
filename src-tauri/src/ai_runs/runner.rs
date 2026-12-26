@@ -96,6 +96,201 @@ fn cascade_or_provider_usage(
     }
 }
 
+enum RunGate {
+    Continue,
+    Stop,
+}
+
+fn check_run_gate(
+    db: &Connection,
+    run_id: &str,
+    ignore_update_errors: bool,
+) -> Result<RunGate, String> {
+    let (status, owner): (String, Option<String>) = db
+        .query_row(
+            "SELECT status,owner_session FROM ai_classification_runs WHERE id=?1",
+            params![run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    if status == "cancelled" {
+        let result = db.execute(
+            "UPDATE ai_classification_runs SET owner_session=NULL,lease_expires_at=NULL
+             WHERE id=?1 AND status='cancelled'",
+            params![run_id],
+        );
+        if !ignore_update_errors {
+            result.map_err(|e| e.to_string())?;
+        }
+        return Ok(RunGate::Stop);
+    }
+    if status == "pausing" || status == "paused" {
+        if status == "pausing" {
+            let result = db.execute(
+                "UPDATE ai_classification_runs SET status='paused',owner_session=NULL,lease_expires_at=NULL
+                 WHERE id=?1 AND status='pausing'",
+                params![run_id],
+            );
+            if !ignore_update_errors {
+                result.map_err(|e| e.to_string())?;
+            }
+        }
+        return Ok(RunGate::Stop);
+    }
+    if matches!(
+        status.as_str(),
+        "failed" | "completed" | "completed_with_errors"
+    ) {
+        return Ok(RunGate::Stop);
+    }
+    if owner.as_deref() != Some(APP_SESSION_ID.as_str()) {
+        return Err("Controllo dell'esecuzione IA perso; elaborazione arrestata".to_owned());
+    }
+    Ok(RunGate::Continue)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_contact_success(
+    app: &tauri::AppHandle,
+    tx: rusqlite::Transaction<'_>,
+    run_id: &str,
+    contact: &ContactRecord,
+    unified: &UnifiedResult,
+    item_res: &crate::ai_batch::BatchItemResult<UnifiedResult>,
+    input_hash: &str,
+    catalog_version: &str,
+    artifact_raw_response: &str,
+    artifact_retry_response: Option<&str>,
+    model: &str,
+    request: &AiClassificationRequest,
+    selection: &crate::ai_selection::ProviderSelection,
+    provider_id: &str,
+    default_effort: &str,
+    fallback_source: Option<&str>,
+    report: &mut AiEnrichmentReport,
+    total: usize,
+) -> Result<(), String> {
+    let tax_outcome = apply_taxonomy_result(
+        &tx,
+        contact,
+        &unified.taxonomy,
+        model,
+        input_hash,
+        catalog_version,
+        run_id,
+    )?;
+    let geo_outcome = apply_geography_result(&tx, contact, &unified.geography, run_id)?;
+    if geo_outcome == "updated" {
+        refresh_classification_hash_after_geography(
+            &tx,
+            contact,
+            model,
+            request,
+            catalog_version,
+            run_id,
+        )?;
+    }
+    let overall_outcome = if tax_outcome == "updated" || geo_outcome == "updated" {
+        "updated"
+    } else if tax_outcome == "review" || geo_outcome == "review" {
+        "review"
+    } else {
+        "skipped"
+    };
+    let source = item_res.source.as_deref().or(fallback_source);
+    let source_label = inference_source_label(source);
+    let (up_delta, rev_delta, skip_delta) = match overall_outcome {
+        "updated" => {
+            report.updated += 1;
+            (1, 0, 0)
+        }
+        "review" => (0, 1, 0),
+        _ => {
+            report.skipped += 1;
+            (0, 0, 1)
+        }
+    };
+    let progress_message = (overall_outcome == "review").then(|| {
+        format!(
+            "{} · lacuna tassonomica proposta · {}",
+            contact.email, source_label
+        )
+    });
+    if let Some(source) = source {
+        tag_contact_field_changes_with_source(&tx, run_id, &contact.id, source)?;
+    }
+    report.processed += 1;
+    let runtime_metadata = serde_json::json!({
+        "provider": source.unwrap_or(provider_id),
+        "batch_size": 32,
+        "effort": match source {
+            Some("jev" | "snap") => "n/a",
+            Some("muse-minimal") => selection
+                .generative_effort()
+                .unwrap_or("minimal"),
+            Some("muse-high") => selection
+                .generative_effort()
+                .unwrap_or("default"),
+            _ => default_effort,
+        }
+    })
+    .to_string();
+    tx.execute(
+        "INSERT INTO ai_run_artifacts(id,run_id,contact_id,input_hash,system_prompt,user_prompt,raw_response,retry_response,validated_result,validation_errors,runtime_metadata,catalog_version,model_identity,model_digest,settings_json,mode,created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+        params![
+            new_contact_id(),
+            run_id,
+            contact.id,
+            input_hash,
+            "",
+            "",
+            artifact_raw_response,
+            artifact_retry_response,
+            serde_json::to_string(unified).ok(),
+            "[]",
+            runtime_metadata,
+            catalog_version,
+            model,
+            Option::<String>::None,
+            serde_json::json!({"thinking": request.thinking, "mode": request.mode}).to_string(),
+            request.mode,
+            chrono::Utc::now().to_rfc3339()
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE ai_run_candidates SET status='processed',error=NULL,processed_at=?1 WHERE run_id=?2 AND contact_id=?3",
+        params![chrono::Utc::now().to_rfc3339(), run_id, contact.id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM deterministic_recheck_queue WHERE contact_id=?1",
+        params![contact.id],
+    )
+    .map_err(|error| error.to_string())?;
+    tx.execute(
+        "UPDATE ai_classification_runs SET processed=processed+1,updated=updated+?1,reviews_created=reviews_created+?2,skipped=skipped+?3
+         WHERE id=?4 AND owner_session=?5",
+        params![up_delta, rev_delta, skip_delta, run_id, APP_SESSION_ID.as_str()],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    let _ = app.emit(
+        "ai-progress",
+        AiProgress {
+            phase: "ai".to_owned(),
+            processed: report.processed,
+            total,
+            updated: report.updated,
+            skipped: report.skipped,
+            error: None,
+            message: progress_message,
+        },
+    );
+    Ok(())
+}
+
 struct BatchedRun<'a> {
     model: &'a str,
     request: &'a AiClassificationRequest,
@@ -128,7 +323,7 @@ async fn process_ai_run_provider_batched(
     let (it_gaz, ch_gaz) = {
         let db = open_db(app)?;
         let it = crate::gazetteer::catalog(&db, "Italia")?;
-        let ch = crate::gazetteer::catalog(&db, "Svizzera").unwrap_or_default();
+        let ch = crate::gazetteer::catalog(&db, "Svizzera")?;
         (it, ch)
     };
 
@@ -137,7 +332,7 @@ async fn process_ai_run_provider_batched(
     {
         Some(crate::ai_registry::build_generative_provider_with_effort(
             selection,
-            selection.generative_retry_effort(),
+            selection.generative_effort(),
         )?)
     } else {
         None
@@ -177,41 +372,8 @@ async fn process_ai_run_provider_batched(
         let (taxonomy_ver, labels) = load_taxonomy_for_dispatch()?;
         let candidate_ids: Vec<String> = {
             let db = open_db(app)?;
-            let (status, owner): (String, Option<String>) = db
-                .query_row(
-                    "SELECT status,owner_session FROM ai_classification_runs WHERE id=?1",
-                    params![run_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(|e| e.to_string())?;
-            if status == "cancelled" {
-                db.execute(
-                    "UPDATE ai_classification_runs SET owner_session=NULL,lease_expires_at=NULL
-                     WHERE id=?1 AND status='cancelled'",
-                    params![run_id],
-                )
-                .map_err(|e| e.to_string())?;
+            if matches!(check_run_gate(&db, run_id, false)?, RunGate::Stop) {
                 return Ok(report.clone());
-            }
-            if status == "pausing" || status == "paused" {
-                if status == "pausing" {
-                    db.execute(
-                        "UPDATE ai_classification_runs SET status='paused',owner_session=NULL,lease_expires_at=NULL
-                         WHERE id=?1 AND status='pausing'",
-                        params![run_id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                return Ok(report.clone());
-            }
-            if matches!(
-                status.as_str(),
-                "failed" | "completed" | "completed_with_errors"
-            ) {
-                return Ok(report.clone());
-            }
-            if owner.as_deref() != Some(APP_SESSION_ID.as_str()) {
-                return Err("Controllo dell'esecuzione IA perso; elaborazione arrestata".to_owned());
             }
             if !renew_ai_lease(
                 &db,
@@ -272,17 +434,9 @@ async fn process_ai_run_provider_batched(
                     report.errors.push(message);
                     continue;
                 }
-                let context_size = adaptive_context_size(request.context_size, &source_context);
                 let catalog_version = taxonomy_ver.semantic_version.clone();
-                let input_hash = classification_hash(
-                    &contact,
-                    model,
-                    request.thinking,
-                    context_size,
-                    &request.mode,
-                    &catalog_version,
-                    &source_context,
-                );
+                let input_hash =
+                    classification_hash(&request.mode, &catalog_version, &source_context);
                 if !request.force {
                     let existing: (Option<String>, Option<i64>, String) = db
                         .query_row(
@@ -479,131 +633,26 @@ async fn process_ai_run_provider_batched(
                         match matched {
                             Some(item_res) if item_res.result.is_ok() => {
                                 let unified = item_res.result.as_ref().unwrap();
-                                let tax_outcome = apply_taxonomy_result(
-                                    &tx,
+                                commit_contact_success(
+                                    app,
+                                    tx,
+                                    run_id,
                                     &item.contact,
-                                    &unified.taxonomy,
-                                    model,
+                                    unified,
+                                    item_res,
                                     &item.input_hash,
                                     &item.catalog_version,
-                                    run_id,
+                                    item_res.raw_item_json.as_deref().unwrap_or(&raw_envelope),
+                                    None,
+                                    model,
+                                    request,
+                                    selection,
+                                    provider.provider_id(),
+                                    "low",
+                                    None,
+                                    report,
+                                    total,
                                 )?;
-                                let geo_outcome = apply_geography_result(
-                                    &tx,
-                                    &item.contact,
-                                    &unified.geography,
-                                    run_id,
-                                )?;
-                                if geo_outcome == "updated" {
-                                    refresh_classification_hash_after_geography(
-                                        &tx,
-                                        &item.contact,
-                                        model,
-                                        request,
-                                        &item.catalog_version,
-                                        run_id,
-                                    )?;
-                                }
-                                let overall_outcome =
-                                    if tax_outcome == "updated" || geo_outcome == "updated" {
-                                        "updated"
-                                    } else if tax_outcome == "review" || geo_outcome == "review" {
-                                        "review"
-                                    } else {
-                                        "skipped"
-                                    };
-
-                                let source = item_res.source.as_deref();
-                                let source_label = inference_source_label(source);
-                                let (up_delta, rev_delta, skip_delta) = match overall_outcome {
-                                    "updated" => {
-                                        report.updated += 1;
-                                        (1, 0, 0)
-                                    }
-                                    "review" => (0, 1, 0),
-                                    _ => {
-                                        report.skipped += 1;
-                                        (0, 0, 1)
-                                    }
-                                };
-                                let progress_message = (overall_outcome == "review").then(|| {
-                                    format!(
-                                        "{} · lacuna tassonomica proposta · {}",
-                                        item.contact.email, source_label
-                                    )
-                                });
-
-                                if let Some(source) = source {
-                                    tag_contact_field_changes_with_source(
-                                        &tx,
-                                        run_id,
-                                        &item.contact.id,
-                                        source,
-                                    )?;
-                                }
-
-                                report.processed += 1;
-                                let runtime_metadata = serde_json::json!({
-                                    "provider": source.unwrap_or(provider.provider_id()),
-                                    "batch_size": BATCH_SIZE,
-                                    "effort": match source {
-                                        Some("jev" | "snap") => "n/a",
-                                        Some("muse-minimal") => selection
-                                            .generative_effort()
-                                            .unwrap_or("minimal"),
-                                        Some("muse-high") => selection
-                                            .generative_retry_effort()
-                                            .unwrap_or("default"),
-                                        _ => "low",
-                                    }
-                                })
-                                .to_string();
-
-                                tx.execute(
-                                    "INSERT INTO ai_run_artifacts(id,run_id,contact_id,input_hash,system_prompt,user_prompt,raw_response,retry_response,validated_result,validation_errors,runtime_metadata,catalog_version,model_identity,model_digest,settings_json,mode,created_at)
-                                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-                                    params![
-                                        new_contact_id(), run_id, item.contact.id, item.input_hash, "", "",
-                                        item_res.raw_item_json.as_deref().unwrap_or(&raw_envelope),
-                                        Option::<String>::None,
-                                        serde_json::to_string(unified).ok(),
-                                        "[]",
-                                        runtime_metadata, item.catalog_version,
-                                        model, Option::<String>::None,
-                                        serde_json::json!({"thinking":request.thinking,"mode":request.mode}).to_string(),
-                                        request.mode, chrono::Utc::now().to_rfc3339()
-                                    ],
-                                ).map_err(|e| e.to_string())?;
-
-                                tx.execute(
-                                    "UPDATE ai_run_candidates SET status='processed',error=NULL,processed_at=?1 WHERE run_id=?2 AND contact_id=?3",
-                                    params![chrono::Utc::now().to_rfc3339(), run_id, item.contact.id],
-                                ).map_err(|e| e.to_string())?;
-                                tx.execute(
-                                    "DELETE FROM deterministic_recheck_queue WHERE contact_id=?1",
-                                    params![item.contact.id],
-                                )
-                                .map_err(|error| error.to_string())?;
-
-                                tx.execute(
-                                    "UPDATE ai_classification_runs SET processed=processed+1,updated=updated+?1,reviews_created=reviews_created+?2,skipped=skipped+?3
-                                     WHERE id=?4 AND owner_session=?5",
-                                    params![up_delta, rev_delta, skip_delta, run_id, APP_SESSION_ID.as_str()],
-                                ).map_err(|e| e.to_string())?;
-
-                                tx.commit().map_err(|e| e.to_string())?;
-                                let _ = app.emit(
-                                    "ai-progress",
-                                    AiProgress {
-                                        phase: "ai".to_owned(),
-                                        processed: report.processed,
-                                        total,
-                                        updated: report.updated,
-                                        skipped: report.skipped,
-                                        error: None,
-                                        message: progress_message,
-                                    },
-                                );
                             }
                             _ => {
                                 let errors = matched
@@ -653,7 +702,6 @@ async fn process_ai_run_provider_batched(
                         match handle_provider_limit(
                             app,
                             run_id,
-                            request,
                             &err,
                             &mut consecutive_limit_waits,
                             MAX_AUTO_LIMIT_WAITS,
@@ -661,7 +709,7 @@ async fn process_ai_run_provider_batched(
                         )
                         .await?
                         {
-                            ProviderLimitAction::Continue => break,
+                            ProviderLimitAction::Continue => continue,
                             ProviderLimitAction::Paused => return Ok(report.clone()),
                         }
                     }
@@ -714,31 +762,8 @@ async fn process_ai_run_provider_batched(
 
         let retry_rows: Vec<RetryData> = {
             let db = open_db(app)?;
-            let (status, owner): (String, Option<String>) = db
-                .query_row(
-                    "SELECT status,owner_session FROM ai_classification_runs WHERE id=?1",
-                    params![run_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(|e| e.to_string())?;
-            if status == "cancelled" {
-                db.execute("UPDATE ai_classification_runs SET owner_session=NULL,lease_expires_at=NULL WHERE id=?1 AND status='cancelled'", params![run_id]).map_err(|error| error.to_string())?;
+            if matches!(check_run_gate(&db, run_id, false)?, RunGate::Stop) {
                 return Ok(report.clone());
-            }
-            if status == "pausing" || status == "paused" {
-                if status == "pausing" {
-                    db.execute("UPDATE ai_classification_runs SET status='paused',owner_session=NULL,lease_expires_at=NULL WHERE id=?1 AND status='pausing'", params![run_id]).map_err(|error| error.to_string())?;
-                }
-                return Ok(report.clone());
-            }
-            if matches!(
-                status.as_str(),
-                "failed" | "completed" | "completed_with_errors"
-            ) {
-                return Ok(report.clone());
-            }
-            if owner.as_deref() != Some(APP_SESSION_ID.as_str()) {
-                return Err("Controllo dell'esecuzione IA perso; elaborazione arrestata".to_owned());
             }
             let mut stmt = db
                 .prepare(
@@ -773,17 +798,9 @@ async fn process_ai_run_provider_batched(
             for (cid, errs, raw, origin_batch_id, next_batch_size, attempt) in items {
                 let contact = load_ai_candidate(&db, &cid)?;
                 let source_context = classification_source_context(&db, &contact.id)?;
-                let context_size = adaptive_context_size(request.context_size, &source_context);
                 let catalog_version = taxonomy_ver.semantic_version.clone();
-                let input_hash = classification_hash(
-                    &contact,
-                    model,
-                    request.thinking,
-                    context_size,
-                    &request.mode,
-                    &catalog_version,
-                    &source_context,
-                );
+                let input_hash =
+                    classification_hash(&request.mode, &catalog_version, &source_context);
                 out.push(RetryData {
                     contact,
                     source_context,
@@ -981,135 +998,28 @@ async fn process_ai_run_provider_batched(
                         match matched {
                             Some(item_res) if item_res.result.is_ok() => {
                                 let unified = item_res.result.as_ref().unwrap();
-                                let tax_outcome = apply_taxonomy_result(
-                                    &tx,
+                                commit_contact_success(
+                                    app,
+                                    tx,
+                                    run_id,
                                     &item.contact,
-                                    &unified.taxonomy,
-                                    model,
+                                    unified,
+                                    item_res,
                                     &item.input_hash,
                                     &item.catalog_version,
-                                    run_id,
-                                )?;
-                                let geo_outcome = apply_geography_result(
-                                    &tx,
-                                    &item.contact,
-                                    &unified.geography,
-                                    run_id,
-                                )?;
-                                if geo_outcome == "updated" {
-                                    refresh_classification_hash_after_geography(
-                                        &tx,
-                                        &item.contact,
-                                        model,
-                                        request,
-                                        &item.catalog_version,
-                                        run_id,
-                                    )?;
-                                }
-                                let overall_outcome =
-                                    if tax_outcome == "updated" || geo_outcome == "updated" {
-                                        "updated"
-                                    } else if tax_outcome == "review" || geo_outcome == "review" {
-                                        "review"
-                                    } else {
-                                        "skipped"
-                                    };
-
-                                let source = item_res.source.as_deref().or(if cascade_retry {
-                                    Some("muse-high")
-                                } else {
-                                    None
-                                });
-                                let source_label = inference_source_label(source);
-                                let (up_delta, rev_delta, skip_delta) = match overall_outcome {
-                                    "updated" => {
-                                        report.updated += 1;
-                                        (1, 0, 0)
-                                    }
-                                    "review" => (0, 1, 0),
-                                    _ => {
-                                        report.skipped += 1;
-                                        (0, 0, 1)
-                                    }
-                                };
-                                let progress_message = (overall_outcome == "review").then(|| {
-                                    format!(
-                                        "{} · lacuna tassonomica proposta · {}",
-                                        item.contact.email, source_label
-                                    )
-                                });
-
-                                if let Some(source) = source {
-                                    tag_contact_field_changes_with_source(
-                                        &tx,
-                                        run_id,
-                                        &item.contact.id,
-                                        source,
-                                    )?;
-                                }
-
-                                report.processed += 1;
-                                let runtime_metadata = serde_json::json!({
-                                    "provider": source.unwrap_or(usage_provider.provider_id()),
-                                    "batch_size": BATCH_SIZE,
-                                    "effort": match source {
-                                        Some("jev" | "snap") => "n/a",
-                                        Some("muse-minimal") => selection
-                                            .generative_effort()
-                                            .unwrap_or("minimal"),
-                                        Some("muse-high") => selection
-                                            .generative_retry_effort()
-                                            .unwrap_or("default"),
-                                        _ => selection.generative_effort().unwrap_or("default"),
-                                    }
-                                })
-                                .to_string();
-
-                                tx.execute(
-                                    "INSERT INTO ai_run_artifacts(id,run_id,contact_id,input_hash,system_prompt,user_prompt,raw_response,retry_response,validated_result,validation_errors,runtime_metadata,catalog_version,model_identity,model_digest,settings_json,mode,created_at)
-                                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-                                    params![
-                                        new_contact_id(), run_id, item.contact.id, item.input_hash, "", "",
-                                        item.raw_response.as_deref().unwrap_or(""),
+                                    item.raw_response.as_deref().unwrap_or(""),
+                                    Some(
                                         item_res.raw_item_json.as_deref().unwrap_or(&raw_envelope),
-                                        serde_json::to_string(unified).ok(),
-                                        "[]",
-                                        runtime_metadata, item.catalog_version,
-                                        model, Option::<String>::None,
-                                        serde_json::json!({"thinking":request.thinking,"mode":request.mode}).to_string(),
-                                        request.mode, chrono::Utc::now().to_rfc3339()
-                                    ],
-                                ).map_err(|e| e.to_string())?;
-
-                                tx.execute(
-                                    "UPDATE ai_run_candidates SET status='processed',error=NULL,processed_at=?1 WHERE run_id=?2 AND contact_id=?3",
-                                    params![chrono::Utc::now().to_rfc3339(), run_id, item.contact.id],
-                                ).map_err(|e| e.to_string())?;
-                                tx.execute(
-                                    "DELETE FROM deterministic_recheck_queue WHERE contact_id=?1",
-                                    params![item.contact.id],
-                                )
-                                .map_err(|error| error.to_string())?;
-
-                                tx.execute(
-                                    "UPDATE ai_classification_runs SET processed=processed+1,updated=updated+?1,reviews_created=reviews_created+?2,skipped=skipped+?3
-                                     WHERE id=?4 AND owner_session=?5",
-                                    params![up_delta, rev_delta, skip_delta, run_id, APP_SESSION_ID.as_str()],
-                                ).map_err(|e| e.to_string())?;
-
-                                tx.commit().map_err(|e| e.to_string())?;
-                                let _ = app.emit(
-                                    "ai-progress",
-                                    AiProgress {
-                                        phase: "ai".to_owned(),
-                                        processed: report.processed,
-                                        total,
-                                        updated: report.updated,
-                                        skipped: report.skipped,
-                                        error: None,
-                                        message: progress_message,
-                                    },
-                                );
+                                    ),
+                                    model,
+                                    request,
+                                    selection,
+                                    usage_provider.provider_id(),
+                                    selection.generative_effort().unwrap_or("default"),
+                                    cascade_retry.then_some("muse-high"),
+                                    report,
+                                    total,
+                                )?;
                             }
                             _ => {
                                 let errors = matched
@@ -1125,11 +1035,7 @@ async fn process_ai_run_provider_batched(
                                 let runtime_metadata = serde_json::json!({
                                     "provider": usage_provider.provider_id(),
                                     "batch_size": BATCH_SIZE,
-                                    "effort": if cascade_retry {
-                                        selection.generative_retry_effort().unwrap_or("default")
-                                    } else {
-                                        selection.generative_effort().unwrap_or("default")
-                                    }
+                                    "effort": selection.generative_effort().unwrap_or("default")
                                 })
                                 .to_string();
 
@@ -1185,7 +1091,6 @@ async fn process_ai_run_provider_batched(
                         match handle_provider_limit(
                             app,
                             run_id,
-                            request,
                             &err,
                             &mut consecutive_limit_waits,
                             MAX_AUTO_LIMIT_WAITS,
@@ -1193,7 +1098,7 @@ async fn process_ai_run_provider_batched(
                         )
                         .await?
                         {
-                            ProviderLimitAction::Continue => break,
+                            ProviderLimitAction::Continue => continue,
                             ProviderLimitAction::Paused => return Ok(report.clone()),
                         }
                     }
@@ -1439,7 +1344,6 @@ enum ProviderLimitAction {
 async fn handle_provider_limit(
     app: &tauri::AppHandle,
     run_id: &str,
-    _request: &AiClassificationRequest,
     err: &ProviderError,
     consecutive_limit_waits: &mut u32,
     max_auto_waits: u32,
@@ -1496,39 +1400,8 @@ async fn wait_while_holding_ai_lease(
         tokio::time::sleep(slice).await;
 
         let db = open_db(app)?;
-        let (status, owner): (String, Option<String>) = db
-            .query_row(
-                "SELECT status,owner_session FROM ai_classification_runs WHERE id=?1",
-                params![run_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|error| error.to_string())?;
-        if status == "cancelled" {
-            let _ = db.execute(
-                "UPDATE ai_classification_runs SET owner_session=NULL,lease_expires_at=NULL
-                 WHERE id=?1 AND status='cancelled'",
-                params![run_id],
-            );
+        if matches!(check_run_gate(&db, run_id, true)?, RunGate::Stop) {
             return Ok(false);
-        }
-        if status == "pausing" || status == "paused" {
-            if status == "pausing" {
-                let _ = db.execute(
-                    "UPDATE ai_classification_runs SET status='paused',owner_session=NULL,lease_expires_at=NULL
-                     WHERE id=?1 AND status='pausing'",
-                    params![run_id],
-                );
-            }
-            return Ok(false);
-        }
-        if matches!(
-            status.as_str(),
-            "failed" | "completed" | "completed_with_errors"
-        ) {
-            return Ok(false);
-        }
-        if owner.as_deref() != Some(APP_SESSION_ID.as_str()) {
-            return Err("Controllo dell'esecuzione IA perso; elaborazione arrestata".to_owned());
         }
         if !renew_ai_lease(
             &db,

@@ -4,8 +4,7 @@ use crate::parsing::{
     non_contact_mailbox_reason, normalize_obfuscated_email_text,
 };
 use crate::{
-    EMAIL_RE, ExportReport, FieldFilter, MAX_PAGE_SIZE, SearchLeadList, SearchLeadView,
-    SearchRunSummary, open_db,
+    EMAIL_RE, ExportReport, FieldFilter, MAX_PAGE_SIZE, SearchLeadList, SearchLeadView, open_db,
 };
 use regex::Regex;
 use rusqlite::types::Value;
@@ -26,7 +25,6 @@ mod store;
 
 pub(crate) use store::*;
 
-pub(crate) const MAX_SEEDS: usize = 10;
 pub(crate) const MAX_PAGES_PER_DOMAIN: i64 = 6;
 pub(crate) const DEFAULT_MAX_PAGES_PER_DOMAIN: i64 = MAX_PAGES_PER_DOMAIN;
 pub(crate) const MAX_PDF_LINKS: i64 = 10;
@@ -251,33 +249,6 @@ pub(crate) struct RunRecord<'a> {
     pub(crate) now: &'a str,
 }
 
-pub(crate) fn validate_seeds(seed_urls: &[String]) -> Result<Vec<String>, String> {
-    let seeds: Vec<String> = seed_urls
-        .iter()
-        .map(|seed| seed.trim().to_owned())
-        .filter(|seed| !seed.is_empty())
-        .collect();
-    if seeds.is_empty() {
-        return Err("Selezionare almeno un URL da analizzare".to_owned());
-    }
-    if seeds.len() > MAX_SEEDS {
-        return Err(format!("Massimo {MAX_SEEDS} URL per ricerca"));
-    }
-    for seed in &seeds {
-        let lower = seed.to_ascii_lowercase();
-        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-            return Err(format!("Sono supportati solo URL http o https: {seed}"));
-        }
-        let Some(host) = url_host(seed) else {
-            return Err(format!("URL non valido: {seed}"));
-        };
-        if is_internal_host(&host) {
-            return Err(format!("Indirizzo non pubblico: {seed}"));
-        }
-    }
-    Ok(seeds)
-}
-
 pub(crate) fn html_to_text(html: &str) -> String {
     let without_scripts = SCRIPT_OR_STYLE_RE.replace_all(html, " ");
     let without_tags = ANY_TAG_RE.replace_all(&without_scripts, " ");
@@ -318,7 +289,13 @@ pub(crate) fn url_host(url: &str) -> Option<String> {
     let (_, rest) = url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let authority = authority.rsplit('@').next().unwrap_or(authority);
-    let host = authority.split(':').next().unwrap_or(authority).trim();
+    let host = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        &authority[..=end]
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    }
+    .trim();
     if host.is_empty() {
         None
     } else {
@@ -352,7 +329,7 @@ fn resolve_url(base: &str, href: &str) -> Option<String> {
         return Some(strip_fragment(href));
     }
     let (scheme, rest) = base.split_once("://")?;
-    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if href.starts_with("//") {
         return Some(strip_fragment(&format!("{scheme}:{href}")));
@@ -360,7 +337,16 @@ fn resolve_url(base: &str, href: &str) -> Option<String> {
     if href.starts_with('/') {
         return Some(strip_fragment(&format!("{scheme}://{authority}{href}")));
     }
+    if href.starts_with('?') {
+        let base_no_fragment = strip_fragment(base);
+        let base_no_query = base_no_fragment
+            .split('?')
+            .next()
+            .unwrap_or(&base_no_fragment);
+        return Some(format!("{base_no_query}{href}"));
+    }
     let base_path = &rest[authority_end..];
+    let base_path = base_path.split(['?', '#']).next().unwrap_or("");
     let directory = base_path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
     Some(strip_fragment(&format!(
         "{scheme}://{authority}{directory}/{href}"
@@ -771,19 +757,10 @@ fn push_protected_email(
     }
 }
 
-fn decode_href_entities(raw: &str) -> String {
-    raw.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&amp;", "&")
-}
-
 fn decode_entities_fixpoint(raw: &str) -> String {
-    let mut decoded = decode_href_entities(raw);
+    let mut decoded = crate::email_documents::decode_entities(raw);
     for _ in 0..2 {
-        let again = decode_href_entities(&decoded);
+        let again = crate::email_documents::decode_entities(&decoded);
         if again == decoded {
             break;
         }
@@ -1464,44 +1441,6 @@ pub(crate) fn clamp_run_limits(
 }
 
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn start_search_run(
-    app: tauri::AppHandle,
-    query: String,
-    seed_urls: Vec<String>,
-    max_pages_per_domain: Option<i64>,
-    max_pdfs: Option<i64>,
-    ai_model: Option<String>,
-    ai_effort: Option<String>,
-) -> Result<SearchRunSummary, String> {
-    let seeds = validate_seeds(&seed_urls)?;
-    let (max_pages, max_pdfs) = clamp_run_limits(max_pages_per_domain, max_pdfs);
-    crate::lead_crawl::crawl_urls(
-        app,
-        crate::lead_crawl::CrawlJob {
-            label: query.clone(),
-            kind: "web",
-            source_id: None,
-            max_pages,
-            max_pdfs,
-            directory: None,
-            max_credits: 0,
-            ai_model: ai_model.unwrap_or_default(),
-            ai_effort,
-        },
-        seeds
-            .into_iter()
-            .map(|url| crate::lead_crawl::SeedRow {
-                url: Some(url),
-                name: None,
-                context: LeadContext::default(),
-            })
-            .collect(),
-    )
-    .await
-}
-
-#[tauri::command]
 pub(crate) async fn list_search_leads(
     app: tauri::AppHandle,
     filters: LeadFilters,
@@ -1524,20 +1463,6 @@ pub(crate) async fn get_lead_filter_options(
     tauri::async_runtime::spawn_blocking(move || lead_filter_options(&*open_db(&app)?, &kinds))
         .await
         .map_err(|error| format!("Caricamento filtri interrotto: {error}"))?
-}
-
-#[tauri::command]
-pub(crate) async fn list_search_runs(app: tauri::AppHandle) -> Result<Vec<SearchRunView>, String> {
-    tauri::async_runtime::spawn_blocking(move || list_runs(&*open_db(&app)?))
-        .await
-        .map_err(|error| format!("Caricamento ricerche interrotto: {error}"))?
-}
-
-#[tauri::command]
-pub(crate) async fn delete_search_run(app: tauri::AppHandle, run_id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || delete_run(&*open_db(&app)?, &run_id))
-        .await
-        .map_err(|error| format!("Eliminazione interrotta: {error}"))?
 }
 
 #[tauri::command]
@@ -1575,6 +1500,7 @@ pub(crate) async fn promote_search_leads(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SearchRunSummary;
 
     #[test]
     fn directory_prefix_keeps_the_landing_path() {

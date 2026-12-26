@@ -18,29 +18,11 @@ type ConfirmOptions = {
   variant?: "default" | "destructive";
 };
 
-type CheckboxConfirmOptions = ConfirmOptions & {
-  checkboxLabel: string;
-  initialChecked?: boolean;
-};
-
-type ConfirmResult = { confirmed: boolean; checked: boolean };
-type ConfirmState =
-  | (ConfirmOptions & {
-      checkboxLabel?: string;
-      initialChecked?: boolean;
-      resolve: (value: ConfirmResult) => void;
-    })
-  | null;
+type ConfirmState = (ConfirmOptions & { resolve: (value: boolean) => void }) | null;
 
 let notify: ((state: ConfirmState) => void) | null = null;
 
 export function confirmDialog(options: ConfirmOptions): Promise<boolean> {
-  return new Promise((resolve) => {
-    notify?.({ ...options, resolve: (result) => resolve(result.confirmed) });
-  });
-}
-
-export function confirmDialogWithCheckbox(options: CheckboxConfirmOptions): Promise<ConfirmResult> {
   return new Promise((resolve) => {
     notify?.({ ...options, resolve });
   });
@@ -48,10 +30,8 @@ export function confirmDialogWithCheckbox(options: CheckboxConfirmOptions): Prom
 
 export function ConfirmDialogHost() {
   const [state, setState] = useState<ConfirmState>(null);
-  const [checked, setChecked] = useState(false);
   useEffect(() => {
     notify = (next) => {
-      setChecked(next?.initialChecked ?? false);
       setState(next);
     };
     return () => {
@@ -60,7 +40,7 @@ export function ConfirmDialogHost() {
   }, []);
 
   function settle(result: boolean) {
-    state?.resolve({ confirmed: result, checked });
+    state?.resolve(result);
     setState(null);
   }
 
@@ -78,16 +58,6 @@ export function ConfirmDialogHost() {
             <AlertDialogDescription>{state.description}</AlertDialogDescription>
           )}
         </AlertDialogHeader>
-        {state?.checkboxLabel && (
-          <label className="actions-row">
-            <input
-              type="checkbox"
-              checked={checked}
-              onChange={(event) => setChecked(event.currentTarget.checked)}
-            />
-            <span>{state.checkboxLabel}</span>
-          </label>
-        )}
         <AlertDialogFooter>
           <AlertDialogCancel onClick={() => settle(false)}>
             {state?.cancelLabel ?? "Annulla"}

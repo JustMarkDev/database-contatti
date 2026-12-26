@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) fn migrate_list_search_performance(db: &Connection) -> Result<(), String> {
-    db.execute_batch(
+    db.execute_batch(&format!(
         "DROP INDEX IF EXISTS idx_contacts_email;
          DROP INDEX IF EXISTS idx_contacts_suppression_email;
          DROP INDEX IF EXISTS idx_contacts_source_counts;
@@ -37,40 +37,7 @@ pub(crate) fn migrate_list_search_performance(db: &Connection) -> Result<(), Str
 
          INSERT INTO contacts_fts(contacts_fts) VALUES('rebuild');
 
-         CREATE TRIGGER IF NOT EXISTS contacts_fts_ai AFTER INSERT ON contacts BEGIN
-             INSERT INTO contacts_fts(
-                 rowid, email, source_file, category, subcategory, contact_kind,
-                 paese, macroarea, comune, provincia, regione
-             ) VALUES (
-                 new.rowid, new.email, new.source_file, new.category, new.subcategory, new.contact_kind,
-                 new.paese, new.macroarea, new.comune, new.provincia, new.regione
-             );
-         END;
-
-         CREATE TRIGGER IF NOT EXISTS contacts_fts_ad AFTER DELETE ON contacts BEGIN
-             INSERT INTO contacts_fts(contacts_fts, rowid, email, source_file, category, subcategory,
-                 contact_kind, paese, macroarea, comune, provincia, regione)
-             VALUES (
-                 'delete', old.rowid, old.email, old.source_file, old.category, old.subcategory,
-                 old.contact_kind, old.paese, old.macroarea, old.comune, old.provincia, old.regione
-             );
-         END;
-
-         CREATE TRIGGER IF NOT EXISTS contacts_fts_au AFTER UPDATE ON contacts BEGIN
-             INSERT INTO contacts_fts(contacts_fts, rowid, email, source_file, category, subcategory,
-                 contact_kind, paese, macroarea, comune, provincia, regione)
-             VALUES (
-                 'delete', old.rowid, old.email, old.source_file, old.category, old.subcategory,
-                 old.contact_kind, old.paese, old.macroarea, old.comune, old.provincia, old.regione
-             );
-             INSERT INTO contacts_fts(
-                 rowid, email, source_file, category, subcategory, contact_kind,
-                 paese, macroarea, comune, provincia, regione
-             ) VALUES (
-                 new.rowid, new.email, new.source_file, new.category, new.subcategory, new.contact_kind,
-                 new.paese, new.macroarea, new.comune, new.provincia, new.regione
-             );
-         END;
+         {fts_triggers}
 
          UPDATE ai_run_artifacts
          SET system_prompt='', user_prompt='', raw_response=NULL, retry_response=NULL, operational_log=''
@@ -89,9 +56,9 @@ pub(crate) fn migrate_list_search_performance(db: &Connection) -> Result<(), Str
          );
 
          ANALYZE;",
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(())
+        fts_triggers = CONTACTS_FTS_TRIGGERS,
+    ))
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn migrate_deterministic_raw_context_backfill(db: &Connection) -> Result<(), String> {
@@ -158,74 +125,32 @@ pub(crate) fn migrate_deterministic_raw_context_backfill(db: &Connection) -> Res
             if val.is_empty() {
                 continue;
             }
-            let lower = k.trim().to_ascii_lowercase();
-            if new_denom.is_none()
-                && matches!(
-                    lower.as_str(),
-                    "denominazione dell'istituto"
-                        | "denominazione istituto"
-                        | "denominazione"
-                        | "ragione sociale"
-                        | "ragione_sociale"
-                        | "nome ente"
-                        | "nome scuola"
-                        | "struttura"
-                        | "istituto"
-                        | "intestazione"
-                )
-            {
-                new_denom = Some(crate::ai_runs::normalize_field_value("Denominazione", &val));
-            }
-            if new_addr.is_none()
-                && matches!(
-                    lower.as_str(),
-                    "indirizzo (via + numero civico)"
-                        | "indirizzo"
-                        | "via"
-                        | "ubicazione"
-                        | "sede"
-                        | "indirizzo_sede"
-                )
-            {
-                new_addr = Some(crate::ai_runs::normalize_field_value("Indirizzo", &val));
-            }
-            if new_cap.is_none()
-                && matches!(
-                    lower.as_str(),
-                    "codice postale" | "cap" | "c.a.p." | "c.a.p" | "codice_postale"
-                )
-            {
-                new_cap = Some(val.clone());
-            }
-            if new_comune.is_none()
-                && matches!(
-                    lower.as_str(),
-                    "comune"
-                        | "descrizione comune"
-                        | "descrizionecomune"
-                        | "comune sede"
-                        | "città"
-                        | "citta"
-                        | "luogo"
-                )
-            {
-                new_comune = crate::ai_enrichment::normalize_extracted_comune(&val);
-            }
-            if new_prov.is_none()
-                && matches!(
-                    lower.as_str(),
-                    "provincia" | "prov" | "sigla provincia" | "sigla_provincia" | "provincia_sede"
-                )
-            {
-                new_prov = Some(crate::ai_enrichment::normalize_extracted_province(
-                    val.clone(),
-                ));
-            }
-            if new_reg.is_none() && matches!(lower.as_str(), "regione" | "regione_sede") {
-                new_reg = crate::ai_enrichment::normalize_extracted_regione(&val);
+            match crate::ai_runs::canonicalize_field_key(k).as_str() {
+                "Denominazione" if new_denom.is_none() => {
+                    new_denom = Some(crate::ai_runs::normalize_field_value("Denominazione", &val));
+                }
+                "Indirizzo" if new_addr.is_none() => {
+                    new_addr = Some(crate::ai_runs::normalize_field_value("Indirizzo", &val));
+                }
+                "CAP" if new_cap.is_none() => {
+                    new_cap = Some(val.clone());
+                }
+                "Comune" if new_comune.is_none() => {
+                    new_comune = crate::ai_enrichment::normalize_extracted_comune(&val);
+                }
+                "Provincia" if new_prov.is_none() => {
+                    let normalized =
+                        crate::ai_enrichment::normalize_extracted_province(val.clone());
+                    if !normalized.is_empty() {
+                        new_prov = Some(normalized);
+                    }
+                }
+                "Regione" if new_reg.is_none() => {
+                    new_reg = crate::ai_enrichment::normalize_extracted_regione(&val);
+                }
+                _ => {}
             }
         }
-
         if new_denom.is_some()
             || new_addr.is_some()
             || new_cap.is_some()
@@ -233,9 +158,11 @@ pub(crate) fn migrate_deterministic_raw_context_backfill(db: &Connection) -> Res
             || new_prov.is_some()
             || new_reg.is_some()
         {
-            let _ = update_stmt.execute(params![
-                contact_id, new_denom, new_addr, new_cap, new_comune, new_prov, new_reg
-            ]);
+            update_stmt
+                .execute(params![
+                    contact_id, new_denom, new_addr, new_cap, new_comune, new_prov, new_reg
+                ])
+                .map_err(|error| error.to_string())?;
         }
     }
 
@@ -446,7 +373,7 @@ fn contacts_matching_suppression_sql(key: &str) -> String {
     )
 }
 
-pub(crate) fn exportable_dependency_triggers_sql() -> String {
+fn exportable_dependency_triggers_sql() -> String {
     let exportable = crate::contacts::exportable_contact_sql("contacts");
     let stale = format!("is_exportable IS NOT ({exportable})");
     let new_email = contacts_matching_email_sql("new.normalized_email");
@@ -607,41 +534,12 @@ pub(crate) fn migrate_exportable_contact_projection(db: &Connection) -> Result<(
 }
 
 pub(crate) fn migrate_pec_is_pec_only(db: &Connection) -> Result<(), String> {
-    db.execute_batch(
+    db.execute_batch(&format!(
         "UPDATE contacts SET is_pec = 1
          WHERE is_pec = 0
-           AND (
-             lower(email) LIKE '%@pec.%'
-             OR lower(email) LIKE '%.pec.%'
-             OR lower(email) LIKE '%legalmail%'
-             OR lower(email) LIKE '%postacert%'
-             OR lower(email) LIKE '%cert.%'
-             OR EXISTS (
-               SELECT 1 FROM domain_verification_cache d
-               JOIN json_each(d.mx_hosts_json) mx
-               WHERE d.domain = lower(substr(contacts.email, instr(contacts.email, '@') + 1))
-                 AND (
-                   lower(mx.value) LIKE '%.pec.%'
-                   OR lower(mx.value) LIKE 'pec.%'
-                   OR lower(mx.value) LIKE '%postacert%'
-                   OR lower(mx.value) LIKE '%legalmail%'
-                   OR lower(mx.value) LIKE '%cert.%'
-                   OR lower(mx.value) LIKE '%sicurezzapostale.it%'
-                   OR lower(mx.value) LIKE '%postecert.it%'
-                   OR lower(mx.value) LIKE '%telecompost.it%'
-                   OR lower(mx.value) LIKE '%telecompec.it%'
-                   OR lower(mx.value) LIKE '%pec-email.com%'
-                   OR lower(mx.value) LIKE '%asmecal.it%'
-                   OR lower(mx.value) LIKE '%asmecam.it%'
-                   OR lower(mx.value) LIKE '%asmez.it%'
-                   OR lower(mx.value) LIKE '%gespec.it%'
-                   OR lower(mx.value) LIKE '%twtcert.it%'
-                   OR lower(mx.value) LIKE '%mypec.eu%'
-                   OR lower(mx.value) LIKE '%asmepec.it%'
-                 )
-             )
-           );",
-    )
+           AND ({});",
+        pec_predicate_sql("contacts")
+    ))
     .map_err(|error| error.to_string())?;
 
     if has_table(db, "search_leads")? {
@@ -665,6 +563,40 @@ pub(crate) fn migrate_pec_is_pec_only(db: &Connection) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+pub(crate) fn pec_predicate_sql(alias: &str) -> String {
+    format!(
+        "lower({alias}.email) LIKE '%@pec.%'
+             OR lower({alias}.email) LIKE '%.pec.%'
+             OR lower({alias}.email) LIKE '%legalmail%'
+             OR lower({alias}.email) LIKE '%postacert%'
+             OR lower({alias}.email) LIKE '%cert.%'
+             OR EXISTS (
+               SELECT 1 FROM domain_verification_cache d
+               JOIN json_each(d.mx_hosts_json) mx
+               WHERE d.domain = lower(substr({alias}.email, instr({alias}.email, '@') + 1))
+                 AND (
+                   lower(mx.value) LIKE '%.pec.%'
+                   OR lower(mx.value) LIKE 'pec.%'
+                   OR lower(mx.value) LIKE '%postacert%'
+                   OR lower(mx.value) LIKE '%legalmail%'
+                   OR lower(mx.value) LIKE '%cert.%'
+                   OR lower(mx.value) LIKE '%sicurezzapostale.it%'
+                   OR lower(mx.value) LIKE '%postecert.it%'
+                   OR lower(mx.value) LIKE '%telecompost.it%'
+                   OR lower(mx.value) LIKE '%telecompec.it%'
+                   OR lower(mx.value) LIKE '%pec-email.com%'
+                   OR lower(mx.value) LIKE '%asmecal.it%'
+                   OR lower(mx.value) LIKE '%asmecam.it%'
+                   OR lower(mx.value) LIKE '%asmez.it%'
+                   OR lower(mx.value) LIKE '%gespec.it%'
+                   OR lower(mx.value) LIKE '%twtcert.it%'
+                   OR lower(mx.value) LIKE '%mypec.eu%'
+                   OR lower(mx.value) LIKE '%asmepec.it%'
+                 )
+             )"
+    )
 }
 
 pub(crate) fn macroarea_sql() -> String {
@@ -988,10 +920,6 @@ pub(crate) fn migrate_promoted_contact_status(db: &Connection) -> Result<(), Str
     )
     .map(|_| ())
     .map_err(|error| error.to_string())
-}
-
-pub(crate) fn migrate_contact_score_richness(db: &Connection) -> Result<(), String> {
-    migrate_contact_score_without_confidence(db)
 }
 
 pub(crate) fn migrate_contact_score_without_confidence(db: &Connection) -> Result<(), String> {

@@ -17,7 +17,7 @@ export function Progress({ className, children, value, ...props }: ProgressPrimi
   );
 }
 
-export function ProgressTrack({ className, ...props }: ProgressPrimitive.Track.Props) {
+function ProgressTrack({ className, ...props }: ProgressPrimitive.Track.Props) {
   return (
     <ProgressPrimitive.Track
       data-slot="progress-track"
@@ -30,31 +30,11 @@ export function ProgressTrack({ className, ...props }: ProgressPrimitive.Track.P
   );
 }
 
-export function ProgressIndicator({ className, ...props }: ProgressPrimitive.Indicator.Props) {
+function ProgressIndicator({ className, ...props }: ProgressPrimitive.Indicator.Props) {
   return (
     <ProgressPrimitive.Indicator
       data-slot="progress-indicator"
       className={cn("h-full rounded-full bg-brand transition-all duration-300", className)}
-      {...props}
-    />
-  );
-}
-
-export function ProgressLabel({ className, ...props }: ProgressPrimitive.Label.Props) {
-  return (
-    <ProgressPrimitive.Label
-      data-slot="progress-label"
-      className={cn("text-sm font-medium", className)}
-      {...props}
-    />
-  );
-}
-
-export function ProgressValue({ className, ...props }: ProgressPrimitive.Value.Props) {
-  return (
-    <ProgressPrimitive.Value
-      data-slot="progress-value"
-      className={cn("ml-auto text-sm text-muted-foreground tabular-nums", className)}
       {...props}
     />
   );

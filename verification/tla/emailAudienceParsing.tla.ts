@@ -1,10 +1,5 @@
-import {
-  emptyAudience,
-  emptyGroup,
-  isAudience,
-  parseAudience,
-} from "../../src/features/emailSession.ts";
-import type { AudienceGroup, EmailSelection } from "../../src/types.ts";
+import { emptyAudience, emptyGroup, parseAudience } from "../../src/features/emailSession.ts";
+import { sameGroup } from "./audienceEquality.ts";
 
 type RawKind =
   | "valid"
@@ -264,29 +259,6 @@ const buildRaw = (value: RawKind): unknown => {
 export const probe = (nextKind: RawKind) => {
   kind = nextKind;
 };
-
-const sameStrings = (left: string[], right: string[]) => {
-  if (left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i++) {
-    if (left[i] !== right[i]) return false;
-  }
-  return true;
-};
-
-const sameSelection = (left: EmailSelection, right: EmailSelection) =>
-  sameStrings(left.include, right.include) && sameStrings(left.exclude, right.exclude);
-
-const sameGroup = (left: AudienceGroup, right: AudienceGroup) =>
-  sameSelection(left.category, right.category) &&
-  sameSelection(left.subcategory, right.subcategory) &&
-  sameSelection(left.contactKind, right.contactKind) &&
-  sameSelection(left.macroarea, right.macroarea) &&
-  sameSelection(left.regione, right.regione) &&
-  left.includeUnknownArea === right.includeUnknownArea &&
-  left.excludeUnknownArea === right.excludeUnknownArea;
-
-export const audienceGuardMatchesParser = () =>
-  isAudience(buildRaw(kind)) === (parseAudience(buildRaw(kind)) !== null);
 
 export const parseAudienceMatchesSpec = () => {
   const raw = buildRaw(kind);

@@ -1,3 +1,5 @@
+import { escapeAttr, escapeText } from "./htmlLayout";
+
 const DROP = new Set(["SCRIPT", "STYLE", "META", "LINK", "TITLE", "HEAD", "TEMPLATE", "SVG"]);
 const BLOCK = new Set([
   "P",
@@ -23,14 +25,6 @@ const BLOCK = new Set([
   "HR",
   "IMG",
 ]);
-
-function escapeText(text: string) {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function escapeAttr(text: string) {
-  return escapeText(text).replace(/"/g, "&quot;");
-}
 
 function hasBlockChild(element: Element) {
   return Array.from(element.children).some((child) => BLOCK.has(child.tagName));

@@ -120,7 +120,7 @@ fn taxonomy_pairs() -> Vec<(&'static str, &'static str)> {
 
 #[test]
 #[ignore = "builds a synthetic database at DBC_SCALE_BUILD; run explicitly"]
-fn app_performance_build_scale_database() {
+fn scale_performance_build_scale_database() {
     let path = std::env::var("DBC_SCALE_BUILD").expect("DBC_SCALE_BUILD");
     let count = env_usize("DBC_SCALE_CONTACTS", 1_000_000);
     let _ = std::fs::remove_file(&path);
@@ -322,7 +322,7 @@ fn scatter_order(count: usize, pass: usize) -> impl Iterator<Item = usize> {
 
 #[test]
 #[ignore = "builds a worst-case database at DBC_SCALE_BUILD; run explicitly"]
-fn app_performance_build_worst_database() {
+fn scale_performance_build_worst_database() {
     let path = std::env::var("DBC_SCALE_BUILD").expect("DBC_SCALE_BUILD");
     let count = env_usize("DBC_SCALE_CONTACTS", 1_000_000);
     let occurrences = env_usize("DBC_SCALE_OCCURRENCES", 5);
@@ -532,8 +532,18 @@ fn build_worst_history(
 ) {
     let contact_id = |index: usize| scatter_id(1, index, 0);
     for run in 0..runs {
-        let tx = db.transaction().unwrap();
         let run_id = format!("scale-run-{run}");
+        let exists = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM ai_classification_runs WHERE id=?1)",
+                params![run_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap();
+        if exists {
+            continue;
+        }
+        let tx = db.transaction().unwrap();
         let status = ["cancelled", "failed", "completed"][run % 3];
         tx.execute(
             "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at,finished_at)
@@ -622,7 +632,7 @@ fn build_worst_history(
 
 #[test]
 #[ignore = "finishes an interrupted worst-case database at DBC_SCALE_BUILD; run explicitly"]
-fn app_performance_finish_worst_database() {
+fn scale_performance_finish_worst_database() {
     let path = std::env::var("DBC_SCALE_BUILD").expect("DBC_SCALE_BUILD");
     let count = env_usize("DBC_SCALE_CONTACTS", 1_000_000);
     let runs = env_usize("DBC_SCALE_RUNS", 3);
@@ -731,7 +741,7 @@ fn blacklist_file(db: &Connection, count: usize) -> ImportFile {
 
 #[test]
 #[ignore = "needs DBC_SCALE_DB pointing at a disposable database copy"]
-fn app_performance_scale_operations() {
+fn scale_performance_scale_operations() {
     let path = std::env::var("DBC_SCALE_DB").expect("DBC_SCALE_DB");
     let blacklist_count = env_usize("DBC_SCALE_BLACKLIST", 100_000);
     let lead_count = env_usize("DBC_SCALE_LEADS", 20_000);
@@ -846,21 +856,7 @@ fn app_performance_scale_operations() {
         )
         .unwrap();
     time_once("blacklist_add_single", || {
-        let tx = db.transaction().unwrap();
-        tx.execute(
-            "INSERT OR IGNORE INTO blacklist(normalized_email,source_file,imported_at)
-             VALUES (?1,'manual','2026-12-01T00:00:00Z')",
-            params![victim.to_lowercase()],
-        )
-        .unwrap();
-        crate::blacklist::suppress_blacklisted_email(
-            &tx,
-            &victim.to_lowercase(),
-            "manual",
-            "2026-12-01T00:00:00Z",
-        )
-        .unwrap();
-        tx.commit().unwrap();
+        crate::blacklist::add_blacklist_email(&db, &victim, None).unwrap();
     });
 
     let doomed: String = db
@@ -871,15 +867,7 @@ fn app_performance_scale_operations() {
         )
         .unwrap();
     time_once("delete_single_contact", || {
-        let tx = db.transaction().unwrap();
-        tx.execute(
-            "UPDATE email_candidates SET contact_id=NULL WHERE contact_id=?1",
-            params![doomed],
-        )
-        .unwrap();
-        tx.execute("DELETE FROM contacts WHERE id=?1", params![doomed])
-            .unwrap();
-        tx.commit().unwrap();
+        crate::imports::delete_contact_by_id(&db, &doomed).unwrap();
     });
 
     let run_id = time_once(&format!("leads_seed_{lead_count}"), || {
@@ -909,15 +897,7 @@ fn app_performance_scale_operations() {
     import_benchmark(&mut db, import_count);
     time_once("import_prep_backfill_query", || {
         let mut statement = db
-            .prepare(
-                "SELECT DISTINCT sr.import_id
-                 FROM email_candidates ec
-                 CROSS JOIN source_rows sr ON sr.id=ec.source_row_id
-                 WHERE ec.routing_status<>'routing_ok' AND NOT EXISTS (
-                     SELECT 1 FROM verification_events ve
-                     WHERE ve.candidate_id=ec.id AND ve.method='suppression'
-                 )",
-            )
+            .prepare(crate::imports::PREP_BACKFILL_IMPORT_IDS_SQL)
             .unwrap();
         statement
             .query_map([], |row| row.get::<_, String>(0))
@@ -928,7 +908,7 @@ fn app_performance_scale_operations() {
 
 #[test]
 #[ignore = "needs DBC_SCALE_DB pointing at a disposable database copy"]
-fn app_performance_schema_drift() {
+fn scale_performance_schema_drift() {
     let path = std::env::var("DBC_SCALE_DB").expect("DBC_SCALE_DB");
     let fresh_path = format!("{path}.fresh");
     let _ = std::fs::remove_file(&fresh_path);
@@ -952,30 +932,14 @@ fn app_performance_schema_drift() {
     };
     let fresh_objects = objects(&fresh);
     let aged_objects = objects(&aged);
-    for (key, (table, sql)) in &aged_objects {
-        match fresh_objects.get(key) {
-            None => println!("[drift] only_aged {} {} on {table}: {sql}", key.0, key.1),
-            Some((_, fresh_sql)) if fresh_sql != sql => {
-                println!(
-                    "[drift] differs {} {}\n  aged:  {sql}\n  fresh: {fresh_sql}",
-                    key.0, key.1
-                )
-            }
-            _ => {}
-        }
-    }
-    for key in fresh_objects.keys() {
-        if !aged_objects.contains_key(key) {
-            println!("[drift] only_fresh {} {}", key.0, key.1);
-        }
-    }
+    assert_eq!(aged_objects, fresh_objects);
     drop(fresh);
     let _ = std::fs::remove_file(&fresh_path);
 }
 
 #[test]
 #[ignore = "needs DBC_SCALE_DB"]
-fn app_performance_scale_explain() {
+fn scale_performance_scale_explain() {
     let path = std::env::var("DBC_SCALE_DB").expect("DBC_SCALE_DB");
     let db = open_scale_database(&path);
     println!("version {}", rusqlite::version());

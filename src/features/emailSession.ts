@@ -7,6 +7,7 @@ import type {
   EmailSelection,
   RecipientList,
 } from "../types";
+import { owns } from "./contactFormat";
 
 const SESSION_KEY = "email.session.v1";
 const AUDIENCES_KEY = "email.audiences.v1";
@@ -215,8 +216,6 @@ function audiences(): Record<string, SavedAudience> {
 export function rememberAudience(id: string, saved: SavedAudience) {
   writeJson(AUDIENCES_KEY, { ...audiences(), [id]: saved });
 }
-
-const owns = (record: object, key: string) => Object.prototype.hasOwnProperty.call(record, key);
 
 export function recallAudience(id: string): SavedAudience | null {
   const all = audiences();

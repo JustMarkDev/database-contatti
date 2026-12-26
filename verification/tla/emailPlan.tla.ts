@@ -78,18 +78,10 @@ export const plan = (nextWho: Who, nextWhat: What) => {
 
 export const looksPastedMatchesSpec = () => looksPasted(what) === expectedPasted(what);
 
-export const planRequestKeepsAudience = () =>
-  planRequest(who, what).request.indexOf(who.trim()) !== -1;
-
 export const planRequestModeContract = () => {
   const result = planRequest(who, what);
   if (looksPasted(what)) {
     return result.message === what.trim() && result.request === who.trim();
   }
   return result.message === null && result.request === what.trim() + "\nDestinatari: " + who.trim();
-};
-
-export const pastedMessageIsNeverLost = () => {
-  const result = planRequest(who, what);
-  return result.message === null || (looksPasted(what) && result.message === what.trim());
 };

@@ -331,7 +331,8 @@ pub(crate) fn search_queries(request: &SearchDiscoveryRequest) -> Vec<String> {
     } else {
         request.max_queries.min(MAX_SEARCH_QUERIES)
     };
-    queries.dedup();
+    let mut seen = HashSet::new();
+    queries.retain(|query| seen.insert(query.clone()));
     queries.truncate(cap);
     queries
 }
@@ -347,109 +348,87 @@ pub(crate) struct SearchDiscoveryRequest {
     pub(crate) max_credits: u64,
 }
 
-#[tauri::command]
-pub(crate) async fn discover_by_search(
-    app: tauri::AppHandle,
-    request: SearchDiscoveryRequest,
+async fn discover(
+    app: &tauri::AppHandle,
+    request: &SearchDiscoveryRequest,
+    channel: &str,
+    origins: &[&str],
+    maps: bool,
 ) -> Result<DiscoveryReport, String> {
-    let queries = search_queries(&request);
+    let queries = search_queries(request);
     if queries.is_empty() {
         return Err("Scrivi cosa cercare o scegli sottocategoria e regione.".to_owned());
     }
     let _job = crate::lead_crawl::start_job()?;
-    let context =
-        crate::lead_crawl::open_context(&app, request.max_credits, &["search-sites"]).await?;
+    let context = crate::lead_crawl::open_context(app, request.max_credits, origins).await?;
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
     for query in &queries {
         if crate::lead_crawl::cancelled() {
             break;
         }
-        match context.search(query).await {
-            Ok(hits) => candidates.extend(hits.into_iter().map(|hit| Candidate {
-                url: hit.url,
-                name: (!hit.title.trim().is_empty()).then_some(hit.title),
-                description: (!hit.description.trim().is_empty()).then_some(hit.description),
-                hint: request.category.clone(),
-                ..Candidate::default()
-            })),
-            Err(error) => {
-                errors.push(format!("{query}: {error}"));
-                if context.stop_reason().is_some() {
-                    break;
+        if maps {
+            match context.scrape_maps(query).await {
+                Ok(places) => candidates.extend(places.into_iter().filter_map(|place| {
+                    Some(Candidate {
+                        url: place.website?,
+                        name: place.name,
+                        description: Some(place.google_category.join(", ")),
+                        context: LeadContext {
+                            comune: place.city,
+                            address: place.address,
+                            postal_code: place.postal_code,
+                            ..LeadContext::default()
+                        },
+                        hint: request.category.clone(),
+                    })
+                })),
+                Err(error) => {
+                    errors.push(format!("{query}: {error}"));
+                    if context.stop_reason().is_some() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            match context.search(query).await {
+                Ok(hits) => candidates.extend(hits.into_iter().map(|hit| Candidate {
+                    url: hit.url,
+                    name: (!hit.title.trim().is_empty()).then_some(hit.title),
+                    description: (!hit.description.trim().is_empty()).then_some(hit.description),
+                    hint: request.category.clone(),
+                    ..Candidate::default()
+                })),
+                Err(error) => {
+                    errors.push(format!("{query}: {error}"));
+                    if context.stop_reason().is_some() {
+                        break;
+                    }
                 }
             }
         }
     }
-    let mut report = accept_candidates(&app, CHANNEL_SEARCH, candidates).await?;
+    let mut report = accept_candidates(app, channel, candidates).await?;
     report.credits = context.credits_used();
     report.free_reads = context.keyless_used();
-    crate::lead_crawl::close_context(&app, &context, None).await?;
+    crate::lead_crawl::close_context(app, &context, None).await?;
     let errors = std::sync::Arc::new(errors);
+    let app = app.clone();
+    let channel = channel.to_owned();
     crate::database::blocking_patient(move || {
-        record_discovery(&*open_db(&app)?, CHANNEL_SEARCH, &report, &errors)
+        record_discovery(&*open_db(&app)?, &channel, &report, &errors)
     })
     .await?;
     Ok(report)
 }
 
-#[derive(Debug, Serialize, PartialEq)]
-pub(crate) struct ChannelYield {
-    pub(crate) channel: String,
-    pub(crate) discovery_credits: i64,
-    pub(crate) reading_credits: i64,
-    pub(crate) seeds: i64,
-    pub(crate) new_emails: i64,
-}
-
-pub(crate) fn channel_yields(db: &Connection) -> Result<Vec<ChannelYield>, String> {
-    let mut statement = db
-        .prepare(
-            "WITH channels(channel) AS (
-                SELECT DISTINCT list_name FROM search_seed_origins
-                 WHERE list_name LIKE 'Scoperta: %' OR list_name LIKE 'Elenco: %'
-                UNION SELECT query_text FROM search_runs WHERE kind='discovery'
-             )
-             SELECT c.channel,
-                (SELECT coalesce(SUM(credits_used),0) FROM search_runs
-                  WHERE kind IN ('discovery','directory') AND query_text=c.channel),
-                (SELECT coalesce(SUM(s.credits_used),0) FROM search_seeds s
-                  WHERE s.id IN (SELECT o.seed_id FROM search_seed_origins o
-                                  WHERE o.list_name=c.channel)),
-                (SELECT COUNT(*) FROM search_seed_origins o WHERE o.list_name=c.channel),
-                (SELECT COUNT(DISTINCT l.email_comparison_key) FROM search_leads l
-                  JOIN search_seed_origins o ON o.list_name=c.channel
-                  JOIN search_seeds s ON s.id=o.seed_id AND l.website='https://'||s.host
-                  WHERE NOT EXISTS (SELECT 1 FROM contacts k
-                                    WHERE k.email_comparison_key=l.email_comparison_key)
-                    AND l.email NOT LIKE 'noreply%' AND l.email NOT LIKE 'no-reply%'
-                    AND l.email NOT LIKE 'donotreply%' AND l.email NOT LIKE 'mailer-daemon%'
-                    AND l.email NOT LIKE 'postmaster%')
-             FROM channels c ORDER BY c.channel",
-        )
-        .map_err(|error| error.to_string())?;
-    statement
-        .query_map([], |row| {
-            Ok(ChannelYield {
-                channel: row.get(0)?,
-                discovery_credits: row.get(1)?,
-                reading_credits: row.get(2)?,
-                seeds: row.get(3)?,
-                new_emails: row.get(4)?,
-            })
-        })
-        .map_err(|error| error.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())
-}
-
 #[tauri::command]
-pub(crate) async fn list_channel_yields(
+pub(crate) async fn discover_by_search(
     app: tauri::AppHandle,
-) -> Result<Vec<ChannelYield>, String> {
-    crate::database::blocking(move || channel_yields(&*open_db(&app)?)).await
+    request: SearchDiscoveryRequest,
+) -> Result<DiscoveryReport, String> {
+    discover(&app, &request, CHANNEL_SEARCH, &["search-sites"], false).await
 }
-
 const NAME_STOPWORDS: [&str; 24] = [
     "parrocchia",
     "associazione",
@@ -481,7 +460,7 @@ pub(crate) fn hit_matches_entity(name: &str, comune: &str, hit: &SearchHit) -> b
     let text = crate::gazetteer::norm(&format!("{} {}", hit.title, hit.description));
     let words: HashSet<&str> = text.split_whitespace().collect();
     let comune = crate::gazetteer::norm(comune);
-    if !comune.is_empty() && text.contains(&comune) {
+    if !comune.is_empty() && format!(" {text} ").contains(&format!(" {comune} ")) {
         return true;
     }
     crate::gazetteer::norm(name)
@@ -507,54 +486,8 @@ pub(crate) async fn discover_by_maps(
     if !enabled {
         return Err("Attiva Google Maps nelle Impostazioni per usarlo.".to_owned());
     }
-    let queries = search_queries(&request);
-    if queries.is_empty() {
-        return Err("Scrivi cosa cercare o scegli sottocategoria e regione.".to_owned());
-    }
-    let _job = crate::lead_crawl::start_job()?;
-    let context =
-        crate::lead_crawl::open_context(&app, request.max_credits, &["search-maps"]).await?;
-    let mut candidates = Vec::new();
-    let mut errors = Vec::new();
-    for query in &queries {
-        if crate::lead_crawl::cancelled() {
-            break;
-        }
-        match context.scrape_maps(query).await {
-            Ok(places) => candidates.extend(places.into_iter().filter_map(|place| {
-                Some(Candidate {
-                    url: place.website?,
-                    name: place.name,
-                    description: Some(place.google_category.join(", ")),
-                    context: LeadContext {
-                        comune: place.city,
-                        address: place.address,
-                        postal_code: place.postal_code,
-                        ..LeadContext::default()
-                    },
-                    hint: request.category.clone(),
-                })
-            })),
-            Err(error) => {
-                errors.push(format!("{query}: {error}"));
-                if context.stop_reason().is_some() {
-                    break;
-                }
-            }
-        }
-    }
-    let mut report = accept_candidates(&app, CHANNEL_MAPS, candidates).await?;
-    report.credits = context.credits_used();
-    report.free_reads = context.keyless_used();
-    crate::lead_crawl::close_context(&app, &context, None).await?;
-    let errors = std::sync::Arc::new(errors);
-    crate::database::blocking_patient(move || {
-        record_discovery(&*open_db(&app)?, CHANNEL_MAPS, &report, &errors)
-    })
-    .await?;
-    Ok(report)
+    discover(&app, &request, CHANNEL_MAPS, &["search-maps"], true).await
 }
-
 #[derive(Debug, PartialEq)]
 pub(crate) enum SiteMatch {
     Found(String),
@@ -616,9 +549,6 @@ pub(crate) async fn find_sites(
         move || maps_enabled(&app)
     })
     .await?;
-    if !use_maps {
-        return Ok(find_sites_by_search(context, pending).await);
-    }
     let mut found = Vec::new();
     let mut errors = Vec::new();
     for (id, name, comune) in pending {
@@ -626,35 +556,25 @@ pub(crate) async fn find_sites(
             break;
         }
         let query = format!("{name} {comune}").trim().to_owned();
-        match context.scrape_maps(&query).await {
-            Ok(places) => found.push((id.clone(), choose_maps_site(name, comune, &places))),
+        let result = if use_maps {
+            context
+                .scrape_maps(&query)
+                .await
+                .map(|places| choose_maps_site(name, comune, &places))
+        } else {
+            context
+                .search(&query)
+                .await
+                .map(|hits| choose_site(name, comune, &hits))
+        };
+        match result {
+            Ok(site) => found.push((id.clone(), site)),
             Err(error) if error.is_site_failure() => found.push((id.clone(), SiteMatch::NotFound)),
             Err(error) => errors.push(format!("{query}: {error}")),
         }
     }
     Ok((found, errors))
 }
-
-pub(crate) async fn find_sites_by_search(
-    context: &ContextDev,
-    pending: &[(String, String, String)],
-) -> (Vec<(String, SiteMatch)>, Vec<String>) {
-    let mut found = Vec::new();
-    let mut errors = Vec::new();
-    for (id, name, comune) in pending {
-        if crate::lead_crawl::cancelled() || context.stop_reason().is_some() {
-            break;
-        }
-        let query = format!("{name} {comune}").trim().to_owned();
-        match context.search(&query).await {
-            Ok(hits) => found.push((id.clone(), choose_site(name, comune, &hits))),
-            Err(error) if error.is_site_failure() => found.push((id.clone(), SiteMatch::NotFound)),
-            Err(error) => errors.push(format!("{query}: {error}")),
-        }
-    }
-    (found, errors)
-}
-
 pub(crate) fn store_found_sites(
     db: &Connection,
     found: &[(String, SiteMatch)],
@@ -782,57 +702,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!((kind.as_str(), seeds, credits), ("discovery", 4, 12));
-    }
-
-    #[test]
-    fn lead_candidates_channel_yield_counts_credits_and_new_addresses() {
-        let db = crate::test_support::migrated_db();
-        let now = "2026-10-25T10:00:00Z";
-        insert_seeds_with_status(
-            &db,
-            CHANNEL_SEARCH,
-            &[SeedRow {
-                url: Some("https://proloco.example.test".to_owned()),
-                ..SeedRow::default()
-            }],
-            "pending",
-            now,
-        )
-        .unwrap();
-        db.execute("UPDATE search_seeds SET credits_used=4", [])
-            .unwrap();
-        record_discovery(
-            &db,
-            CHANNEL_SEARCH,
-            &DiscoveryReport {
-                accepted: 1,
-                credits: 2,
-                ..DiscoveryReport::default()
-            },
-            &[],
-        )
-        .unwrap();
-        let run: String = db
-            .query_row("SELECT id FROM search_runs", [], |row| row.get(0))
-            .unwrap();
-        for email in ["info@proloco.example.test", "noreply@proloco.example.test"] {
-            db.execute(
-                "INSERT INTO search_leads(id,run_id,email,email_comparison_key,retrieved_at,website)
-                 VALUES(?1,?2,?3,?3,?4,'https://proloco.example.test')",
-                params![email, run, email, now],
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            channel_yields(&db).unwrap(),
-            [ChannelYield {
-                channel: CHANNEL_SEARCH.to_owned(),
-                discovery_credits: 2,
-                reading_credits: 4,
-                seeds: 1,
-                new_emails: 1,
-            }]
-        );
     }
 
     #[test]

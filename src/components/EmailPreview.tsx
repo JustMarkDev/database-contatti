@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { previewEmailClient } from "../api/email";
 import { HEAVY_IMAGE_SHARE, measureImageShare } from "../features/imageWeight";
 import type { ClientPreview, ContentCheck, DraftReview } from "../types";
@@ -264,10 +264,8 @@ export function EmailPreview({
   const [theme, setTheme] = useState<Theme>("light");
   const family =
     PREVIEW_FAMILIES.find((candidate) => candidate.id === familyId) ?? PREVIEW_FAMILIES[0];
-  const availableDevice = useMemo(
-    () => family.devices.find((candidate) => candidate.id === device) ?? family.devices[0],
-    [family, device],
-  );
+  const availableDevice =
+    family.devices.find((candidate) => candidate.id === device) ?? family.devices[0];
   const activeTheme = availableDevice.themes.includes(theme) ? theme : "light";
   useEffect(() => {
     if (!family.devices.some((candidate) => candidate.id === device)) {

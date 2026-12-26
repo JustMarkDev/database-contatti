@@ -69,11 +69,11 @@ const BROWSER_LINK: Rgb = [0, 0, 238];
 const LINK_ON_DARK: Rgb = [138, 180, 248];
 const BLOCK_MARGIN = 16;
 
-function escapeText(text: string) {
+export function escapeText(text: string) {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-const escapeAttr = (text: string) => escapeText(text).replace(/"/g, "&quot;");
+export const escapeAttr = (text: string) => escapeText(text).replace(/"/g, "&quot;");
 
 const cleanText = (text: string) => text.replace(INVISIBLE, "").replace(/\s+/g, " ").trim();
 
@@ -1008,7 +1008,7 @@ export function safeDocument(html: string) {
   for (const node of Array.from(parsed.querySelectorAll(UNSAFE))) node.remove();
   const firstSrcsetUrl = (value: string) => {
     const token = value.trim().split(/\s+/)[0] ?? "";
-    return token.startsWith("data:") ? token : token.replace(/,+$/, "");
+    return token.replace(/,+$/, "");
   };
   for (const image of Array.from(parsed.querySelectorAll("img"))) {
     const src = image.getAttribute("src") ?? "";

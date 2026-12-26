@@ -22,6 +22,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::Emitter;
 
+pub(crate) const PREP_BACKFILL_IMPORT_IDS_SQL: &str = "SELECT DISTINCT sr.import_id
+ FROM email_candidates ec
+ CROSS JOIN source_rows sr ON sr.id=ec.source_row_id
+ WHERE ec.routing_status<>'routing_ok' AND NOT EXISTS (
+     SELECT 1 FROM verification_events ve
+     WHERE ve.candidate_id=ec.id AND ve.method='suppression'
+ )";
+
 static IMPORT_PAUSED: AtomicBool = AtomicBool::new(false);
 static IMPORT_CANCELLED: AtomicBool = AtomicBool::new(false);
 static IMPORT_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -274,35 +282,6 @@ async fn wait_for_import_control() -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 }
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn source_file_was_imported(db: &Connection, file_name: &str) -> Result<bool, String> {
-    db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM imports
-            WHERE file_name = ?1 COLLATE BINARY AND status = 'completed'
-        )",
-        params![file_name],
-        |row| row.get(0),
-    )
-    .map_err(|err| err.to_string())
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn source_file_matches_import(
-    db: &Connection,
-    relative_path: &str,
-    content_sha256: &str,
-) -> Result<bool, String> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM imports WHERE relative_path=?1 COLLATE BINARY
-             AND content_sha256=?2 AND hash_algorithm='sha256' AND status='completed')",
-        params![relative_path, content_sha256],
-        |row| row.get(0),
-    )
-    .map_err(|e| e.to_string())
-}
-
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -336,30 +315,6 @@ async fn import_contact_files(
         .await
         .inspect_err(|error| eprintln!("[import][errore] {error}"))
 }
-
-#[tauri::command]
-pub(crate) async fn import_contact_path(
-    app: tauri::AppHandle,
-    path: String,
-    extra_category: String,
-) -> Result<ImportReport, String> {
-    let path_for_read = path.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let file_path = PathBuf::from(&path_for_read);
-        import_file_entry(&file_path, None)
-    })
-    .await
-    .map_err(|error| format!("Lettura file interrotta: {error}"))?;
-    let file = match result {
-        Ok(file) => file,
-        Err(error) => {
-            eprintln!("[import][errore] {error}");
-            return Err(error);
-        }
-    };
-    import_contact_files(app, vec![file], extra_category).await
-}
-
 #[tauri::command]
 pub(crate) async fn import_contact_paths(
     app: tauri::AppHandle,
@@ -581,15 +536,9 @@ pub(crate) async fn import_contact_files_inner(
 
 
         let derivation_backfill_import_ids = {
-            let mut statement = db.prepare(
-                "SELECT DISTINCT sr.import_id
-                 FROM email_candidates ec
-                 CROSS JOIN source_rows sr ON sr.id=ec.source_row_id
-                 WHERE ec.routing_status<>'routing_ok' AND NOT EXISTS (
-                     SELECT 1 FROM verification_events ve
-                     WHERE ve.candidate_id=ec.id AND ve.method='suppression'
-                 )",
-            ).map_err(|error| error.to_string())?;
+            let mut statement = db
+                .prepare(PREP_BACKFILL_IMPORT_IDS_SQL)
+                .map_err(|error| error.to_string())?;
             let rows = statement
                 .query_map([], |row| row.get::<_, String>(0))
                 .map_err(|error| error.to_string())?;
@@ -1304,7 +1253,7 @@ pub(crate) fn derive_imported_contacts(
                 .map_err(|error| error.to_string())?;
         }
     }
-    tx.execute_batch(
+    tx.execute_batch(&format!(
             "CREATE TEMP TABLE IF NOT EXISTS touched_contacts(contact_id TEXT PRIMARY KEY);
              DELETE FROM touched_contacts;
              INSERT INTO touched_contacts(contact_id)
@@ -1319,37 +1268,7 @@ pub(crate) fn derive_imported_contacts(
              UPDATE contacts SET is_pec = 1
              WHERE id IN (SELECT contact_id FROM touched_contacts)
                AND is_pec = 0
-               AND (
-                 lower(email) LIKE '%@pec.%'
-                 OR lower(email) LIKE '%.pec.%'
-                 OR lower(email) LIKE '%legalmail%'
-                 OR lower(email) LIKE '%postacert%'
-                 OR lower(email) LIKE '%cert.%'
-                 OR EXISTS (
-                   SELECT 1 FROM domain_verification_cache d
-                   JOIN json_each(d.mx_hosts_json) mx
-                   WHERE d.domain = lower(substr(contacts.email, instr(contacts.email, '@') + 1))
-                     AND (
-                       lower(mx.value) LIKE '%.pec.%'
-                       OR lower(mx.value) LIKE 'pec.%'
-                       OR lower(mx.value) LIKE '%postacert%'
-                       OR lower(mx.value) LIKE '%legalmail%'
-                       OR lower(mx.value) LIKE '%cert.%'
-                       OR lower(mx.value) LIKE '%sicurezzapostale.it%'
-                       OR lower(mx.value) LIKE '%postecert.it%'
-                       OR lower(mx.value) LIKE '%telecompost.it%'
-                       OR lower(mx.value) LIKE '%telecompec.it%'
-                       OR lower(mx.value) LIKE '%pec-email.com%'
-                       OR lower(mx.value) LIKE '%asmecal.it%'
-                       OR lower(mx.value) LIKE '%asmecam.it%'
-                       OR lower(mx.value) LIKE '%asmez.it%'
-                       OR lower(mx.value) LIKE '%gespec.it%'
-                       OR lower(mx.value) LIKE '%twtcert.it%'
-                       OR lower(mx.value) LIKE '%mypec.eu%'
-                       OR lower(mx.value) LIKE '%asmepec.it%'
-                     )
-                 )
-               );
+               AND ({});
 
              INSERT INTO verification_events(
                    id,comparison_key,candidate_id,contact_id,method,provider,routing_status,
@@ -1368,8 +1287,9 @@ pub(crate) fn derive_imported_contacts(
                  JOIN current_import_ids ci ON ci.id=sr.import_id
                  LEFT JOIN domain_verification_cache d ON d.domain=lower(substr(ec.canonical_email,instr(ec.canonical_email,'@')+1))
                  WHERE ec.routing_status<>'routing_ok'
-                   AND NOT EXISTS (SELECT 1 FROM verification_events ve WHERE ve.candidate_id=ec.id AND ve.method='suppression');"
-    )
+                   AND NOT EXISTS (SELECT 1 FROM verification_events ve WHERE ve.candidate_id=ec.id AND ve.method='suppression');",
+            crate::schema::pec_predicate_sql("contacts")
+    ))
     .map_err(|error| error.to_string())
 }
 
@@ -1545,31 +1465,6 @@ pub(crate) fn export_contact_emails_to_path_with_options(
         Ok(count)
     })
 }
-
-#[tauri::command]
-pub(crate) async fn export_contacts_csv(
-    app: tauri::AppHandle,
-    filters: ListFilters,
-    path: String,
-    include_untrusted_classifications: bool,
-) -> Result<ExportReport, String> {
-    crate::database::blocking(move || {
-        let target = PathBuf::from(path);
-        let db = open_db(&app)?;
-        let rows_written = export_contacts_to_path_with_options(
-            &db,
-            &filters,
-            &target,
-            include_untrusted_classifications,
-        )?;
-        Ok(ExportReport {
-            path: target.display().to_string(),
-            rows_written,
-        })
-    })
-    .await
-}
-
 #[tauri::command]
 pub(crate) async fn export_contact_emails_csv(
     app: tauri::AppHandle,
@@ -1593,45 +1488,6 @@ pub(crate) async fn export_contact_emails_csv(
     })
     .await
 }
-
-pub(crate) fn export_blacklist_to_path(
-    db: &Connection,
-    query: &str,
-    target: &std::path::Path,
-) -> Result<usize, String> {
-    publish_export(target, |output| {
-        output
-            .write_all(b"\xEF\xBB\xBF")
-            .map_err(|e| e.to_string())?;
-        let mut csv = csv::WriterBuilder::new()
-            .delimiter(b';')
-            .from_writer(output);
-        csv.write_record(["email", "file_origine", "data_importazione"])
-            .map_err(|e| e.to_string())?;
-        let pattern = format!("%{}%", query.trim());
-        let mut stmt = db
-            .prepare(
-                "SELECT normalized_email,source_file,imported_at FROM blacklist
-                 WHERE normalized_email LIKE ?1 COLLATE NOCASE OR source_file LIKE ?1 COLLATE NOCASE
-                 ORDER BY lower(normalized_email),normalized_email",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query(params![pattern]).map_err(|e| e.to_string())?;
-        let mut count = 0;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            csv.write_record([
-                row.get::<_, String>(0).map_err(|e| e.to_string())?,
-                spreadsheet_safe(row.get::<_, String>(1).map_err(|e| e.to_string())?),
-                spreadsheet_safe(row.get::<_, String>(2).map_err(|e| e.to_string())?),
-            ])
-            .map_err(|e| e.to_string())?;
-            count += 1;
-        }
-        csv.flush().map_err(|e| e.to_string())?;
-        Ok(count)
-    })
-}
-
 pub(crate) fn export_blacklist_emails_to_path(
     db: &Connection,
     query: &str,
@@ -1660,25 +1516,6 @@ pub(crate) fn export_blacklist_emails_to_path(
         Ok(count)
     })
 }
-
-#[tauri::command]
-pub(crate) async fn export_blacklist_csv(
-    app: tauri::AppHandle,
-    query: Option<String>,
-    path: String,
-) -> Result<ExportReport, String> {
-    crate::database::blocking(move || {
-        let target = PathBuf::from(path);
-        let db = open_db(&app)?;
-        let rows_written = export_blacklist_to_path(&db, &query.unwrap_or_default(), &target)?;
-        Ok(ExportReport {
-            path: target.display().to_string(),
-            rows_written,
-        })
-    })
-    .await
-}
-
 #[tauri::command]
 pub(crate) async fn export_blacklist_emails_csv(
     app: tauri::AppHandle,
@@ -1749,12 +1586,6 @@ pub(crate) async fn refresh_dashboard(
     .await
     .map_err(|error| format!("Aggiornamento dashboard interrotto: {error}"))?
 }
-
-#[tauri::command]
-pub(crate) async fn delete_contact(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    crate::database::blocking(move || delete_contact_by_id(&*open_db(&app)?, &id).map(|_| ())).await
-}
-
 pub(crate) fn delete_contact_by_id(db: &Connection, id: &str) -> Result<bool, String> {
     let delete_start = std::time::Instant::now();
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -1797,168 +1628,4 @@ pub(crate) fn delete_contact_by_id(db: &Connection, id: &str) -> Result<bool, St
         delete_start.elapsed().as_secs_f64() * 1000.0
     );
     Ok(deleted == 1)
-}
-
-#[tauri::command]
-pub(crate) async fn delete_all_invalid(app: tauri::AppHandle) -> Result<usize, String> {
-    crate::database::blocking(move || {
-        let delete_start = std::time::Instant::now();
-        let mut db = open_db(&app)?;
-        let tx = db.transaction().map_err(|error| error.to_string())?;
-
-        let ids = {
-            let mut statement = tx
-                .prepare(
-                    "SELECT id FROM contacts c
-                 WHERE c.status IN ('invalid_syntax','domain_missing_mx','blacklisted')
-                   AND EXISTS (SELECT 1 FROM email_candidates ec WHERE ec.contact_id=c.id)",
-                )
-                .map_err(|error| error.to_string())?;
-
-            statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|error| error.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?
-        };
-        let now = chrono::Utc::now().to_rfc3339();
-        let mut total_quarantined = 0usize;
-        for contact_id in &ids {
-            let candidate_ids = {
-                let mut statement = tx
-                    .prepare("SELECT id FROM email_candidates WHERE contact_id=?1")
-                    .map_err(|error| error.to_string())?;
-
-                statement
-                    .query_map(params![contact_id], |row| row.get::<_, String>(0))
-                    .map_err(|error| error.to_string())?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| error.to_string())?
-            };
-            total_quarantined += candidate_ids.len();
-            for candidate_id in candidate_ids {
-                tx.execute(
-                    "UPDATE candidate_dispositions SET is_current=0
-                 WHERE candidate_id=?1 AND is_current=1",
-                    params![candidate_id],
-                )
-                .map_err(|error| error.to_string())?;
-                tx.execute(
-                    "INSERT INTO candidate_dispositions(
-                    id,candidate_id,disposition,reason_code,is_current,created_at
-                 ) VALUES (?1,?2,'quarantined','legacy_invalid_cleanup',1,?3)",
-                    params![new_contact_id(), candidate_id, now],
-                )
-                .map_err(|error| error.to_string())?;
-            }
-            tx.execute(
-                "UPDATE email_candidates
-             SET contact_id=NULL,status='quarantined',candidate_status='quarantined',
-                 current_disposition='quarantined',outreach_eligible=0,
-                 disposition_reason='legacy_invalid_cleanup'
-             WHERE contact_id=?1",
-                params![contact_id],
-            )
-            .map_err(|error| error.to_string())?;
-            tx.execute("DELETE FROM contacts WHERE id=?1", params![contact_id])
-                .map_err(|error| error.to_string())?;
-        }
-        tx.commit().map_err(|error| error.to_string())?;
-        let deleted = ids.len();
-        println!(
-            "[delete][invalid_contacts] deleted_contacts={} candidate_records_quarantined={} duration_ms={:.2}",
-            deleted,
-            total_quarantined,
-            delete_start.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok(deleted)
-    })
-    .await
-}
-
-#[tauri::command]
-pub(crate) async fn clear_database(app: tauri::AppHandle) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || clear_database_inner(&app))
-        .await
-        .map_err(|error| format!("Pulizia database interrotta: {error}"))?
-}
-
-pub(crate) fn clear_database_inner(app: &tauri::AppHandle) -> Result<usize, String> {
-    let mut db = open_db(app)?;
-    clear_database_connection(&mut db)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn clear_database_connection(db: &mut Connection) -> Result<usize, String> {
-    let clear_start = std::time::Instant::now();
-    println!("[delete][database:start] purging all contact and import tables...");
-
-    db.pragma_update(None, "foreign_keys", false)
-        .map_err(|err| err.to_string())?;
-    let clear_result = (|| {
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| err.to_string())?;
-        let deleted = tx
-            .query_row("SELECT COUNT(*) FROM contacts", [], |row| {
-                Ok(row.get::<_, i64>(0)? as usize)
-            })
-            .unwrap_or(0);
-        tx.execute_batch(
-            "DELETE FROM quality_score_components;
-             DELETE FROM quality_score_snapshots;
-             DELETE FROM candidate_dispositions;
-             DELETE FROM classification_claims;
-             DELETE FROM entity_contact_points;
-             DELETE FROM verification_events;
-             DELETE FROM email_candidates;
-             DELETE FROM source_rows;
-             DELETE FROM ai_field_changes;
-             DELETE FROM ai_run_batches;
-             DELETE FROM ai_run_retries;
-             DELETE FROM ai_run_candidates;
-             DELETE FROM classification_follow_up_queue;
-             DELETE FROM classification_system_changes;
-             DELETE FROM deterministic_recheck_queue;
-             DELETE FROM deterministic_rule_attributions;
-             DELETE FROM taxonomy_change_candidate_contacts;
-             UPDATE taxonomy_change_candidates SET origin_contact_id=NULL,origin_run_id=NULL;
-             DELETE FROM ai_run_artifacts;
-             DELETE FROM ai_applied_provenance;
-             DELETE FROM classification_reviews;
-             DELETE FROM contact_sources;
-             DELETE FROM ai_classification_runs;
-             DELETE FROM imports;
-             DELETE FROM contacts;
-             DELETE FROM organizations;
-             DELETE FROM import_attempts;
-             DELETE FROM domain_verification_cache;
-             DROP TABLE IF EXISTS email_recipient_list_items;
-             DROP TABLE IF EXISTS email_recipient_lists;
-             DELETE FROM suppressions WHERE reason<>'blacklist';",
-        )
-        .map_err(|err| err.to_string())?;
-        let violations: i64 = tx
-            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
-                row.get(0)
-            })
-            .map_err(|err| err.to_string())?;
-        if violations != 0 {
-            return Err(format!(
-                "Pulizia database non valida: {violations} riferimenti orfani"
-            ));
-        }
-        tx.commit().map_err(|err| err.to_string())?;
-        Ok::<usize, String>(deleted)
-    })();
-    db.pragma_update(None, "foreign_keys", true)
-        .map_err(|err| err.to_string())?;
-    let deleted = clear_result?;
-    let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-    println!(
-        "[delete][database:complete] contacts_cleared={} wal_checkpoint=passive duration_ms={:.2}",
-        deleted,
-        clear_start.elapsed().as_secs_f64() * 1000.0
-    );
-    Ok(deleted)
 }

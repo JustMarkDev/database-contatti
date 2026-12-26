@@ -785,10 +785,8 @@ pub(crate) fn seed_lists(db: &Connection) -> Result<Vec<SeedListView>, String> {
                     COUNT(DISTINCT CASE WHEN s.status='verifica' THEN s.id END),
                     COALESCE(MAX(s.priority),0),
                     MAX(s.category), COUNT(DISTINCT s.category),
-                    COUNT(DISTINCT coalesce(s.category,'')),
                     SUM(CASE WHEN s.category IS NULL THEN 1 ELSE 0 END),
                     MAX(s.subcategory), COUNT(DISTINCT s.subcategory),
-                    COUNT(DISTINCT coalesce(s.subcategory,'')),
                     SUM(CASE WHEN s.subcategory IS NULL THEN 1 ELSE 0 END)
              FROM search_seed_origins o
              JOIN search_seeds s ON s.id=o.seed_id
@@ -801,13 +799,13 @@ pub(crate) fn seed_lists(db: &Connection) -> Result<Vec<SeedListView>, String> {
         .query_map([], |row| {
             let category_max: Option<String> = row.get(8)?;
             let category_distinct: i64 = row.get(9)?;
-            let category_nullable: i64 = row.get(11)?;
+            let category_nullable: i64 = row.get(10)?;
             let category = (category_distinct == 1 && category_nullable == 0)
                 .then_some(category_max)
                 .flatten();
-            let subcategory_max: Option<String> = row.get(12)?;
-            let subcategory_distinct: i64 = row.get(13)?;
-            let subcategory_nullable: i64 = row.get(15)?;
+            let subcategory_max: Option<String> = row.get(11)?;
+            let subcategory_distinct: i64 = row.get(12)?;
+            let subcategory_nullable: i64 = row.get(13)?;
             let subcategory = (subcategory_distinct == 1 && subcategory_nullable == 0)
                 .then_some(subcategory_max)
                 .flatten();
@@ -1066,189 +1064,6 @@ pub(crate) fn source_statuses_for(db: &Connection) -> Result<Vec<SourceStatus>, 
 #[tauri::command]
 pub(crate) async fn source_statuses(app: tauri::AppHandle) -> Result<Vec<SourceStatus>, String> {
     crate::database::blocking(move || source_statuses_for(&*open_db(&app)?)).await
-}
-
-#[derive(Debug, Serialize, PartialEq)]
-pub(crate) struct CoverageRow {
-    pub(crate) category: String,
-    pub(crate) subcategory: Option<String>,
-    pub(crate) contacts: i64,
-    pub(crate) without_region: i64,
-    pub(crate) sites: i64,
-    pub(crate) pending: i64,
-    pub(crate) catalog_lists: i64,
-    pub(crate) seed_lists: i64,
-    pub(crate) taxonomy_valid: bool,
-    pub(crate) generic: bool,
-}
-
-fn coverage_key(
-    rows: &BTreeMap<(String, Option<String>), CoverageRow>,
-    category: String,
-    subcategory: Option<String>,
-) -> (String, Option<String>) {
-    let key = (category, subcategory);
-    if rows.get(&key).is_some_and(|row| row.taxonomy_valid) {
-        return key;
-    }
-    let (category, subcategory) =
-        crate::taxonomy::canonical_taxonomy_pair(&key.0, key.1.as_deref());
-    let canonical = (category.to_owned(), Some(subcategory.to_owned()));
-    if rows.contains_key(&canonical) {
-        canonical
-    } else {
-        key
-    }
-}
-
-pub(crate) fn coverage_report_for(db: &Connection) -> Result<Vec<CoverageRow>, String> {
-    let mut rows: BTreeMap<(String, Option<String>), CoverageRow> = BTreeMap::new();
-    let mut statement = db
-        .prepare(
-            "SELECT c.name, s.name
-             FROM subcategories s JOIN categories c ON c.id=s.category_id
-             WHERE s.active=1",
-        )
-        .map_err(|error| error.to_string())?;
-    for row in statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|error| error.to_string())?
-    {
-        let (category, subcategory) = row.map_err(|error| error.to_string())?;
-        rows.insert(
-            (category.clone(), Some(subcategory.clone())),
-            CoverageRow {
-                category,
-                subcategory: Some(subcategory),
-                contacts: 0,
-                without_region: 0,
-                sites: 0,
-                pending: 0,
-                catalog_lists: 0,
-                seed_lists: 0,
-                taxonomy_valid: true,
-                generic: false,
-            },
-        );
-    }
-    drop(statement);
-
-    let mut statement = db
-        .prepare(
-            "SELECT category, subcategory, COUNT(*),
-                    SUM(CASE WHEN regione IS NULL OR trim(regione)='' THEN 1 ELSE 0 END)
-             FROM contacts WHERE category IS NOT NULL GROUP BY category, subcategory",
-        )
-        .map_err(|error| error.to_string())?;
-    for row in statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(|error| error.to_string())?
-    {
-        let (category, subcategory, contacts, without_region) =
-            row.map_err(|error| error.to_string())?;
-        let (category, subcategory) = coverage_key(&rows, category, subcategory);
-        let row = rows
-            .entry((category.clone(), subcategory.clone()))
-            .or_insert_with(|| CoverageRow {
-                category,
-                subcategory,
-                contacts: 0,
-                without_region: 0,
-                sites: 0,
-                pending: 0,
-                catalog_lists: 0,
-                seed_lists: 0,
-                taxonomy_valid: false,
-                generic: false,
-            });
-        row.contacts += contacts;
-        row.without_region += without_region;
-    }
-    drop(statement);
-
-    let mut statement = db
-        .prepare(
-            "SELECT s.category, s.subcategory, COUNT(DISTINCT s.host),
-                    COUNT(DISTINCT CASE WHEN s.status='pending' THEN s.host END),
-                    COUNT(DISTINCT o.list_name)
-             FROM search_seeds s LEFT JOIN search_seed_origins o ON o.seed_id=s.id
-             WHERE s.category IS NOT NULL GROUP BY s.category, s.subcategory",
-        )
-        .map_err(|error| error.to_string())?;
-    for row in statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })
-        .map_err(|error| error.to_string())?
-    {
-        let (category, subcategory, sites, pending, seed_lists) =
-            row.map_err(|error| error.to_string())?;
-        let (category, subcategory) = coverage_key(&rows, category, subcategory);
-        let row = rows
-            .entry((category.clone(), subcategory.clone()))
-            .or_insert_with(|| CoverageRow {
-                category,
-                subcategory,
-                contacts: 0,
-                without_region: 0,
-                sites: 0,
-                pending: 0,
-                catalog_lists: 0,
-                seed_lists: 0,
-                taxonomy_valid: false,
-                generic: false,
-            });
-        row.sites += sites;
-        row.pending += pending;
-        row.seed_lists += seed_lists;
-    }
-    drop(statement);
-
-    for entry in DIRECTORIES {
-        for (category, subcategory) in entry.covered_pairs() {
-            let key = (category.to_owned(), Some(subcategory.to_owned()));
-            if let Some(row) = rows.get_mut(&key) {
-                row.catalog_lists += 1;
-            }
-        }
-    }
-    for row in rows.values_mut() {
-        row.generic = row
-            .subcategory
-            .as_deref()
-            .is_some_and(crate::taxonomy::is_generic_subcategory);
-    }
-
-    let mut result: Vec<CoverageRow> = rows.into_values().collect();
-    result.sort_by(|left, right| {
-        right
-            .contacts
-            .cmp(&left.contacts)
-            .then_with(|| right.sites.cmp(&left.sites))
-            .then_with(|| left.category.cmp(&right.category))
-            .then_with(|| left.subcategory.cmp(&right.subcategory))
-    });
-    Ok(result)
-}
-
-#[tauri::command]
-pub(crate) async fn coverage_report(app: tauri::AppHandle) -> Result<Vec<CoverageRow>, String> {
-    crate::database::blocking(move || coverage_report_for(&*open_db(&app)?)).await
 }
 
 #[tauri::command]
@@ -1546,7 +1361,7 @@ fn pending_seeds(
     let mut hosts = std::collections::HashSet::new();
     Ok(rows
         .into_iter()
-        .filter(|(host, _)| host.as_ref().is_some_and(|host| hosts.insert(host.clone())))
+        .filter(|(host, _)| host.as_ref().is_none_or(|host| hosts.insert(host.clone())))
         .map(|(_, seed)| seed)
         .take(limit)
         .collect())
@@ -1722,9 +1537,7 @@ pub(crate) fn assign_to_seeds(
         if best == 0 || scores.iter().filter(|score| **score == best).count() > 1 {
             continue;
         }
-        let Some(index) = scores.iter().position(|score| *score == best) else {
-            continue;
-        };
+        let index = scores.iter().position(|score| *score == best).unwrap();
         let (seed, context) = (&siblings[index], &mut lead.context);
         context.organization = seed.name.clone().or(context.organization.take());
         if seed.context.category.is_some() {
@@ -1746,7 +1559,10 @@ pub(crate) fn assign_to_seeds(
     }
 }
 
-async fn host_seeds(app: &tauri::AppHandle, hosts: Vec<String>) -> BTreeMap<String, Vec<SeedRow>> {
+async fn host_seeds(
+    app: &tauri::AppHandle,
+    hosts: Vec<String>,
+) -> Result<BTreeMap<String, Vec<SeedRow>>, String> {
     let app = app.clone();
     crate::database::blocking(move || {
         let db = open_db(&app)?;
@@ -1788,23 +1604,27 @@ async fn host_seeds(app: &tauri::AppHandle, hosts: Vec<String>) -> BTreeMap<Stri
         Ok(found)
     })
     .await
-    .unwrap_or_default()
 }
 
-async fn known_keys(app: &tauri::AppHandle, keys: Vec<String>) -> HashSet<String> {
+async fn known_keys(app: &tauri::AppHandle, keys: Vec<String>) -> Result<HashSet<String>, String> {
     let app = app.clone();
     crate::database::blocking(move || {
         let db = open_db(&app)?;
         let mut statement = db
             .prepare("SELECT 1 FROM contacts WHERE email_comparison_key=?1 LIMIT 1")
             .map_err(|error| error.to_string())?;
-        Ok(keys
-            .into_iter()
-            .filter(|key| statement.exists(params![key]).unwrap_or(false))
-            .collect())
+        let mut found = HashSet::new();
+        for key in keys {
+            if statement
+                .exists(params![key])
+                .map_err(|error| error.to_string())?
+            {
+                found.insert(key);
+            }
+        }
+        Ok(found)
     })
     .await
-    .unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2048,7 +1868,7 @@ pub(crate) async fn crawl_urls(
     .await?;
 
     let siblings = if job.directory.is_none() {
-        host_seeds(&app, hosts.keys().cloned().collect()).await
+        host_seeds(&app, hosts.keys().cloned().collect()).await?
     } else {
         BTreeMap::new()
     };
@@ -2102,14 +1922,14 @@ pub(crate) async fn crawl_urls(
                     || settings.context.stop_reason().is_some()
                     || ai.limit_message().is_some()
                 {
-                    return (
+                    return Ok::<_, String>((
                         host,
                         HostCrawl::default(),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
                         true,
-                    );
+                    ));
                 }
                 let crawl = crawl_host(
                     settings,
@@ -2120,7 +1940,7 @@ pub(crate) async fn crawl_urls(
                 .await;
                 let site = crawl.site_host.clone().unwrap_or_else(|| host.clone());
                 let keys: Vec<String> = collect_leads(&crawl.pages, now).0.into_keys().collect();
-                let known = known_keys(app, keys).await;
+                let known = known_keys(app, keys).await?;
                 let shared = siblings.get(&host).map_or(&[][..], Vec::as_slice);
                 let (leads, outbound, errors) = host_leads(
                     &crawl,
@@ -2134,7 +1954,7 @@ pub(crate) async fn crawl_urls(
                     shared,
                 )
                 .await;
-                (host, crawl, leads, outbound, errors, false)
+                Ok((host, crawl, leads, outbound, errors, false))
             }
         })
         .buffer_unordered(concurrency + crate::lead_ai::MODEL_CONCURRENCY);
@@ -2145,7 +1965,8 @@ pub(crate) async fn crawl_urls(
     let mut lead_total = 0i64;
     let mut errors: Vec<String> = Vec::new();
     let mut linked_sites: Vec<SeedRow> = Vec::new();
-    while let Some((host, crawl, leads, outbound, host_errors, skipped)) = stream.next().await {
+    while let Some(item) = stream.next().await {
+        let (host, crawl, leads, outbound, host_errors, skipped) = item?;
         done += 1;
         if skipped {
             continue;
@@ -2275,15 +2096,9 @@ pub(crate) async fn crawl_urls(
     };
     let run_credits = context.credits_used();
     close_context(&app, &context, Some(&run_id)).await?;
-    let finished_source = cursor_source
-        .clone()
-        .filter(|_| halted.is_none() && !cancelled);
     crate::database::blocking(move || {
         let db = open_db(&finish_app)?;
         finish_run(&db, &finish_run_id, status, page_count, pdf_found, &errors)?;
-        if let Some(source_id) = finished_source.as_deref() {
-            crate::contextdev_monitors::clear_pending(&db, source_id)?;
-        }
         db.execute(
             "UPDATE search_runs SET credits_used=?2 WHERE id=?1",
             params![finish_run_id, run_credits as i64],
@@ -2311,7 +2126,7 @@ pub(crate) async fn crawl_urls(
             "Ricerca fermata: {reason}. I lead trovati finora sono salvati; i siti non letti restano da leggere."
         ));
     }
-    let new_count = run_new_count(&app, &run_id).await;
+    let new_count = run_new_count(&app, &run_id).await?;
     Ok(SearchRunSummary {
         run_id,
         lead_count: lead_total,
@@ -2320,13 +2135,6 @@ pub(crate) async fn crawl_urls(
         pdf_found,
         errors: ai_stop.into_iter().collect(),
     })
-}
-
-#[tauri::command]
-pub(crate) async fn list_lead_taxonomy(
-    app: tauri::AppHandle,
-) -> Result<crate::lead_ai::Taxonomy, String> {
-    crate::database::blocking(move || crate::lead_ai::load_taxonomy(&*open_db(&app)?)).await
 }
 
 #[tauri::command]
@@ -2359,30 +2167,6 @@ pub(crate) async fn plan_lead_request(
         .await
 }
 
-pub(crate) fn reset_directory_cursor(db: &Connection, source_id: &str) -> Result<usize, String> {
-    db.execute(
-        "DELETE FROM directory_crawl_state WHERE source_id=?1",
-        params![source_id],
-    )
-    .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-pub(crate) async fn reset_directory_cursors(
-    app: tauri::AppHandle,
-    source_ids: Vec<String>,
-) -> Result<usize, String> {
-    crate::database::blocking(move || {
-        let db = open_db(&app)?;
-        let mut removed = 0usize;
-        for source_id in source_ids {
-            removed += reset_directory_cursor(&db, &source_id)?;
-        }
-        Ok(removed)
-    })
-    .await
-}
-
 #[tauri::command]
 pub(crate) fn cancel_lead_crawl() {
     CANCEL.store(true, Ordering::SeqCst);
@@ -2394,30 +2178,6 @@ pub(crate) async fn list_seed_lists(app: tauri::AppHandle) -> Result<Vec<SeedLis
         let db = open_db(&app)?;
         prune_unreachable_seeds(&db)?;
         seed_lists(&db)
-    })
-    .await
-}
-
-#[tauri::command]
-pub(crate) async fn delete_seed_list(
-    app: tauri::AppHandle,
-    list_name: String,
-) -> Result<(), String> {
-    crate::database::blocking(move || {
-        let db = open_db(&app)?;
-        db.execute(
-            "DELETE FROM search_seed_origins WHERE list_name=?1",
-            params![list_name],
-        )
-        .map_err(|error| error.to_string())?;
-        db.execute(
-            "DELETE FROM search_seeds WHERE NOT EXISTS (
-                SELECT 1 FROM search_seed_origins o WHERE o.seed_id=search_seeds.id
-             )",
-            [],
-        )
-        .map_err(|error| error.to_string())?;
-        Ok(())
     })
     .await
 }
@@ -2482,43 +2242,6 @@ fn insert_contact_seed_lists(
     Ok(inserted)
 }
 
-#[tauri::command]
-pub(crate) async fn add_seed_urls(
-    app: tauri::AppHandle,
-    list_name: String,
-    urls: Vec<String>,
-    category: Option<String>,
-    subcategory: Option<String>,
-) -> Result<usize, String> {
-    let list_name = clean(Some(list_name)).unwrap_or_else(|| "Siti aggiunti".to_owned());
-    let context = LeadContext {
-        category: clean(category),
-        subcategory: clean(subcategory),
-        ..LeadContext::default()
-    };
-    let seeds: Vec<SeedRow> = urls
-        .iter()
-        .filter_map(|url| normalize_seed_url(url))
-        .map(|url| SeedRow {
-            url: Some(url),
-            name: None,
-            context: context.clone(),
-        })
-        .collect();
-    if seeds.is_empty() {
-        return Err("Nessun URL valido".to_owned());
-    }
-    crate::database::blocking(move || {
-        insert_seeds(
-            &*open_db(&app)?,
-            &list_name,
-            &seeds,
-            &chrono::Utc::now().to_rfc3339(),
-        )
-    })
-    .await
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct ExploreRequest {
@@ -2551,19 +2274,6 @@ impl Default for ExploreRequest {
     }
 }
 
-#[derive(Debug, Serialize, PartialEq)]
-pub(crate) struct ExploreEstimate {
-    pub(crate) sites: usize,
-    pub(crate) max_credits: u64,
-}
-
-pub(crate) fn estimate_sites(seeds: &[SeedRow], max_pages: i64) -> ExploreEstimate {
-    ExploreEstimate {
-        sites: seeds.len(),
-        max_credits: seeds.len() as u64 * (1 + max_pages.max(1) as u64),
-    }
-}
-
 fn explore_filter(
     request: &ExploreRequest,
 ) -> (
@@ -2578,32 +2288,6 @@ fn explore_filter(
         clean(request.subcategory.clone()),
         clean(request.regione.clone()),
     )
-}
-
-#[tauri::command]
-pub(crate) async fn estimate_explore(
-    app: tauri::AppHandle,
-    request: ExploreRequest,
-) -> Result<ExploreEstimate, String> {
-    let (list_name, category, subcategory, regione) = explore_filter(&request);
-    let limit = request.limit.clamp(1, MAX_EXPLORE_SITES);
-    let (max_pages, _) =
-        crate::discovery::clamp_run_limits(Some(request.max_pages), Some(request.max_pdfs));
-    crate::database::blocking(move || {
-        let seeds = pending_seeds(
-            &*open_db(&app)?,
-            SeedFilter {
-                list_name: list_name.as_deref(),
-                category: category.as_deref(),
-                subcategory: subcategory.as_deref(),
-                regione: regione.as_deref(),
-            },
-            limit,
-            &chrono::Utc::now().to_rfc3339(),
-        )?;
-        Ok(estimate_sites(&seeds, max_pages))
-    })
-    .await
 }
 
 #[tauri::command]
@@ -2774,36 +2458,7 @@ async fn import_directory_csv(
     if leads.is_empty() {
         return Err("L'elenco non contiene indirizzi email validi".to_owned());
     }
-    let label = format!("Elenco: {}", source.name);
-    let source_id = source.id.to_owned();
-    let app_for_count = app.clone();
-    let (run_id, inserted) = crate::database::blocking(move || {
-        let db = open_db(&app)?;
-        let run_id = create_run(
-            &db,
-            &RunRecord {
-                kind: "directory",
-                query_text: &label,
-                source_id: Some(&source_id),
-                seed_count: 1,
-                now: &now,
-            },
-            "running",
-        )?;
-        let inserted = append_leads(&db, &run_id, leads)?;
-        finish_run(&db, &run_id, "completed", 1, 0, &[])?;
-        Ok((run_id, inserted))
-    })
-    .await?;
-    let new_count = run_new_count(&app_for_count, &run_id).await;
-    Ok(SearchRunSummary {
-        run_id,
-        lead_count: inserted as i64,
-        new_count,
-        page_count: 1,
-        pdf_found: 0,
-        errors: Vec::new(),
-    })
+    record_directory_import(&app, source, &now, leads).await
 }
 
 async fn import_directory_dataset(
@@ -2814,29 +2469,51 @@ async fn import_directory_dataset(
 ) -> Result<SearchRunSummary, String> {
     let _guard = start_job()?;
     let download_url = if dataset.file_prefix().is_some() {
-        let listing = fetch_directory_bytes(data_url, MAX_DIRECTORY_CSV_BYTES).await?;
+        let listing = fetch_directory_bytes(data_url, MAX_DIRECTORY_CSV_BYTES, 300).await?;
         let (html, _) = crate::parsing::decode_text(&listing);
         crate::public_datasets::latest_file_url(dataset, &html)
             .ok_or_else(|| "Non trovo il file più recente dell'elenco".to_owned())?
     } else {
         data_url.to_owned()
     };
-    let bytes =
-        fetch_directory_bytes(&download_url, crate::public_datasets::MAX_DATASET_BYTES).await?;
+    let bytes = fetch_directory_bytes(
+        &download_url,
+        crate::public_datasets::MAX_DATASET_BYTES,
+        300,
+    )
+    .await?;
     let now = chrono::Utc::now().to_rfc3339();
-    let label = format!("Elenco: {}", source.name);
-    let source_id = source.id.to_owned();
-    let app_for_count = app.clone();
-    let (run_id, inserted) = crate::database::blocking(move || {
-        let db = open_db(&app)?;
+    let app_for_leads = app.clone();
+    let now_for_leads = now.clone();
+    let download_url_for_leads = download_url.clone();
+    let leads = crate::database::blocking(move || {
+        let db = open_db(&app_for_leads)?;
         let geography = Geography::load(&db)?;
-        let leads = crate::public_datasets::leads_from_dataset(
+        crate::public_datasets::leads_from_dataset(
             dataset,
             &bytes,
-            &download_url,
+            &download_url_for_leads,
             &geography,
-            &now,
-        )?;
+            &now_for_leads,
+        )
+    })
+    .await?;
+    record_directory_import(&app, source, &now, leads).await
+}
+
+async fn record_directory_import(
+    app: &tauri::AppHandle,
+    source: &LeadDirectory,
+    now: &str,
+    leads: Vec<LeadAccumulator>,
+) -> Result<SearchRunSummary, String> {
+    let label = format!("Elenco: {}", source.name);
+    let source_id = source.id.to_owned();
+    let now = now.to_owned();
+    let app_handle = app.clone();
+    let app_for_count = app.clone();
+    let (run_id, inserted) = crate::database::blocking(move || {
+        let db = open_db(&app_handle)?;
         let run_id = create_run(
             &db,
             &RunRecord {
@@ -2853,7 +2530,7 @@ async fn import_directory_dataset(
         Ok((run_id, inserted))
     })
     .await?;
-    let new_count = run_new_count(&app_for_count, &run_id).await;
+    let new_count = run_new_count(&app_for_count, &run_id).await?;
     Ok(SearchRunSummary {
         run_id,
         lead_count: inserted as i64,
@@ -2864,11 +2541,10 @@ async fn import_directory_dataset(
     })
 }
 
-async fn run_new_count(app: &tauri::AppHandle, run_id: &str) -> i64 {
+async fn run_new_count(app: &tauri::AppHandle, run_id: &str) -> Result<i64, String> {
     let (app, run_id) = (app.clone(), run_id.to_owned());
     crate::database::blocking(move || crate::discovery::new_lead_count(&*open_db(&app)?, &run_id))
         .await
-        .unwrap_or(0)
 }
 
 fn directory_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -2898,8 +2574,12 @@ fn directory_error(error: reqwest::Error) -> String {
     }
 }
 
-async fn fetch_directory_bytes(url: &str, limit: usize) -> Result<Vec<u8>, String> {
-    let client = directory_client(300)?;
+async fn fetch_directory_bytes(
+    url: &str,
+    limit: usize,
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    let client = directory_client(timeout_secs)?;
     let response = client.get(url).send().await.map_err(directory_error)?;
     if !response.status().is_success() {
         return Err(format!(
@@ -2921,26 +2601,8 @@ async fn fetch_directory_bytes(url: &str, limit: usize) -> Result<Vec<u8>, Strin
 }
 
 async fn fetch_directory_csv(url: &str) -> Result<String, String> {
-    let client = directory_client(60)?;
-    let response = client.get(url).send().await.map_err(directory_error)?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Elenco non raggiungibile: HTTP {}",
-            response.status()
-        ));
-    }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_DIRECTORY_CSV_BYTES as u64)
-    {
-        return Err("Elenco troppo grande".to_owned());
-    }
-    let bytes = response.bytes().await.map_err(directory_error)?;
-    if bytes.len() > MAX_DIRECTORY_CSV_BYTES {
-        return Err("Elenco troppo grande".to_owned());
-    }
-    let (text, _warning) = crate::parsing::decode_text(&bytes);
-    Ok(text)
+    let bytes = fetch_directory_bytes(url, MAX_DIRECTORY_CSV_BYTES, 60).await?;
+    Ok(crate::parsing::decode_text(&bytes).0)
 }
 
 fn directory_leads_from_csv(
@@ -2952,12 +2614,7 @@ fn directory_leads_from_csv(
     now: &str,
 ) -> Result<Vec<LeadAccumulator>, String> {
     const PLACEHOLDERS: [&str; 4] = ["no@avis.it", "no@mail.it", "no@email.it", "no.avis.it"];
-    let first_line = text.lines().next().unwrap_or("");
-    let delimiter = if first_line.matches(';').count() > first_line.matches(',').count() {
-        b';'
-    } else {
-        b','
-    };
+    let delimiter = crate::parsing::detect_delimiter(text, b',');
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .flexible(true)
@@ -3264,85 +2921,6 @@ mod tests {
         assert_eq!(cai.archive, 1);
         assert_eq!(cai.visited_pages, 2);
         assert_eq!(cai.completed_at.as_deref(), Some(now));
-    }
-
-    #[test]
-    fn coverage_report_folds_mismatched_pairs_and_flags_generic_rows() {
-        let db = crate::test_support::migrated_db();
-        for (id, category, subcategory) in [
-            ("c1", "Istruzione", Some("Biblioteca")),
-            ("c2", "Istruzione", None),
-        ] {
-            db.execute(
-                "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,
-                    validation_notes,source_file,category,subcategory,contact_kind,paese,
-                    classification_method,classification_confidence,classification_evidence,
-                    needs_review,regione)
-                 VALUES(?1,?1||'@example.test',?1,'example.test','test','valid','[]','x',
-                    ?2,?3,'non_determinato','Italia','discovery',0,'[]',0,'Lombardia')",
-                params![id, category, subcategory],
-            )
-            .unwrap();
-        }
-        let rows = coverage_report_for(&db).unwrap();
-        assert!(rows.iter().all(|row| row.taxonomy_valid));
-        let find = |category: &str, subcategory: &str| {
-            rows.iter()
-                .find(|row| {
-                    row.category == category && row.subcategory.as_deref() == Some(subcategory)
-                })
-                .unwrap()
-        };
-        assert_eq!(find("Cultura", "Biblioteca").contacts, 1);
-        assert!(find("Cultura", "Biblioteca").catalog_lists >= 1);
-        assert_eq!(find("Istruzione", "Altro ente formativo").contacts, 1);
-        assert!(find("Istruzione", "Altro ente formativo").generic);
-        assert!(!find("Istruzione", "Primaria").generic);
-        assert!(find("Istruzione", "Primaria").catalog_lists >= 2);
-        assert!(find("Pubblica amministrazione", "Comune").catalog_lists >= 1);
-    }
-
-    #[test]
-    fn coverage_report_counts_contacts_sites_and_catalog() {
-        let db = crate::test_support::migrated_db();
-        let now = "2026-10-01T00:00:00Z";
-        db.execute(
-            "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,
-                validation_notes,source_file,category,subcategory,contact_kind,paese,
-                classification_method,classification_confidence,classification_evidence,
-                needs_review,regione)
-             VALUES('c1','x@example.test','x','example.test','test','valid','[]','x',
-                'Associazioni','CAI','non_determinato','Italia','source',1,'[]',0,'Lombardia')",
-            [],
-        )
-        .unwrap();
-        insert_seeds(
-            &db,
-            "Base: CAI",
-            &[SeedRow {
-                url: Some("https://www.cai.test/".to_owned()),
-                name: None,
-                context: LeadContext {
-                    category: Some("Associazioni".to_owned()),
-                    subcategory: Some("CAI".to_owned()),
-                    ..LeadContext::default()
-                },
-            }],
-            now,
-        )
-        .unwrap();
-        let rows = coverage_report_for(&db).unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row.category == "Associazioni" && row.subcategory.as_deref() == Some("CAI"))
-            .unwrap();
-        assert_eq!(row.contacts, 1);
-        assert_eq!(row.without_region, 0);
-        assert_eq!(row.sites, 1);
-        assert_eq!(row.pending, 1);
-        assert_eq!(row.catalog_lists, 1);
-        assert_eq!(row.seed_lists, 1);
-        assert!(row.taxonomy_valid);
     }
 
     use super::*;
@@ -3712,28 +3290,6 @@ mod tests {
     }
 
     #[test]
-    fn lead_crawl_coverage_ignores_sites_added_without_a_category() {
-        let db = crate::test_support::migrated_db();
-        let now = "2026-01-01T00:00:00+00:00";
-        let uncategorised = SeedRow {
-            url: Some("https://senza-categoria.example.test".to_owned()),
-            ..SeedRow::default()
-        };
-        insert_seeds(&db, "Siti aggiunti", &[uncategorised], now).unwrap();
-        let sites_without_category: i64 = db
-            .query_row(
-                "SELECT COUNT(*) FROM search_seeds WHERE category IS NULL",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(sites_without_category, 1);
-        let report = coverage_report_for(&db).unwrap();
-        assert!(report.iter().all(|row| row.sites == 0));
-        assert_eq!(seed_lists(&db).unwrap().len(), 1);
-    }
-
-    #[test]
     fn lead_crawl_reopens_crawled_hosts_only_when_the_page_limit_grows() {
         let db = crate::test_support::migrated_db();
         let now = "2026-01-01T00:00:00+00:00";
@@ -3769,31 +3325,6 @@ mod tests {
                 .len(),
             1
         );
-    }
-
-    #[test]
-    fn lead_crawl_estimate_counts_the_map_and_the_pages_but_not_local_pdfs() {
-        let seed = |category: &str| SeedRow {
-            url: Some("https://a.example.test".to_owned()),
-            context: LeadContext {
-                category: Some(category.to_owned()),
-                ..LeadContext::default()
-            },
-            ..SeedRow::default()
-        };
-        let seeds = [
-            seed("Istruzione"),
-            seed("Enti religiosi"),
-            seed("Associazioni"),
-        ];
-        assert_eq!(
-            estimate_sites(&seeds, 3),
-            ExploreEstimate {
-                sites: 3,
-                max_credits: 12
-            }
-        );
-        assert_eq!(estimate_sites(&[], 3).max_credits, 0);
     }
 
     #[test]

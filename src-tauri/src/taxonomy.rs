@@ -85,7 +85,7 @@ pub(crate) fn fallback_subcategory(category: &str) -> Option<&'static str> {
     match crate::gazetteer::norm(category).as_str() {
         "istruzione" => Some("Altro ente formativo"),
         "pubblica amministrazione" => Some("Altro ente pubblico"),
-        "sanita" | "sanità" => Some("Altro ente sanitario"),
+        "sanita" => Some("Altro ente sanitario"),
         "associazioni" => Some("Associazione generica"),
         "enti religiosi" => Some("Altro ente religioso"),
         "cultura" => Some("Altro ente culturale"),
@@ -473,9 +473,9 @@ pub(crate) fn approve_change_candidate(
 
     let (category, subcategory) = if level == "category" {
         tx.execute(
-            "INSERT OR IGNORE INTO categories(name,normalized_name,sort_order,active)
-             VALUES(?1,?2,?3,1)",
-            params![gap.proposed_display_name, key, next_sort],
+            "INSERT OR IGNORE INTO categories(name,sort_order,active)
+             VALUES(?1,?2,1)",
+            params![gap.proposed_display_name, next_sort],
         )
         .map_err(|error| error.to_string())?;
         let category_id: i64 = tx

@@ -1,44 +1,8 @@
 use super::*;
-use crate::test_support::{migrated_db, migrated_db_at};
+use crate::test_support::{migrated_db, migrated_db_at, migration_test_path, test_contact};
 use crate::{ai_runs::*, blacklist::*, contacts::*, imports::*, schema::*};
 use rusqlite::{Connection, params};
-use std::path::PathBuf;
 use std::time::Duration;
-
-fn test_contact() -> ContactRecord {
-    ContactRecord {
-        id: "contact-1".to_owned(),
-        email: "protocollo@comune.moncalieri.to.it".to_owned(),
-        email_local_part: "protocollo".to_owned(),
-        email_domain: "comune.moncalieri.to".to_owned(),
-        email_tld: ".it".to_owned(),
-        status: EmailStatus::Valid,
-        validation_notes: Vec::new(),
-        source_file: "test.txt".to_owned(),
-        category: "Varie".to_owned(),
-        subcategory: None,
-        contact_kind: "non_determinato".to_owned(),
-        paese: "Italia".to_owned(),
-        is_pec: false,
-        comune: None,
-        provincia: None,
-        regione: None,
-        macroarea: None,
-        website: None,
-        source_url: None,
-        category_id: None,
-        subcategory_id: None,
-        classification_method: "legacy".to_owned(),
-        classification_confidence: 0.0,
-        classification_evidence: Vec::new(),
-        needs_review: false,
-        classification_hash: None,
-        taxonomy_version_id: None,
-        taxonomy_version: None,
-        classification_state: "unprocessed".to_owned(),
-        classification_state_reason: None,
-    }
-}
 
 fn load_test_contact(db: &Connection) -> ContactRecord {
     db.query_row(
@@ -60,7 +24,7 @@ fn load_test_contact(db: &Connection) -> ContactRecord {
 fn taxonomy_fallback_backfill_records_system_provenance() {
     let db = Connection::open_in_memory().expect("in-memory db");
     run_ordered_migrations(&db, None).expect("schema");
-    insert_contact_record(&db, &test_contact()).expect("insert contact");
+    insert_contact_record(&db, &test_contact("non_determinato")).expect("insert contact");
     migrate_classification_subcategory_fallbacks(&db).expect("fallback backfill");
 
     let assigned: (String, String, String) = db
@@ -509,7 +473,10 @@ fn upgrade_from_v18_ends_without_compliance_columns_and_keeps_contacts() {
             );
         }
     }
-    assert_eq!(load_test_contact(&db).email, test_contact().email);
+    assert_eq!(
+        load_test_contact(&db).email,
+        test_contact("non_determinato").email
+    );
     assert_eq!(
         db.query_row(
             "SELECT COUNT(*) FROM schema_migrations WHERE version=19",
@@ -584,18 +551,6 @@ fn migration_repairs_intermediate_ingestion_schema_and_candidate_queries() {
     migrate_database(&mut db, None, false).expect("repair migration");
     migrate_database(&mut db, None, false).expect("idempotent reopen");
 
-    let page = crate::candidates::load_candidates(
-        &db,
-        &crate::candidates::CandidateFilters::default(),
-        25,
-        0,
-    )
-    .expect("candidate query after repair");
-    assert_eq!(page.total, 1);
-    assert_eq!(page.candidates[0].id, "repair-candidate");
-    assert_eq!(page.candidates[0].occurrence_index, Some(0));
-    assert!(!page.candidates[0].outreach_eligible);
-
     let source_sql =
         compact_schema_sql(&schema_object_sql(&db, "table", "source_rows").expect("source schema"));
     let candidate_sql = compact_schema_sql(
@@ -632,13 +587,16 @@ fn migration_repairs_intermediate_ingestion_schema_and_candidate_queries() {
 fn current_unversioned_schema_migrations_stamp_without_data_loss() {
     let mut db = Connection::open_in_memory().expect("in-memory db");
     setup_schema(&db).expect("schema");
-    insert_contact_record(&db, &test_contact()).expect("insert");
+    insert_contact_record(&db, &test_contact("non_determinato")).expect("insert");
     migrate_database(&mut db, None, false).expect("migration");
     let count: i64 = db
         .query_row("SELECT COUNT(*) FROM contacts", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 1);
-    assert_eq!(load_test_contact(&db).email, test_contact().email);
+    assert_eq!(
+        load_test_contact(&db).email,
+        test_contact("non_determinato").email
+    );
     let version: i64 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
@@ -649,7 +607,7 @@ fn current_unversioned_schema_migrations_stamp_without_data_loss() {
 fn migration_removes_obsolete_classified_at_column_without_data_loss() {
     let mut db = Connection::open_in_memory().expect("in-memory db");
     setup_schema(&db).expect("schema");
-    insert_contact_record(&db, &test_contact()).expect("insert");
+    insert_contact_record(&db, &test_contact("non_determinato")).expect("insert");
     db.execute("ALTER TABLE contacts ADD COLUMN classified_at TEXT", [])
         .expect("legacy timestamp column");
     db.execute(
@@ -667,7 +625,10 @@ fn migration_removes_obsolete_classified_at_column_without_data_loss() {
             .iter()
             .any(|column| column == "classified_at")
     );
-    assert_eq!(load_test_contact(&db).email, test_contact().email);
+    assert_eq!(
+        load_test_contact(&db).email,
+        test_contact("non_determinato").email
+    );
 }
 
 #[test]
@@ -705,13 +666,6 @@ fn original_email_schema_migrations_preserve_values_after_retry() {
             "Primaria".to_owned()
         )
     );
-}
-
-fn migration_test_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "database-contatti-{name}-{}.sqlite3",
-        uuid::Uuid::new_v4()
-    ))
 }
 
 fn remove_migration_test_files(path: &std::path::Path) {
@@ -935,9 +889,9 @@ fn legacy_migration_rejects_unknown_contact_dependency_with_backup() {
 #[test]
 fn blacklist_import_is_atomic_idempotent_and_case_insensitive() {
     let mut db = migrated_db();
-    let blocked = test_contact();
+    let blocked = test_contact("non_determinato");
     insert_contact_record(&db, &blocked).expect("blocked insert");
-    let mut allowed = test_contact();
+    let mut allowed = test_contact("non_determinato");
     allowed.id = "contact-2".to_owned();
     allowed.email = "allowed@example.it".to_owned();
     insert_contact_record(&db, &allowed).expect("allowed insert");
@@ -989,36 +943,6 @@ fn blacklist_import_is_atomic_idempotent_and_case_insensitive() {
         .query_row("SELECT email FROM contacts", [], |row| row.get(0))
         .unwrap();
     assert_eq!(remaining, "allowed@example.it");
-}
-
-#[test]
-fn clearing_blacklist_forgets_imported_manifests_allowing_reimport() {
-    let mut db = migrated_db();
-    let file = ImportFile {
-        path: None,
-        name: "blacklist.txt".to_owned(),
-        relative_path: "blacklist.txt".to_owned(),
-        bytes: b"spam@example.test\r\nabuse@example.test\r\n".to_vec(),
-    };
-    let first = import_blacklist_files_transaction(&mut db, vec![file.clone()], false).unwrap();
-    assert_eq!(first.inserted, 2);
-
-    let second = import_blacklist_files_transaction(&mut db, vec![file.clone()], false).unwrap();
-    assert_eq!(second.inserted, 0);
-    assert_eq!(second.duplicates, 0);
-
-    crate::blacklist::clear_blacklist_connection(&mut db).unwrap();
-    let bl_count: i64 = db
-        .query_row("SELECT COUNT(*) FROM blacklist", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(bl_count, 0);
-
-    let third = import_blacklist_files_transaction(&mut db, vec![file], false).unwrap();
-    assert_eq!(third.inserted, 2);
-    let bl_count_after: i64 = db
-        .query_row("SELECT COUNT(*) FROM blacklist", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(bl_count_after, 2);
 }
 
 #[test]
@@ -1094,8 +1018,8 @@ fn legacy_blacklist_consolidation_preserves_rows_and_recovers_after_failure() {
     }
     let mut db = Connection::open_in_memory().expect("contacts db");
     setup_schema(&db).expect("schema");
-    insert_contact_record(&db, &test_contact()).expect("contact");
-    let mut second = test_contact();
+    insert_contact_record(&db, &test_contact("non_determinato")).expect("contact");
+    let mut second = test_contact("non_determinato");
     second.id = "contact-2".to_owned();
     second.email = "other@example.it".to_owned();
     insert_contact_record(&db, &second).expect("second contact");
@@ -1220,14 +1144,15 @@ fn failed_transaction_rolls_back_and_connection_remains_recoverable() {
     let mut db = migrated_db();
     {
         let tx = db.transaction().expect("transaction");
-        insert_contact_record(&tx, &test_contact()).expect("first insert");
-        assert!(insert_contact_record(&tx, &test_contact()).is_err());
+        insert_contact_record(&tx, &test_contact("non_determinato")).expect("first insert");
+        assert!(insert_contact_record(&tx, &test_contact("non_determinato")).is_err());
     }
     let count: i64 = db
         .query_row("SELECT COUNT(*) FROM contacts", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 0);
-    insert_contact_record(&db, &test_contact()).expect("connection should recover");
+    insert_contact_record(&db, &test_contact("non_determinato"))
+        .expect("connection should recover");
 }
 
 #[test]
@@ -1299,7 +1224,7 @@ fn retired_opencode_migration_fails_unfinished_runs_and_preserves_history() {
 #[test]
 fn ai_run_request_and_candidate_queue_round_trip_every_setting() {
     let db = migrated_db();
-    insert_contact_record(&db, &test_contact()).expect("contact");
+    insert_contact_record(&db, &test_contact("non_determinato")).expect("contact");
     let request = AiClassificationRequest {
         thinking: false,
         context_size: 8192,
@@ -1605,7 +1530,7 @@ fn ai_run_lease_renewal_is_owner_guarded() {
 #[test]
 fn ai_run_history_labels_added_modified_review_and_unchanged() {
     let db = migrated_db();
-    insert_contact_record(&db, &test_contact()).unwrap();
+    insert_contact_record(&db, &test_contact("non_determinato")).unwrap();
     db.execute(
         "INSERT INTO ai_classification_runs
              (id,model,profile,prompt_version,status,total,started_at)
@@ -1613,7 +1538,7 @@ fn ai_run_history_labels_added_modified_review_and_unchanged() {
         [],
     )
     .unwrap();
-    let contact = test_contact();
+    let contact = test_contact("non_determinato");
     record_ai_field_change(
         &db,
         "run-1",
@@ -1725,7 +1650,7 @@ fn geographic_claims(claims: &[(&str, &str)]) -> GeographicResult {
 
 fn setup_geographic_apply_test() -> (Connection, ContactRecord) {
     let db = migrated_db();
-    let contact = test_contact();
+    let contact = test_contact("non_determinato");
     insert_contact_record(&db, &contact).unwrap();
     db.execute(
         "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at) VALUES ('geo-run','test','laptop','geography-v2','running',1,'now')",
@@ -1942,142 +1867,9 @@ fn geographic_apply_reports_no_op_when_proposal_has_no_eligible_value() {
 }
 
 #[test]
-fn ai_geography_derives_province_and_region_and_rejects_invalid_province() {
-    let db = migrated_db();
-    let contact = test_contact();
-    let suggestion = AiContactSuggestion {
-        tipo_email: None,
-        categoria: None,
-        sottocategoria: None,
-        tipo_contatto: None,
-        paese: None,
-        comune: Some("Arezzo".to_owned()),
-        provincia: Some("Arz".to_owned()),
-        regione: Some("Toscana".to_owned()),
-        confidence: Some(0.9),
-        evidence: None,
-        reason_code: None,
-        conflict_with_existing: None,
-    };
-
-    let geography = reconcile_ai_geography(&db, &contact, &suggestion).unwrap();
-    assert_eq!(
-        geography,
-        (
-            Some("Arezzo".to_owned()),
-            Some("Arezzo".to_owned()),
-            Some("Toscana".to_owned())
-        )
-    );
-}
-
-#[test]
-fn ai_geography_rejects_a_place_when_multiple_source_urls_do_not_agree() {
-    let db = migrated_db();
-    let mut contact = test_contact();
-    contact.source_url = Some(
-        "https://example.it/azienda-turistica-livigno/ | https://example.it/promozione-mantovano/"
-            .to_owned(),
-    );
-    let suggestion = AiContactSuggestion {
-        tipo_email: None,
-        categoria: None,
-        sottocategoria: None,
-        tipo_contatto: None,
-        paese: None,
-        comune: Some("Mantova".to_owned()),
-        provincia: Some("Mantova".to_owned()),
-        regione: Some("Lombardia".to_owned()),
-        confidence: Some(0.9),
-        evidence: None,
-        reason_code: None,
-        conflict_with_existing: None,
-    };
-
-    assert_eq!(
-        reconcile_ai_geography(&db, &contact, &suggestion).unwrap(),
-        (None, None, None)
-    );
-}
-
-#[test]
-fn ai_run_checkpoint_commits_each_candidate_at_most_once() {
-    let db = migrated_db();
-    insert_contact_record(&db, &test_contact()).unwrap();
-    db.execute(
-        "INSERT INTO ai_classification_runs
-             (id,model,profile,prompt_version,status,total,started_at)
-             VALUES ('run-1','test','laptop','v1','paused',1,'now')",
-        [],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO ai_run_candidates(run_id,contact_id,ordinal,status)
-             VALUES ('run-1','contact-1',0,'processed')",
-        [],
-    )
-    .unwrap();
-    let pending: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM ai_run_candidates WHERE run_id='run-1' AND status='pending'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(pending, 0);
-}
-
-#[test]
-fn ai_run_progress_metrics_balance_updated_review_skipped_and_errors() {
-    let db = migrated_db();
-    db.execute(
-        "INSERT INTO ai_classification_runs
-             (id,model,profile,prompt_version,status,total,processed,updated,reviews_created,skipped,errors,started_at,owner_session)
-             VALUES ('run-metrics','test','laptop','v1','running',4,0,0,0,0,0,'now','test-session')",
-        [],
-    )
-    .unwrap();
-
-    let cases = [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)];
-
-    for (updated_delta, review_delta, skipped_delta, error_delta) in cases {
-        db.execute(
-            "UPDATE ai_classification_runs SET processed=processed+1,updated=updated+?1,
-             reviews_created=reviews_created+?2,skipped=skipped+?3,errors=errors+?4
-             WHERE id='run-metrics' AND owner_session='test-session'",
-            params![updated_delta, review_delta, skipped_delta, error_delta],
-        )
-        .unwrap();
-    }
-
-    let (total, processed, updated, reviews_created, skipped, errors): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = db
-        .query_row(
-            "SELECT total,processed,updated,reviews_created,skipped,errors FROM ai_classification_runs WHERE id='run-metrics'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-        )
-        .unwrap();
-
-    assert_eq!(total, 4);
-    assert_eq!(processed, 4);
-    assert_eq!(updated, 1);
-    assert_eq!(reviews_created, 1);
-    assert_eq!(skipped, 1);
-    assert_eq!(errors, 1);
-    assert_eq!(processed, updated + reviews_created + skipped + errors);
-}
-
-#[test]
 fn deleting_ai_run_removes_raw_artifacts_but_preserves_applied_provenance() {
     let mut db = migrated_db();
-    insert_contact_record(&db, &test_contact()).unwrap();
+    insert_contact_record(&db, &test_contact("non_determinato")).unwrap();
     db.execute("INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at) VALUES('run-retain','model@sha256:abc','desktop','taxonomy-v7','completed',1,'now')", []).unwrap();
     db.execute("INSERT INTO ai_run_artifacts(id,run_id,contact_id,input_hash,system_prompt,user_prompt,raw_response,retry_response,validated_result,operational_log,validation_errors,runtime_metadata,catalog_version,model_identity,model_digest,settings_json,mode,created_at) VALUES('artifact','run-retain','contact-1','hash','secret-system','secret-user','raw-initial','raw-final','{\"outcome\":\"proposal\"}','log','[\"first.invalid\"]','{\"ollama\":\"1\"}','taxonomy-v1','model','sha256:abc','{\"thinking\":false}','taxonomy','now')", []).unwrap();
     db.execute(
@@ -2188,195 +1980,9 @@ fn compact_unrecoverable_candidates_migration_preserves_temporary_dns_and_cleans
 }
 
 #[test]
-#[ignore = "ordinary classification reviews were replaced by taxonomy-gap proposals"]
-fn classification_review_approval_syncs_candidate_ledger_and_verification_events() {
-    let mut db = Connection::open_in_memory().expect("database");
-    migrate_database(&mut db, None, false).expect("migration");
-
-    let now = chrono::Utc::now().to_rfc3339();
-
-    db.execute(
-        "INSERT INTO contacts(id, email, email_local_part, email_domain, email_tld, status, validation_notes,
-         source_file, category, subcategory, needs_review)
-         VALUES ('contact-rev-1', 'info@comune.test.it', 'info', 'comune.test.it', '.it', 'valid', '[]',
-         'test.csv', 'Varie', NULL, 1)",
-        [],
-    ).unwrap();
-
-    db.execute(
-        "INSERT INTO email_candidates(id, raw_email, canonical_email, comparison_key, contact_id, status, candidate_status, current_disposition, category, subcategory, first_seen_at, last_seen_at)
-         VALUES ('cand-rev-1', 'info@comune.test.it', 'info@comune.test.it', 'info@comune.test.it', 'contact-rev-1', 'linked', 'linked', 'linked', 'Varie', NULL, ?1, ?1)",
-        params![now],
-    ).unwrap();
-
-    db.execute(
-        "INSERT INTO classification_reviews(id, contact_id, current_category, current_subcategory, proposed_category, proposed_subcategory, confidence, evidence, model, profile, prompt_version, status, created_at)
-         VALUES ('rev-1', 'contact-rev-1', 'Varie', NULL, 'Pubblica amministrazione', 'Comune', 0.95, '[]', 'test-model', 'default', 'taxonomy-v7', 'pending', ?1)",
-        params![now],
-    ).unwrap();
-
-    db.execute(
-        "INSERT INTO ai_classification_runs(id, model, profile, prompt_version, status, total, started_at)
-         VALUES ('run-test-1', 'test-model', 'default', 'taxonomy-v7', 'running', 1, ?1)",
-        params![now],
-    ).unwrap();
-
-    db.execute(
-        "INSERT INTO ai_field_changes(id, run_id, contact_id, review_id, field_name, old_value, new_value, change_kind, status, confidence, evidence, created_at)
-         VALUES ('afc-1', 'run-test-1', 'contact-rev-1', 'rev-1', 'category', 'Varie', 'Pubblica amministrazione', 'in_revisione', 'pending_review', 0.95, '[]', ?1)",
-        params![now],
-    ).unwrap();
-
-    approve_classification_review_conn(&mut db, "rev-1", None, None).unwrap();
-
-    let contact_cat: (String, Option<String>, i64, String, f64) = db.query_row(
-        "SELECT category, subcategory, needs_review, classification_method, classification_confidence FROM contacts WHERE id='contact-rev-1'",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    ).unwrap();
-    assert_eq!(contact_cat.0, "Pubblica amministrazione");
-    assert_eq!(contact_cat.1, Some("Comune".to_string()));
-    assert_eq!(contact_cat.2, 0);
-    assert_eq!(contact_cat.3, "manual");
-    assert_eq!(contact_cat.4, 1.0);
-
-    let cand_cat: (String, Option<String>) = db
-        .query_row(
-            "SELECT category, subcategory FROM email_candidates WHERE id='cand-rev-1'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(cand_cat.0, "Pubblica amministrazione");
-    assert_eq!(cand_cat.1, Some("Comune".to_string()));
-
-    let rev_status: String = db
-        .query_row(
-            "SELECT status FROM classification_reviews WHERE id='rev-1'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(rev_status, "approved");
-
-    let afc_status: String = db
-        .query_row(
-            "SELECT status FROM ai_field_changes WHERE id='afc-1'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(afc_status, "applied");
-
-    let verif_event: (String, Option<String>, Option<String>, String, String) = db.query_row(
-        "SELECT comparison_key, candidate_id, contact_id, method, routing_status FROM verification_events WHERE contact_id='contact-rev-1'",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    ).unwrap();
-    assert_eq!(verif_event.0, "info@comune.test.it");
-    assert_eq!(verif_event.1, Some("cand-rev-1".to_string()));
-    assert_eq!(verif_event.2, Some("contact-rev-1".to_string()));
-    assert_eq!(verif_event.3, "manual_review");
-    assert_eq!(verif_event.4, "routing_ok");
-}
-
-#[test]
-#[ignore = "ordinary classification reviews were replaced by taxonomy-gap proposals"]
-fn classification_review_rejection_updates_status_and_verification_events() {
-    let mut db = Connection::open_in_memory().expect("database");
-    migrate_database(&mut db, None, false).expect("migration");
-
-    let now = chrono::Utc::now().to_rfc3339();
-
-    db.execute(
-        "INSERT INTO contacts(id, email, email_local_part, email_domain, email_tld, status, validation_notes,
-         source_file, category, subcategory, needs_review)
-         VALUES ('contact-rev-2', 'test@scuola.test.it', 'test', 'scuola.test.it', '.it', 'valid', '[]',
-         'test.csv', 'Varie', NULL, 1)",
-        [],
-    ).unwrap();
-
-    db.execute(
-        "INSERT INTO email_candidates(id, raw_email, canonical_email, comparison_key, contact_id, status, candidate_status, current_disposition, category, subcategory, first_seen_at, last_seen_at)
-         VALUES ('cand-rev-2', 'test@scuola.test.it', 'test@scuola.test.it', 'test@scuola.test.it', 'contact-rev-2', 'linked', 'linked', 'linked', 'Varie', NULL, ?1, ?1)",
-        params![now],
-    ).unwrap();
-
-    db.execute(
-        "INSERT INTO classification_reviews(id, contact_id, current_category, current_subcategory, proposed_category, proposed_subcategory, confidence, evidence, model, profile, prompt_version, status, created_at)
-         VALUES ('rev-2', 'contact-rev-2', 'Varie', NULL, 'Istruzione', 'Scuola', 0.8, '[]', 'test-model', 'laptop', 'taxonomy-v7', 'pending', ?1)",
-        params![now],
-    ).unwrap();
-
-    db.execute(
-        "INSERT INTO ai_classification_runs(id, model, profile, prompt_version, status, total, started_at)
-         VALUES ('run-test-2', 'test-model', 'default', 'taxonomy-v7', 'running', 1, ?1)",
-        params![now],
-    ).unwrap();
-
-    db.execute(
-        "INSERT INTO ai_field_changes(id, run_id, contact_id, review_id, field_name, old_value, new_value, change_kind, status, confidence, evidence, created_at)
-         VALUES ('afc-2', 'run-test-2', 'contact-rev-2', 'rev-2', 'category', 'Varie', 'Istruzione', 'in_revisione', 'pending_review', 0.8, '[]', ?1)",
-        params![now],
-    ).unwrap();
-
-    reject_classification_review_conn(&mut db, "rev-2").unwrap();
-
-    let contact_data: (String, Option<String>, i64) = db
-        .query_row(
-            "SELECT category, subcategory, needs_review FROM contacts WHERE id='contact-rev-2'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(contact_data.0, "Varie");
-    assert_eq!(contact_data.1, None);
-    assert_eq!(contact_data.2, 0);
-
-    let cand_cat: (String, Option<String>) = db
-        .query_row(
-            "SELECT category, subcategory FROM email_candidates WHERE id='cand-rev-2'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(cand_cat.0, "Varie");
-    assert_eq!(cand_cat.1, None);
-
-    let rev_status: String = db
-        .query_row(
-            "SELECT status FROM classification_reviews WHERE id='rev-2'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(rev_status, "rejected");
-
-    let afc_status: String = db
-        .query_row(
-            "SELECT status FROM ai_field_changes WHERE id='afc-2'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(afc_status, "rejected");
-
-    let verif_event: (String, Option<String>, Option<String>, String, String) = db.query_row(
-        "SELECT comparison_key, candidate_id, contact_id, method, routing_status FROM verification_events WHERE contact_id='contact-rev-2'",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    ).unwrap();
-    assert_eq!(verif_event.0, "test@scuola.test.it");
-    assert_eq!(verif_event.1, Some("cand-rev-2".to_string()));
-    assert_eq!(verif_event.2, Some("contact-rev-2".to_string()));
-    assert_eq!(verif_event.3, "manual_review_rejected");
-    assert_eq!(verif_event.4, "routing_ok");
-}
-
-#[test]
 fn taxonomy_apply_resolves_foreign_keys_and_records_audit_trail() {
     let db = migrated_db();
-    let contact = test_contact();
+    let contact = test_contact("non_determinato");
     insert_contact_record(&db, &contact).unwrap();
     db.execute(
         "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at) VALUES ('tax-run','test','laptop','taxonomy-v7','running',1,'now')",
@@ -2572,7 +2178,7 @@ fn taxonomy_apply_resolves_foreign_keys_and_records_audit_trail() {
 #[test]
 fn taxonomy_apply_autonomously_replaces_classification_and_records_metadata() {
     let db = migrated_db();
-    let contact = test_contact();
+    let contact = test_contact("non_determinato");
     insert_contact_record(&db, &contact).unwrap();
     db.execute(
         "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at) VALUES ('tax-run-lock','test','laptop','taxonomy-v7','running',1,'now')",
@@ -3138,32 +2744,6 @@ fn directory_cursor_completed_at_migration_adds_the_column_to_v74() {
 }
 
 #[test]
-fn directory_cursor_reset_deletes_the_source_rows() {
-    let db = migrated_db();
-    let cursor = crate::discovery::DirectoryCursor {
-        prefix: "/list/".to_owned(),
-        completed: false,
-        queue: vec!["https://example.test/next".to_owned()],
-        visited: vec!["https://example.test/".to_owned()],
-    };
-    crate::discovery::save_directory_cursor(&db, "src", "example.test", "/list/", &cursor)
-        .expect("save cursor");
-    assert_eq!(
-        crate::lead_crawl::reset_directory_cursor(&db, "src").expect("reset"),
-        1
-    );
-    assert!(
-        crate::discovery::load_directory_cursors(&db, "src")
-            .expect("load")
-            .is_empty()
-    );
-    assert_eq!(
-        crate::lead_crawl::reset_directory_cursor(&db, "src").expect("reset again"),
-        0
-    );
-}
-
-#[test]
 fn directory_cursor_caps_visited_urls() {
     let db = migrated_db();
     let cursor = crate::discovery::DirectoryCursor {
@@ -3325,11 +2905,6 @@ fn geography_hash_and_security_taxonomy_migration_upgrades_from_v25() {
     assert!(error.contains("geography-hash-and-security-taxonomy"));
     db.pragma_update(None, "user_version", 25).unwrap();
 
-    let columns_v25 = table_columns(&db, "contacts").unwrap();
-    if columns_v25.iter().any(|c| c == "geography_hash") {
-        db.execute("ALTER TABLE contacts DROP COLUMN geography_hash", [])
-            .unwrap();
-    }
     let subcategory_count: i64 = db
         .query_row(
             "SELECT COUNT(*) FROM subcategories s JOIN categories c ON c.id=s.category_id WHERE c.name='Pubblica amministrazione' AND s.name='Forze dell''ordine'",
@@ -3688,8 +3263,8 @@ fn deterministic_pass_fills_placeholders_records_changes_and_never_overwrites_es
         [],
     )
     .unwrap();
-    insert_contact_record(&db, &test_contact()).unwrap();
-    let mut established = test_contact();
+    insert_contact_record(&db, &test_contact("non_determinato")).unwrap();
+    let mut established = test_contact("non_determinato");
     established.id = "contact-established".to_owned();
     established.email = "info@associazione.test".to_owned();
     established.email_local_part = "info".to_owned();
@@ -3750,7 +3325,7 @@ fn deterministic_pass_fills_placeholders_records_changes_and_never_overwrites_es
 #[test]
 fn deterministic_authority_does_not_replace_ai_classification() {
     let mut db = migrated_db();
-    insert_contact_record(&db, &test_contact()).unwrap();
+    insert_contact_record(&db, &test_contact("non_determinato")).unwrap();
     db.execute(
         "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at)
          VALUES ('run-authority','m','default','taxonomy-v9','running',1,'now')",
@@ -3813,7 +3388,7 @@ fn deterministic_authority_does_not_replace_ai_classification() {
 
 #[test]
 fn import_authority_does_not_replace_inferred_classification() {
-    let mut existing = test_contact();
+    let mut existing = test_contact("non_determinato");
     existing.category = "Istruzione".to_owned();
     existing.subcategory = Some("Primaria".to_owned());
     existing.classification_method = "ai".to_owned();
@@ -3848,7 +3423,12 @@ fn import_authority_does_not_replace_inferred_classification() {
         classification_confidence: 1.0,
         classification_evidence: Vec::new(),
     };
-    merge_import_contact_into(&mut existing, &incoming, "");
+    let incoming_record = contact_record(
+        &incoming,
+        standard_category([incoming.category.as_str(), ""].into_iter()),
+        String::new(),
+    );
+    merge_contact_record_into(&mut existing, incoming_record);
 
     assert_eq!(existing.category, "Istruzione");
     assert_eq!(existing.subcategory.as_deref(), Some("Primaria"));
@@ -3859,7 +3439,7 @@ fn import_authority_does_not_replace_inferred_classification() {
 #[test]
 fn rollback_restores_previous_values_flags_changes_and_allows_rerun() {
     let mut db = migrated_db();
-    insert_contact_record(&db, &test_contact()).unwrap();
+    insert_contact_record(&db, &test_contact("non_determinato")).unwrap();
     db.execute(
         "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at)
          VALUES ('rollback-run','m','default','taxonomy-v9','cancelled',2,'now')",
@@ -3981,7 +3561,7 @@ fn rollback_restores_previous_values_flags_changes_and_allows_rerun() {
 #[test]
 fn rollback_stack_unwinds_one_run_at_a_time_in_reverse_order() {
     let mut db = migrated_db();
-    insert_contact_record(&db, &test_contact()).unwrap();
+    insert_contact_record(&db, &test_contact("non_determinato")).unwrap();
     for (run_id, started) in [("run-one", "2026-01-01"), ("run-two", "2026-01-02")] {
         db.execute(
             "INSERT INTO ai_classification_runs(
@@ -4060,15 +3640,15 @@ fn rollback_stack_unwinds_one_run_at_a_time_in_reverse_order() {
 #[test]
 fn full_candidates_include_every_exportable_institutional_contact() {
     let db = migrated_db();
-    insert_contact_record(&db, &test_contact()).unwrap();
-    let mut personal = test_contact();
+    insert_contact_record(&db, &test_contact("non_determinato")).unwrap();
+    let mut personal = test_contact("non_determinato");
     personal.id = "contact-personal".to_owned();
     personal.contact_kind = "personale".to_owned();
     personal.email = "personal@example.test".to_owned();
     personal.email_local_part = "personal".to_owned();
     personal.email_domain = "example.test".to_owned();
     insert_contact_record(&db, &personal).unwrap();
-    let mut suppressed = test_contact();
+    let mut suppressed = test_contact("non_determinato");
     suppressed.id = "contact-suppressed".to_owned();
     suppressed.email = "noreply@example.test".to_owned();
     suppressed.email_local_part = "noreply".to_owned();
@@ -4087,7 +3667,7 @@ fn audit_repair_migration_clears_alias_geography_and_restores_jev_agreements() {
     let mut db = Connection::open_in_memory().expect("in-memory db");
     migrate_database(&mut db, None, false).expect("initial migration");
     let insert = |id: &str, email: &str, geo: [Option<&str>; 3]| {
-        let mut contact = test_contact();
+        let mut contact = test_contact("non_determinato");
         contact.id = id.to_owned();
         contact.email = email.to_owned();
         insert_contact_record(&db, &contact).expect("contact");

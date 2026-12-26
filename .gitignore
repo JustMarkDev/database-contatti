@@ -1,4 +1,3 @@
-# Logs
 logs
 *.log
 npm-debug.log*
@@ -14,12 +13,10 @@ dist-ssr
 .env.*.local
 .codex-logs/
 
-# Rust/Tauri build artifacts
 src-tauri/target
 src-tauri/gen
 src-tauri/binaries
 
-# Editor directories and files
 .vscode/*
 !.vscode/extensions.json
 .idea
@@ -33,23 +30,18 @@ src-tauri/binaries
 Thumbs.db
 opencode.local.json
 
-# local agent/MCP config may hold API keys
 .pi/
 .vitest/
 
-# private contact corpus with real data, kept only locally
 /data/
-# database snapshots and contact diffs contain real addresses
 *.sqlite3
 *.sqlite3-*
 *.sqlite3.pre-restore
 *.diff.sql
 new-emails.diff
 
-# contact corpus moved out of data/
 /corpus/
 
 .env
 
-# tear failure recordings
 .tear-failures/

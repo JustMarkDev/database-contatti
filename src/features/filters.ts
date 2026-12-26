@@ -1,6 +1,6 @@
 import type { FieldFilter, FilterOptions, Filters } from "../types";
 
-const emptyField = (): FieldFilter => ({ include: [], exclude: [] });
+export const emptyField = (): FieldFilter => ({ include: [], exclude: [] });
 export const emptyFilters = (): Filters => ({
   query: "",
   source_file: emptyField(),

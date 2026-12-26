@@ -6,34 +6,7 @@ import {
   saveExplorePrefs,
   type ExplorePrefs,
 } from "./explorePrefs";
-
-class MemoryStorage {
-  private data = new Map<string, string>();
-
-  get length() {
-    return this.data.size;
-  }
-
-  clear() {
-    this.data.clear();
-  }
-
-  getItem(key: string) {
-    return this.data.get(key) ?? null;
-  }
-
-  key(index: number) {
-    return [...this.data.keys()][index] ?? null;
-  }
-
-  removeItem(key: string) {
-    this.data.delete(key);
-  }
-
-  setItem(key: string, value: string) {
-    this.data.set(key, String(value));
-  }
-}
+import { MemoryStorage } from "../test/memoryStorage";
 
 type Act = { op: "save"; pagesPerSite: number; pdfsPerSite: number } | { op: "clear" };
 
@@ -58,11 +31,11 @@ const prefs = host<MemoryStorage, Act, ExplorePrefs, ExplorePrefs>({
   },
 });
 
-export default test<Act, { saved: ExplorePrefs | null }, { prefs: typeof prefs }>({
+export default test<Act, { saved: ExplorePrefs }, { prefs: typeof prefs }>({
   id: "explore-prefs",
   maxSteps: 10,
   hosts: { prefs },
-  state: () => ({ saved: null }),
+  state: () => ({ saved: { pagesPerSite: 6, pdfsPerSite: 0 } }),
   choices(w): Choice<Act>[] {
     const pages = PAGES_PER_SITE_OPTIONS[w.step % PAGES_PER_SITE_OPTIONS.length];
     const pdfs = PDFS_PER_SITE_OPTIONS[w.step % PDFS_PER_SITE_OPTIONS.length];
@@ -75,14 +48,14 @@ export default test<Act, { saved: ExplorePrefs | null }, { prefs: typeof prefs }
   },
   act(w, action) {
     if (action.op === "save") {
-      const valid =
-        PAGES_PER_SITE_OPTIONS.includes(action.pagesPerSite) &&
-        PDFS_PER_SITE_OPTIONS.includes(action.pdfsPerSite);
-      w.state.saved = valid
-        ? { pagesPerSite: action.pagesPerSite, pdfsPerSite: action.pdfsPerSite }
-        : null;
+      w.state.saved = {
+        pagesPerSite: PAGES_PER_SITE_OPTIONS.includes(action.pagesPerSite)
+          ? action.pagesPerSite
+          : 6,
+        pdfsPerSite: PDFS_PER_SITE_OPTIONS.includes(action.pdfsPerSite) ? action.pdfsPerSite : 0,
+      };
     } else {
-      w.state.saved = null;
+      w.state.saved = { pagesPerSite: 6, pdfsPerSite: 0 };
     }
     w.hosts.prefs.send(action);
   },
@@ -90,8 +63,6 @@ export default test<Act, { saved: ExplorePrefs | null }, { prefs: typeof prefs }
     const snapshot = w.snapshots.prefs;
     assert(PAGES_PER_SITE_OPTIONS.includes(snapshot.pagesPerSite), "pages-allowed");
     assert(PDFS_PER_SITE_OPTIONS.includes(snapshot.pdfsPerSite), "pdfs-allowed");
-    if (w.state.saved) {
-      expect(snapshot, "saved-prefs-round-trip").toEqual(w.state.saved);
-    }
+    expect(snapshot, "saved-prefs-round-trip").toEqual(w.state.saved);
   },
 });

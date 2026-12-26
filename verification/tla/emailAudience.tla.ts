@@ -7,6 +7,7 @@ import {
   parseAudience,
 } from "../../src/features/emailSession.ts";
 import type { AudienceGroup, CampaignAudience, EmailSelection } from "../../src/types.ts";
+import { sameGroup } from "./audienceEquality.ts";
 
 type Key = "category" | "subcategory" | "contactKind" | "macroarea" | "regione";
 type Side = "include" | "exclude";
@@ -86,26 +87,6 @@ export const setUnknownFlag = (flag: Flag, value: boolean) => {
   }
   audience = { groups };
 };
-
-const sameStrings = (left: string[], right: string[]) => {
-  if (left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i++) {
-    if (left[i] !== right[i]) return false;
-  }
-  return true;
-};
-
-const sameSelection = (left: EmailSelection, right: EmailSelection) =>
-  sameStrings(left.include, right.include) && sameStrings(left.exclude, right.exclude);
-
-const sameGroup = (left: AudienceGroup, right: AudienceGroup) =>
-  sameSelection(left.category, right.category) &&
-  sameSelection(left.subcategory, right.subcategory) &&
-  sameSelection(left.contactKind, right.contactKind) &&
-  sameSelection(left.macroarea, right.macroarea) &&
-  sameSelection(left.regione, right.regione) &&
-  left.includeUnknownArea === right.includeUnknownArea &&
-  left.excludeUnknownArea === right.excludeUnknownArea;
 
 const selectionHasValues = (selection: EmailSelection) =>
   selection.include.length > 0 || selection.exclude.length > 0;

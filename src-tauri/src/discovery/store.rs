@@ -15,31 +15,24 @@ pub(crate) fn collect_leads(
 
         for hit in &parsed.emails {
             let key = email_comparison_key(&hit.email);
-            if !leads.contains_key(&key) {
-                leads.insert(
-                    key.clone(),
-                    LeadAccumulator {
-                        email: hit.email.clone(),
-                        comparison_key: key.clone(),
-                        source_url: page.url.clone(),
-                        pages: BTreeSet::new(),
-                        retrieved_at: now.to_owned(),
-                        is_pec: is_pec_email(&hit.email),
-                        role: context_role(&hit.context),
-                        person_name: context_person_name(&hit.context),
-                        context: LeadContext::default(),
-                        method: page.via.to_owned(),
-                    },
-                );
+            let entry = leads.entry(key.clone()).or_insert_with(|| LeadAccumulator {
+                email: hit.email.clone(),
+                comparison_key: key.clone(),
+                source_url: page.url.clone(),
+                pages: BTreeSet::new(),
+                retrieved_at: now.to_owned(),
+                is_pec: is_pec_email(&hit.email),
+                role: context_role(&hit.context),
+                person_name: context_person_name(&hit.context),
+                context: LeadContext::default(),
+                method: page.via.to_owned(),
+            });
+            entry.pages.insert(page.url.clone());
+            if entry.role.is_none() {
+                entry.role = context_role(&hit.context);
             }
-            if let Some(entry) = leads.get_mut(&key) {
-                entry.pages.insert(page.url.clone());
-                if entry.role.is_none() {
-                    entry.role = context_role(&hit.context);
-                }
-                if entry.person_name.is_none() {
-                    entry.person_name = context_person_name(&hit.context);
-                }
+            if entry.person_name.is_none() {
+                entry.person_name = context_person_name(&hit.context);
             }
         }
     }
@@ -57,7 +50,7 @@ pub(crate) fn persist_search_run(
     now: &str,
     max_pdfs: i64,
     errors: &[String],
-) -> Result<SearchRunSummary, String> {
+) -> Result<crate::SearchRunSummary, String> {
     let (accumulators, pdfs) = collect_leads(pages, now);
     let pdf_found = if max_pdfs <= 0 {
         0
@@ -88,7 +81,7 @@ pub(crate) fn insert_run(
     pdf_found: i64,
     errors: &[String],
     leads: impl IntoIterator<Item = LeadAccumulator>,
-) -> Result<SearchRunSummary, String> {
+) -> Result<crate::SearchRunSummary, String> {
     let owned = db
         .is_autocommit()
         .then(|| db.unchecked_transaction())
@@ -101,7 +94,7 @@ pub(crate) fn insert_run(
         transaction.commit().map_err(|error| error.to_string())?;
     }
     let new_count = new_lead_count(db, &run_id)?;
-    Ok(SearchRunSummary {
+    Ok(crate::SearchRunSummary {
         run_id,
         lead_count: lead_count as i64,
         new_count,
@@ -351,7 +344,21 @@ pub(crate) struct LeadFilters {
     pub(crate) stato: FieldFilter,
 }
 
-pub(super) const STATO_SQL: &str = "CASE
+pub(super) const OFFICIAL_SOURCES: [&str; 4] = [
+    "miur-statali",
+    "miur-paritarie",
+    "indicepa",
+    "iccu-biblioteche",
+];
+
+pub(super) static STATO_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let sources = OFFICIAL_SOURCES
+        .iter()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "CASE
     WHEN NOT EXISTS(SELECT 1 FROM contacts c WHERE c.email_comparison_key = l.email_comparison_key COLLATE NOCASE)
         THEN 'nuovo'
     WHEN EXISTS(SELECT 1 FROM contacts c WHERE c.email_comparison_key = l.email_comparison_key COLLATE NOCASE AND (
@@ -363,21 +370,23 @@ pub(super) const STATO_SQL: &str = "CASE
         OR (trim(coalesce(c.website,''))='' AND trim(coalesce(l.website,''))<>'')
         OR (trim(coalesce(c.comune,''))='' AND trim(coalesce(c.provincia,''))=''
             AND trim(coalesce(c.regione,''))='' AND trim(coalesce(l.regione,''))<>'')
-        OR ((SELECT r.source_id FROM search_runs r WHERE r.id=l.run_id) IN ('miur-statali','miur-paritarie','indicepa','iccu-biblioteche') AND (
+        OR ((SELECT r.source_id FROM search_runs r WHERE r.id=l.run_id) IN ({sources}) AND (
             (trim(coalesce(l.organization,''))<>'' AND l.organization IS NOT c.organization_name)
             OR (trim(coalesce(l.official_code,''))<>'' AND l.official_code IS NOT c.official_code)
             OR (trim(coalesce(l.comune,''))<>'' AND trim(coalesce(l.regione,''))<>''
                 AND (l.comune IS NOT c.comune OR l.provincia IS NOT c.provincia OR l.regione IS NOT c.regione))
         ))
     )) THEN 'completa'
-    ELSE 'nel_database' END";
+    ELSE 'nel_database' END"
+    )
+});
 
-pub(super) const OFFICIAL_SOURCES: [&str; 4] = [
-    "miur-statali",
-    "miur-paritarie",
-    "indicepa",
-    "iccu-biblioteche",
-];
+fn lead_macroarea_sql() -> String {
+    format!(
+        "({})",
+        crate::schema::macroarea_sql().replace("regione", "l.regione")
+    )
+}
 
 pub(super) fn push_in(
     clauses: &mut Vec<String>,
@@ -454,10 +463,7 @@ pub(crate) fn lead_filter_where(filters: &LeadFilters) -> (String, Vec<Value>) {
     push_in(
         &mut clauses,
         &mut values,
-        &format!(
-            "({})",
-            crate::schema::macroarea_sql().replace("regione", "l.regione")
-        ),
+        &lead_macroarea_sql(),
         &filters.macroarea,
     );
     push_in(&mut clauses, &mut values, "l.provincia", &filters.provincia);
@@ -472,7 +478,7 @@ pub(crate) fn lead_filter_where(filters: &LeadFilters) -> (String, Vec<Value>) {
     push_in(
         &mut clauses,
         &mut values,
-        &format!("({STATO_SQL})"),
+        &format!("({})", STATO_SQL.as_str()),
         &filters.stato,
     );
     let where_sql = if clauses.is_empty() {
@@ -510,11 +516,12 @@ pub(crate) fn list_sandbox_leads(
                 l.id,l.run_id,r.query_text,l.address,l.postal_code,l.paese,l.method,
                 (SELECT COUNT(DISTINCT x.run_id) FROM search_leads x
                   WHERE x.email_comparison_key=l.email_comparison_key),
-                ({STATO_SQL})
+                ({stato})
          FROM picked JOIN search_leads l ON l.rowid=picked.rid
          LEFT JOIN search_runs r ON r.id=l.run_id
          ORDER BY lower(l.email) ASC LIMIT ? OFFSET ?",
-        macroarea = crate::schema::macroarea_sql().replace("regione", "l.regione"),
+        macroarea = lead_macroarea_sql(),
+        stato = STATO_SQL.as_str(),
     );
     let mut values = values;
     values.push(Value::Integer(limit as i64));
@@ -644,14 +651,11 @@ pub(crate) fn lead_filter_options(
         category: facet("l.category")?,
         subcategory: facet("l.subcategory")?,
         regione: facet("l.regione")?,
-        macroarea: facet(&format!(
-            "({})",
-            crate::schema::macroarea_sql().replace("regione", "l.regione")
-        ))?,
+        macroarea: facet(&lead_macroarea_sql())?,
         provincia: facet("l.provincia")?,
         method: facet("l.method")?,
         pec: facet("CASE WHEN l.is_pec=1 THEN 'pec' ELSE 'standard' END")?,
-        stato: facet(&format!("({STATO_SQL})"))?,
+        stato: facet(&format!("({})", STATO_SQL.as_str()))?,
     })
 }
 
@@ -1105,10 +1109,4 @@ pub(super) struct PromotedLead {
     run_id: String,
     method: Option<String>,
     source_id: Option<String>,
-}
-
-pub(crate) fn delete_run(db: &Connection, run_id: &str) -> Result<(), String> {
-    db.execute("DELETE FROM search_runs WHERE id=?1", params![run_id])
-        .map_err(|error| error.to_string())?;
-    Ok(())
 }

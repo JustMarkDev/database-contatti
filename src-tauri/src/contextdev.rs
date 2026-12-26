@@ -1004,7 +1004,7 @@ impl ContextDev {
         self.scrape(url, false).await
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn scrape_markdown(&self, url: &str) -> Result<ScrapedPage, ContextError> {
         self.scrape(url, true).await
     }
@@ -1196,17 +1196,14 @@ pub(crate) fn load_settings(db: &rusqlite::Connection) -> Result<ContextDevSetti
 }
 
 pub(crate) fn load_keyless_quota(db: &rusqlite::Connection) -> Result<KeylessQuota, String> {
-    Ok(crate::ai_registry::load_setting(db, KEYLESS_QUOTA_KEY)?
-        .and_then(|value| serde_json::from_str(&value).ok())
-        .unwrap_or_default())
+    crate::ai_registry::load_json_setting(db, KEYLESS_QUOTA_KEY)
 }
 
 pub(crate) fn save_keyless_quota(
     db: &rusqlite::Connection,
     quota: &KeylessQuota,
 ) -> Result<(), String> {
-    let value = serde_json::to_string(quota).map_err(|error| error.to_string())?;
-    crate::ai_registry::save_setting(db, KEYLESS_QUOTA_KEY, &value)
+    crate::ai_registry::save_json_setting(db, KEYLESS_QUOTA_KEY, quota)
 }
 
 #[tauri::command]
@@ -1435,9 +1432,7 @@ pub(crate) fn concurrency(db: &rusqlite::Connection) -> Result<usize, String> {
 }
 
 fn stored_key(db: &rusqlite::Connection) -> Result<Option<String>, String> {
-    Ok(crate::ai_registry::load_setting(db, SETTINGS_KEY)?
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty()))
+    crate::ai_registry::load_trimmed_setting(db, SETTINGS_KEY)
 }
 
 pub(crate) fn key_view_for(db: &rusqlite::Connection) -> Result<ApiKeyView, String> {

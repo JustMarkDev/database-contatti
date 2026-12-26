@@ -1,5 +1,7 @@
 use super::*;
 
+const LAW_ENFORCEMENT_DEFINITION: &str = "{\"it\": \"A police authority, law enforcement agency, military body, armed force unit, or fire and emergency service.\"}";
+
 pub(crate) fn migrate_classification_architecture_v2(db: &Connection) -> Result<(), String> {
     let contact_columns = table_columns(db, "contacts")?;
     for (name, definition) in [
@@ -118,22 +120,6 @@ pub(crate) fn migrate_classification_architecture_v2(db: &Connection) -> Result<
     )
     .map_err(|error| error.to_string())?;
 
-    let batch_columns = table_columns(db, "ai_run_batches")?;
-    for (name, definition) in [
-        ("system_prompt", "TEXT NOT NULL DEFAULT ''"),
-        ("user_prompt", "TEXT NOT NULL DEFAULT ''"),
-        ("raw_response", "TEXT"),
-        ("error", "TEXT"),
-    ] {
-        if !batch_columns.iter().any(|column| column == name) {
-            db.execute(
-                &format!("ALTER TABLE ai_run_batches ADD COLUMN {name} {definition}"),
-                [],
-            )
-            .map_err(|error| error.to_string())?;
-        }
-    }
-
     db.execute(
         "UPDATE classification_reviews
          SET status='rejected',resolved_at=coalesce(resolved_at,?1)
@@ -142,6 +128,7 @@ pub(crate) fn migrate_classification_architecture_v2(db: &Connection) -> Result<
     )
     .map_err(|error| error.to_string())?;
 
+    sync_taxonomy_entries(db)?;
     let active_version_id: i64 = db
         .query_row(
             "SELECT id FROM taxonomy_versions WHERE status='active'",
@@ -149,29 +136,6 @@ pub(crate) fn migrate_classification_architecture_v2(db: &Connection) -> Result<
             |row| row.get(0),
         )
         .map_err(|error| error.to_string())?;
-    db.execute(
-        "INSERT OR IGNORE INTO taxonomy_entries(
-            taxonomy_version_id,semantic_key,level,parent_semantic_key,display_name,
-            definition,synonyms,inclusions,exclusions,precedence_rules,sort_order,reviewer_only
-         )
-         SELECT ?1,c.semantic_key,'category',NULL,c.name,c.definition,c.synonyms,
-                c.inclusions,c.exclusions,c.precedence_rules,c.sort_order,c.reviewer_only
-         FROM categories c WHERE c.active=1 AND c.semantic_key IS NOT NULL",
-        params![active_version_id],
-    )
-    .map_err(|error| error.to_string())?;
-    db.execute(
-        "INSERT OR IGNORE INTO taxonomy_entries(
-            taxonomy_version_id,semantic_key,level,parent_semantic_key,display_name,
-            definition,synonyms,inclusions,exclusions,precedence_rules,sort_order,reviewer_only
-         )
-         SELECT ?1,s.semantic_key,'subcategory',c.semantic_key,s.name,s.definition,s.synonyms,
-                s.inclusions,s.exclusions,s.precedence_rules,s.id,s.reviewer_only
-         FROM subcategories s JOIN categories c ON c.id=s.category_id
-         WHERE s.active=1 AND s.semantic_key IS NOT NULL AND c.semantic_key IS NOT NULL",
-        params![active_version_id],
-    )
-    .map_err(|error| error.to_string())?;
 
     db.execute(
         "UPDATE contacts
@@ -249,91 +213,67 @@ pub(crate) fn migrate_geography_hash_and_security_taxonomy(db: &Connection) -> R
     )
     .map_err(|e| e.to_string())?;
 
-    if has_table(db, "categories")? && has_table(db, "subcategories")? {
-        let category_id: Option<i64> = db
+    let category_id: Option<i64> = db
+        .query_row(
+            "SELECT id FROM categories WHERE name = 'Pubblica amministrazione'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(category_id) = category_id {
+        let version_id: i64 = db
             .query_row(
-                "SELECT id FROM categories WHERE name = 'Pubblica amministrazione'",
-                [],
-                |row| row.get(0),
+                "SELECT id FROM taxonomy_versions WHERE semantic_version = ?1",
+                params![ACTIVE_TAXONOMY_VERSION],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+
+        let subcategory_id: Option<i64> = db
+            .query_row(
+                "SELECT id FROM subcategories WHERE category_id = ?1 AND (name = ?2 OR normalized_name = ?3 OR normalized_name = 'forzedellordine')",
+                params![category_id, "Forze dell'ordine", "forze_dell_ordine"],
+                |r| r.get(0),
             )
             .optional()
             .map_err(|e| e.to_string())?;
 
-        if let Some(category_id) = category_id {
-            let version_id: Option<i64> = if has_table(db, "taxonomy_versions")? {
-                db.query_row(
-                    "SELECT id FROM taxonomy_versions WHERE semantic_version = ?1",
-                    params![ACTIVE_TAXONOMY_VERSION],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
-            } else {
-                None
-            };
-
-            let subcategory_columns = table_columns(db, "subcategories")?;
-            let has_semantic_key = subcategory_columns.iter().any(|c| c == "semantic_key");
-            let has_definition = subcategory_columns.iter().any(|c| c == "definition");
-            let has_taxonomy_version = subcategory_columns
-                .iter()
-                .any(|c| c == "taxonomy_version_id");
-            let has_reviewer_only = subcategory_columns.iter().any(|c| c == "reviewer_only");
-
-            let subcategory_id: Option<i64> = db
-                .query_row(
-                    "SELECT id FROM subcategories WHERE category_id = ?1 AND (name = ?2 OR normalized_name = ?3 OR normalized_name = 'forzedellordine')",
-                    params![category_id, "Forze dell'ordine", "forze_dell_ordine"],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-
-            if let Some(id) = subcategory_id {
-                db.execute(
-                    "UPDATE subcategories SET name = ?1, normalized_name = ?2, active = 1 WHERE id = ?3",
-                    params!["Forze dell'ordine", "forze_dell_ordine", id],
-                )
-                .map_err(|e| e.to_string())?;
-                if has_taxonomy_version && version_id.is_some() {
-                    db.execute(
-                        "UPDATE subcategories SET taxonomy_version_id = ?1 WHERE id = ?2",
-                        params![version_id, id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                if has_definition {
-                    let def = "{\"it\": \"A police authority, law enforcement agency, military body, armed force unit, or fire and emergency service.\"}";
-                    db.execute(
-                        "UPDATE subcategories SET definition = ?1 WHERE id = ?2 AND (definition IS NULL OR definition = '{}' OR definition = '{\"it\":\"Forze dell''ordine\"}')",
-                        params![def, id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                if has_reviewer_only {
-                    db.execute(
-                        "UPDATE subcategories SET reviewer_only = 0 WHERE id = ?1",
-                        params![id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            } else {
-                let def = "{\"it\": \"A police authority, law enforcement agency, military body, armed force unit, or fire and emergency service.\"}";
-                if has_semantic_key {
-                    db.execute(
-                        "INSERT INTO subcategories(category_id, name, normalized_name, semantic_key, definition, taxonomy_version_id, active, reviewer_only)
-                         VALUES (?1, ?2, ?3, 'law_enforcement', ?4, ?5, 1, 0)",
-                        params![category_id, "Forze dell'ordine", "forze_dell_ordine", def, version_id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                } else {
-                    db.execute(
-                        "INSERT INTO subcategories(category_id, name, normalized_name, active) VALUES (?1, ?2, ?3, 1)",
-                        params![category_id, "Forze dell'ordine", "forze_dell_ordine"],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            }
+        if let Some(id) = subcategory_id {
+            db.execute(
+                "UPDATE subcategories SET name = ?1, normalized_name = ?2, active = 1 WHERE id = ?3",
+                params!["Forze dell'ordine", "forze_dell_ordine", id],
+            )
+            .map_err(|e| e.to_string())?;
+            db.execute(
+                "UPDATE subcategories SET taxonomy_version_id = ?1 WHERE id = ?2",
+                params![version_id, id],
+            )
+            .map_err(|e| e.to_string())?;
+            db.execute(
+                "UPDATE subcategories SET definition = ?1 WHERE id = ?2 AND (definition IS NULL OR definition = '{}' OR definition = '{\"it\":\"Forze dell''ordine\"}')",
+                params![LAW_ENFORCEMENT_DEFINITION, id],
+            )
+            .map_err(|e| e.to_string())?;
+            db.execute(
+                "UPDATE subcategories SET reviewer_only = 0 WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            db.execute(
+                "INSERT INTO subcategories(category_id, name, normalized_name, semantic_key, definition, taxonomy_version_id, active, reviewer_only)
+                 VALUES (?1, ?2, ?3, 'law_enforcement', ?4, ?5, 1, 0)",
+                params![
+                    category_id,
+                    "Forze dell'ordine",
+                    "forze_dell_ordine",
+                    LAW_ENFORCEMENT_DEFINITION,
+                    version_id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
         }
     }
 
@@ -565,18 +505,9 @@ fn migrate_classification_subcategory_fallbacks_table(db: &Connection) -> Result
 }
 
 pub(crate) fn migrate_classification_subcategory_fallbacks(db: &Connection) -> Result<(), String> {
+    migrate_classification_subcategory_fallbacks_table(db)?;
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS classification_system_changes (
-            id TEXT PRIMARY KEY,
-            contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
-            operation TEXT NOT NULL,
-            field_name TEXT NOT NULL,
-            old_value TEXT,
-            new_value TEXT,
-            evidence TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_classification_system_changes_contact
+        "CREATE INDEX IF NOT EXISTS idx_classification_system_changes_contact
             ON classification_system_changes(contact_id,created_at);",
     )
     .map_err(|error| error.to_string())?;
@@ -962,7 +893,7 @@ pub(crate) fn seed_taxonomy(db: &Connection) -> Result<(), String> {
                 (
                     "law_enforcement".to_string(),
                     "forze_dell_ordine".to_string(),
-                    "{\"it\": \"A police authority, law enforcement agency, military body, armed force unit, or fire and emergency service.\"}".to_string(),
+                    LAW_ENFORCEMENT_DEFINITION.to_string(),
                 )
             } else {
                 (
@@ -978,11 +909,6 @@ pub(crate) fn seed_taxonomy(db: &Connection) -> Result<(), String> {
         }
     }
     db.execute_batch("CREATE TRIGGER IF NOT EXISTS categories_semantic_key_immutable BEFORE UPDATE OF semantic_key ON categories WHEN OLD.semantic_key IS NOT NEW.semantic_key AND OLD.semantic_key IS NOT NULL BEGIN SELECT RAISE(ABORT, 'semantic_key is immutable'); END; CREATE TRIGGER IF NOT EXISTS subcategories_semantic_key_immutable BEFORE UPDATE OF semantic_key ON subcategories WHEN OLD.semantic_key IS NOT NEW.semantic_key AND OLD.semantic_key IS NOT NULL BEGIN SELECT RAISE(ABORT, 'semantic_key is immutable'); END;").map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-pub(crate) fn migrate_expanded_domain_taxonomy(db: &Connection) -> Result<(), String> {
-    seed_taxonomy(db)?;
     Ok(())
 }
 

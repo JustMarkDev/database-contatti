@@ -20,7 +20,9 @@ const UNTRUSTED_STATES: Record<string, string> = {
   taxonomy_gap: "lacuna tassonomica",
 };
 
-const owns = (record: object, key: string) => Object.prototype.hasOwnProperty.call(record, key);
+export const owns = (record: object, key: string) =>
+  Object.prototype.hasOwnProperty.call(record, key);
+export const yesNo = (value: boolean) => (value ? "Sì" : "No");
 
 export function formatClassificationMethod(value: string): string {
   const key = value.toLocaleLowerCase("en");

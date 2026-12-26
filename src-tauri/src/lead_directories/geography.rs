@@ -3,7 +3,7 @@ use crate::parsing::{PROVINCE_REGIONS, REGIONS};
 use rusqlite::Connection;
 use std::collections::HashMap;
 
-fn present(value: &str) -> Option<&str> {
+pub(crate) fn present(value: &str) -> Option<&str> {
     let value = value.trim();
     let lower = value.to_ascii_lowercase();
     if value.is_empty() || lower == "null" || lower == "non disponibile" {

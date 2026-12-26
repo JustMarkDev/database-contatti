@@ -1,3 +1,4 @@
+use super::crawl_check::known_emails;
 use super::*;
 use crate::contextdev::ContextDev;
 use crate::lead_candidates::{KnownSites, SiteMatch, choose_maps_site, is_unwanted};
@@ -38,19 +39,8 @@ fn rows(db: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Vec<Vec<St
         .expect("spike values")
 }
 
-fn known_emails(db: &Connection, host: &str) -> HashSet<String> {
-    rows(
-        db,
-        "SELECT lower(email) FROM contacts WHERE lower(email_domain||email_tld)=?1",
-        &[&host.trim_start_matches("www.")],
-    )
-    .into_iter()
-    .map(|row| row[0].clone())
-    .collect()
-}
-
 #[tokio::test]
-#[ignore = "live context.dev spike, spends up to 500 credits; see the module docs"]
+#[ignore = "live context.dev spike, spends up to 500 credits"]
 async fn contextdev_live_spike() {
     let key = std::env::var("CONTEXT_DEV_API_KEY").expect("CONTEXT_DEV_API_KEY");
     let path = std::env::var("CONTEXT_DEV_SPIKE_DB").expect("CONTEXT_DEV_SPIKE_DB");
@@ -137,14 +127,20 @@ async fn contextdev_live_spike() {
             .iter()
             .find(|(name, _)| name == category)
             .map(|(_, phrase)| *phrase);
-        let plain = context
-            .map(host, None, None, false)
-            .await
-            .unwrap_or_default();
-        let searched = context
-            .map(host, None, phrase, false)
-            .await
-            .unwrap_or_default();
+        let plain = match context.map(host, None, None, false).await {
+            Ok(pages) => pages,
+            Err(error) => {
+                println!("SPIKE map {host}: map_error={error}");
+                continue;
+            }
+        };
+        let searched = match context.map(host, None, phrase, false).await {
+            Ok(pages) => pages,
+            Err(error) => {
+                println!("SPIKE map {host}: search_error={error}");
+                continue;
+            }
+        };
         let home = crawl.pages.first();
         let anchors = home.map_or_else(Vec::new, |page| page_anchors(&page.url, &page.html));
         let ranked = rank_candidates(host, &HashSet::new(), &anchors, &plain, Some(category));
@@ -207,7 +203,13 @@ async fn contextdev_live_spike() {
         .enumerate()
     {
         let before = context.credits_used();
-        let hits = context.search(&query).await.unwrap_or_default();
+        let hits = match context.search(&query).await {
+            Ok(hits) => hits,
+            Err(error) => {
+                println!("SPIKE search {index}: error={error}");
+                continue;
+            }
+        };
         let fresh = hits
             .iter()
             .filter_map(|hit| url_host(&hit.url))
@@ -246,10 +248,16 @@ async fn contextdev_live_spike() {
     let mut exact = 0;
     for entity in &entities {
         let before = context.credits_used();
-        let places = context
+        let places = match context
             .scrape_maps(&format!("{} {}", entity[0], entity[1]))
             .await
-            .unwrap_or_default();
+        {
+            Ok(places) => places,
+            Err(error) => {
+                println!("SPIKE maps check: error={error}");
+                continue;
+            }
+        };
         let expected =
             crate::lead_crawl::normalize_seed_url(&entity[2]).and_then(|url| url_host(&url));
         let decision = choose_maps_site(&entity[0], &entity[1], &places);

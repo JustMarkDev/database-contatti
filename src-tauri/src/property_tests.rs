@@ -65,6 +65,7 @@ prop_compose! {
             macroarea,
             provincia,
             regione,
+            comune: Default::default(),
             pec,
             classification_method,
             classification_confidence,
@@ -124,7 +125,7 @@ proptest! {
     #[test]
     fn normalize_key_keeps_only_lowercase_alphanumerics(value in "[ -~]{0,80}") {
         let key = normalize_key(&value);
-        prop_assert!(key.chars().all(char::is_alphanumeric));
+        prop_assert!(key.chars().all(|c| c.is_lowercase() || c.is_numeric()));
         prop_assert_eq!(normalize_key(&key), key);
     }
 

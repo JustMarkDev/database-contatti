@@ -23,22 +23,10 @@ export const listContacts = (filters: Filters, offset: number, includeTotal = tr
     offset,
     includeTotal,
   });
-export const importContactPath = (path: string) =>
-  invoke<ImportReport>("import_contact_path", { path, extraCategory: "" });
 export const importContactPaths = (paths: string[]) =>
   invoke<ImportReport>("import_contact_paths", { paths, extraCategory: "" });
 export const controlImport = (action: "pause" | "resume" | "cancel") =>
   invoke<void>("control_import", { action });
-export const exportContactsCsv = (
-  filters: Filters,
-  path: string,
-  includeUntrustedClassifications: boolean,
-) =>
-  invoke<ExportReport>("export_contacts_csv", {
-    filters,
-    path,
-    includeUntrustedClassifications,
-  });
 export const exportContactEmailsCsv = (
   filters: Filters,
   path: string,
@@ -49,5 +37,3 @@ export const exportContactEmailsCsv = (
     path,
     includeUntrustedClassifications,
   });
-export const deleteContact = (id: string) => invoke("delete_contact", { id });
-export const clearContacts = () => invoke("clear_database");

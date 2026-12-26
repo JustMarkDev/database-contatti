@@ -104,6 +104,7 @@ const MIGRATION_NAMES: [&str; LATEST_SCHEMA_VERSION as usize] = [
     "import-contact-tasks",
     "merge-north-macroarea",
     "search-seed-queue-quality",
+    "benchmark-result-escalation",
 ];
 
 pub(crate) fn run_ordered_migrations(db: &Connection, fail_at: Option<i64>) -> Result<(), String> {
@@ -225,7 +226,7 @@ fn apply_migration(db: &Connection, version: i64) -> Result<(), String> {
         25 => migrate_compact_unrecoverable_candidates(db),
         26 => migrate_geography_hash_and_security_taxonomy(db),
         27 => migrate_deterministic_raw_context_backfill(db),
-        28 => migrate_expanded_domain_taxonomy(db),
+        28 => seed_taxonomy(db),
         29 => migrate_ai_run_batch_retries(db),
         30 => migrate_claims_facet_indexes(db),
         31 => migrate_ai_rollback_support(db),
@@ -261,7 +262,7 @@ fn apply_migration(db: &Connection, version: i64) -> Result<(), String> {
         61 => migrate_contact_sort_indexes(db),
         62 => migrate_classification_sort_by_method(db),
         63 => migrate_contact_score_without_confidence(db),
-        64 => migrate_contact_score_richness(db),
+        64 => migrate_contact_score_without_confidence(db),
         65 => migrate_promoted_contact_status(db),
         66 => migrate_contextdev_credits(db),
         67 => migrate_canonical_subcategory_labels(db),
@@ -285,6 +286,7 @@ fn apply_migration(db: &Connection, version: i64) -> Result<(), String> {
         85 => migrate_import_contact_tasks(db),
         86 => migrate_merge_north_macroarea(db),
         87 => crate::lead_crawl::migrate_search_seed_origins(db),
+        88 => migrate_benchmark_result_escalation(db),
         _ => Err(format!("unknown migration {version}")),
     }
 }
@@ -361,7 +363,7 @@ pub(crate) fn setup_schema(db: &Connection) -> Result<(), String> {
     run_ordered_migrations(db, None)
 }
 
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 87;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 88;
 
 pub(crate) const ACTIVE_TAXONOMY_VERSION: &str = "taxonomy-v1";
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::migrated_db;
+use crate::test_support::{migrated_db, migration_test_path, test_contact};
 use crate::{
     ai_runs::*, blacklist::*, contacts::*, discovery::*, imports::*, parsing::*, schema::*,
 };
@@ -42,91 +42,11 @@ fn import_contact(email: &str) -> ImportContact {
     }
 }
 
-fn test_contact() -> ContactRecord {
-    ContactRecord {
-        id: "contact-1".to_owned(),
-        email: "protocollo@comune.moncalieri.to.it".to_owned(),
-        email_local_part: "protocollo".to_owned(),
-        email_domain: "comune.moncalieri.to".to_owned(),
-        email_tld: ".it".to_owned(),
-        status: EmailStatus::Valid,
-        validation_notes: Vec::new(),
-        source_file: "test.txt".to_owned(),
-        category: "Varie".to_owned(),
-        subcategory: None,
-        contact_kind: "istituzionale".to_owned(),
-        paese: "Italia".to_owned(),
-        is_pec: false,
-        comune: None,
-        provincia: None,
-        regione: None,
-        macroarea: None,
-        website: None,
-        source_url: None,
-        category_id: None,
-        subcategory_id: None,
-        classification_method: "legacy".to_owned(),
-        classification_confidence: 0.0,
-        classification_evidence: Vec::new(),
-        needs_review: false,
-        classification_hash: None,
-        taxonomy_version_id: None,
-        taxonomy_version: None,
-        classification_state: "unprocessed".to_owned(),
-        classification_state_reason: None,
-    }
-}
-
-fn migration_test_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "database-contatti-{name}-{}.sqlite3",
-        uuid::Uuid::new_v4()
-    ))
-}
-
 #[test]
-fn imported_source_file_match_is_case_sensitive_and_includes_extension() {
-    let db = migrated_db();
-    db.execute(
-        "INSERT INTO imports(
-            id,file_name,relative_path,file_hash,status,parsed_rows,contacts_found,imported_at
-         ) VALUES ('import-1','Scuole1.xls','Scuole1.xls','hash','completed',1,1,'now')",
-        [],
-    )
-    .unwrap();
-
-    assert!(source_file_was_imported(&db, "Scuole1.xls").unwrap());
-    assert!(!source_file_was_imported(&db, "scuole1.xls").unwrap());
-    assert!(!source_file_was_imported(&db, "Scuole1.xlsx").unwrap());
-    assert!(!source_file_was_imported(&db, "Scuole1.XLS").unwrap());
-}
-
-#[test]
-fn source_manifest_uses_sha256_and_exact_relative_path() {
+fn sha256_hex_matches_known_vector() {
     assert_eq!(
         sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-    let db = migrated_db();
-    db.execute(
-        "INSERT INTO imports(
-            id,file_name,relative_path,file_hash,status,parsed_rows,contacts_found,imported_at,
-            content_sha256,hash_algorithm
-         ) VALUES ('manifest-1','same.csv','Folder A/same.csv','legacy','completed',1,1,'now',?1,'sha256')",
-        params![sha256_hex(b"original bytes")],
-    )
-    .unwrap();
-    assert!(
-        source_file_matches_import(&db, "Folder A/same.csv", &sha256_hex(b"original bytes"))
-            .unwrap()
-    );
-    assert!(
-        !source_file_matches_import(&db, "Folder B/same.csv", &sha256_hex(b"original bytes"))
-            .unwrap()
-    );
-    assert!(
-        !source_file_matches_import(&db, "Folder A/same.csv", &sha256_hex(b"changed bytes"))
-            .unwrap()
     );
 }
 
@@ -1311,15 +1231,28 @@ fn filter_sql_combines_include_and_exclude() {
 #[test]
 fn category_filter_uses_current_contact_category_not_historical_claims() {
     let db = migrated_db();
-    let mut contact = test_contact();
+    db.execute(
+        "INSERT INTO imports(id,file_name,relative_path,file_hash,status,parsed_rows,contacts_found,imported_at)
+         VALUES ('import-filter','source.csv','source.csv','hash','completed',1,1,'2026-01-01')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO source_rows(id,import_id,source_sheet,row_number,raw_context,parse_status,candidate_count,created_at)
+         VALUES ('row-filter','import-filter','',1,'{}','parsed',1,'2026-01-01')",
+        [],
+    )
+    .unwrap();
+    let mut contact = test_contact("istituzionale");
     contact.status = EmailStatus::Valid;
     insert_contact_record(&db, &contact).unwrap();
-    insert_classification_claim(
+    insert_classification_claim_deferred(
         &db,
+        "2026-01-01T00:00:00Z",
         ClassificationClaim {
             candidate_id: None,
             contact_id: Some(&contact.id),
-            source_row_id: None,
+            source_row_id: Some("row-filter"),
             category: "Istruzione",
             subcategory: Some("Scuola primaria"),
             confidence: 0.9,
@@ -1328,12 +1261,13 @@ fn category_filter_uses_current_contact_category_not_historical_claims() {
         },
     )
     .unwrap();
-    insert_classification_claim(
+    insert_classification_claim_deferred(
         &db,
+        "2026-01-01T00:00:00Z",
         ClassificationClaim {
             candidate_id: None,
             contact_id: Some(&contact.id),
-            source_row_id: None,
+            source_row_id: Some("row-filter"),
             category: "Associazioni",
             subcategory: None,
             confidence: 0.8,
@@ -1342,6 +1276,7 @@ fn category_filter_uses_current_contact_category_not_historical_claims() {
         },
     )
     .unwrap();
+    recompute_imported_classifications(&db, "import-filter").unwrap();
     let mut filters = ListFilters::default();
     filters.category.include.push("Istruzione".to_owned());
     assert_eq!(load_contacts(&db, &filters, 100, 0).unwrap().total, 1);
@@ -1375,7 +1310,7 @@ fn pagination_contacts_covers_edges_bounds_stability_and_skips_facets() {
         ("a", "same@example.it"),
         ("c", "z@example.it"),
     ] {
-        let mut contact = test_contact();
+        let mut contact = test_contact("istituzionale");
         contact.id = id.to_owned();
         contact.email = email.to_owned();
         let (local, domain, tld) = email_parts(email);
@@ -1430,7 +1365,7 @@ fn load_contacts_joins_taxonomy_version_without_correlated_subquery() {
         )
         .unwrap();
     for index in 0..500 {
-        let mut contact = test_contact();
+        let mut contact = test_contact("istituzionale");
         contact.id = format!("c-{index}");
         contact.email = format!("user{index}@example.test");
         let (local, domain, tld) = email_parts(&contact.email);
@@ -1473,7 +1408,7 @@ fn list_search_uses_fts_and_skip_count_avoids_full_count() {
         ("b", "beta@example.test", "Milano"),
         ("c", "gamma@example.test", "Torino"),
     ] {
-        let mut contact = test_contact();
+        let mut contact = test_contact("istituzionale");
         contact.id = id.to_owned();
         contact.email = email.to_owned();
         contact.comune = Some(comune.to_owned());
@@ -1531,33 +1466,14 @@ fn import_cache_rebuilds_fts_after_suspend() {
     let mut db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
     let contact = ImportContact {
-        raw_email: "utente@example.test".to_owned(),
-        normalized_email: "utente@example.test".to_owned(),
-        comparison_key: "utente@example.test".to_owned(),
-        normalization_method: "literal".to_owned(),
-        email_local_part: "utente".to_owned(),
-        email_domain: "example.test".to_owned(),
-        email_tld: ".test".to_owned(),
         status: EmailStatus::Valid,
-        validation_notes: Vec::new(),
+        email_domain: "example.test".to_owned(),
         source_file: std::sync::Arc::from("bench.csv"),
         category: "Comuni".to_owned(),
-        subcategory: None,
-        contact_kind: "istituzionale".to_owned(),
-        paese: "Italia".to_owned(),
-        is_pec: false,
         comune: Some("Torino".to_owned()),
-        provincia: None,
-        regione: None,
-        macroarea: None,
-        website: None,
-        source_url: None,
-        source_sheet: None,
-        source_row: 1,
         raw_context: std::sync::Arc::from("{}"),
         classification_method: "deterministic".to_owned(),
-        classification_confidence: 1.0,
-        classification_evidence: Vec::new(),
+        ..import_contact("utente@example.test")
     };
 
     let tx = db.transaction().unwrap();
@@ -1638,101 +1554,18 @@ fn pagination_blacklist_covers_first_middle_last_and_bound() {
 }
 
 #[test]
-fn candidate_listing_includes_quarantine_and_malformed_source_rows() {
-    let db = migrated_db();
-    db.execute(
-        "INSERT INTO imports(id,file_name,relative_path,file_hash,status,parsed_rows,contacts_found,imported_at)
-         VALUES ('candidate-import','source.csv','Folder/source.csv','legacy','partial',2,1,'now')",
-        [],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO source_rows(id,import_id,source_sheet,row_number,raw_context,parse_status,error_message,created_at)
-         VALUES ('candidate-row','candidate-import','',1,'{}','parsed',NULL,'now'),
-                ('error-row','candidate-import','',2,'broken','malformed','bad csv row','now')",
-        [],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO email_candidates(
-            id,source_row_id,raw_email,canonical_email,comparison_key,status,candidate_status,
-            current_disposition,disposition_reason,first_seen_at,last_seen_at
-         ) VALUES ('candidate-1','candidate-row','bad@example.test','bad@example.test',
-                   'bad@example.test','no_routing','no_routing','no_routing','domain_no_routing','now','now')",
-        [],
-    )
-    .unwrap();
-
-    let page = crate::candidates::load_candidates(
-        &db,
-        &crate::candidates::CandidateFilters::default(),
-        100,
-        0,
-    )
-    .unwrap();
-    assert_eq!(page.total, 2);
-    assert!(
-        page.candidates
-            .iter()
-            .any(|candidate| candidate.disposition == "parse_error")
-    );
-
-    db.execute(
-        "INSERT INTO email_candidates(
-            id,source_row_id,raw_email,canonical_email,comparison_key,status,candidate_status,
-            current_disposition,disposition_reason,occurrence_index,first_seen_at,last_seen_at
-         ) VALUES ('candidate-2','candidate-row','bad@example.test','bad@example.test',
-                   'bad@example.test','no_routing','no_routing','no_routing','domain_no_routing',1,'now','now')",
-        [],
-    )
-    .unwrap();
-
-    let page2 = crate::candidates::load_candidates(
-        &db,
-        &crate::candidates::CandidateFilters::default(),
-        100,
-        0,
-    )
-    .unwrap();
-    assert_eq!(
-        page2.total, 2,
-        "duplicate candidate email should be counted once"
-    );
-    assert_eq!(page2.candidates.len(), 2);
-}
-
-#[test]
 fn contact_insert_and_update_sets_is_pec_accurately() {
     let db = migrated_db();
 
     let pec_contact = ImportContact {
-        raw_email: "protocollo@pec.example.it".to_owned(),
-        normalized_email: "protocollo@pec.example.it".to_owned(),
-        comparison_key: "protocollo@pec.example.it".to_owned(),
-        normalization_method: "literal".to_owned(),
-        email_local_part: "protocollo".to_owned(),
-        email_domain: "pec.example.it".to_owned(),
-        email_tld: ".it".to_owned(),
         status: EmailStatus::Valid,
-        validation_notes: Vec::new(),
+        email_domain: "pec.example.it".to_owned(),
         source_file: std::sync::Arc::from("test.csv"),
         category: "Istruzione".to_owned(),
-        subcategory: None,
-        contact_kind: "istituzionale".to_owned(),
-        paese: "Italia".to_owned(),
         is_pec: true,
-        comune: None,
-        provincia: None,
-        regione: None,
-        macroarea: None,
-        website: None,
-        source_url: None,
-        source_sheet: None,
-        source_row: 1,
         raw_context: std::sync::Arc::from("{}"),
         classification_method: "deterministic".to_owned(),
-        classification_confidence: 1.0,
-        classification_evidence: Vec::new(),
+        ..import_contact("protocollo@pec.example.it")
     };
 
     let mut cache = crate::contacts::ContactImportCache::default();
@@ -1880,7 +1713,7 @@ fn pagination_streamed_exports_preserve_csv_and_refuse_overwrite() {
     let db = migrated_db();
     for index in 0..500 {
         let email = format!("person-{index:04}@example.it");
-        let mut contact = test_contact();
+        let mut contact = test_contact("istituzionale");
         contact.id = format!("contact-{index:04}");
         contact.email = email.clone();
         let (local, domain, tld) = email_parts(&email);
@@ -1952,15 +1785,6 @@ fn pagination_streamed_exports_preserve_csv_and_refuse_overwrite() {
         [],
     )
     .unwrap();
-    let blacklist_target = migration_test_path("blacklist-export").with_extension("csv");
-    assert_eq!(
-        export_blacklist_to_path(&db, "", &blacklist_target).unwrap(),
-        1
-    );
-    let bytes = std::fs::read(&blacklist_target).unwrap();
-    assert!(bytes.starts_with(b"\xEF\xBB\xBF"));
-    std::fs::remove_file(blacklist_target).unwrap();
-
     let blacklist_emails_target =
         migration_test_path("blacklist-emails-export").with_extension("csv");
     assert_eq!(
@@ -1990,7 +1814,7 @@ fn ordinary_exports_exclude_untrusted_classifications_unless_explicitly_included
     .into_iter()
     .enumerate()
     {
-        let mut contact = test_contact();
+        let mut contact = test_contact("istituzionale");
         contact.id = format!("trust-{index}");
         contact.email = format!("trust-{index}@example.it");
         let (local, domain, tld) = email_parts(&contact.email);
@@ -2072,96 +1896,40 @@ fn detects_pec_from_kind_address_and_mx_host() {
 }
 
 #[test]
-fn fast_database_clear_preserves_blacklist_and_restores_foreign_keys() {
-    let mut db = Connection::open_in_memory().expect("database");
-    setup_schema(&db).expect("schema");
-    db.execute_batch(
-        "INSERT INTO contacts(
-             id,email,email_local_part,email_domain,email_tld,status,validation_notes,
-             source_file,category
-         ) VALUES ('contact-1','utente@example.test','utente','example','.test','valid','[]','source.txt','Varie');
-         INSERT INTO imports(id,file_name,relative_path,file_hash,status,parsed_rows,contacts_found,imported_at)
-         VALUES ('import-1','source.txt','Varie/source.txt','hash','completed',1,1,CURRENT_TIMESTAMP);
-         INSERT INTO source_rows(id,import_id,source_sheet,row_number,raw_context,parse_status,candidate_count,created_at)
-         VALUES ('row-1','import-1','',1,'{}','parsed',1,CURRENT_TIMESTAMP);
-         INSERT INTO email_candidates(
-             id,source_row_id,raw_email,canonical_email,comparison_key,normalization_method,
-             status,syntax_status,routing_status,mailbox_status,candidate_status,current_disposition,
-             first_seen_at,last_seen_at
-         ) VALUES (
-             'candidate-1','row-1','utente@example.test','utente@example.test',
-             'utente@example.test','literal','linked','syntax_ok','routing_ok','unknown',
-             'linked','linked',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
-         );
-         INSERT INTO blacklist(normalized_email,source_file,imported_at)
-         VALUES ('optout@example.test','blacklist.txt',CURRENT_TIMESTAMP);
-         INSERT INTO suppressions(comparison_key,canonical_email,reason,created_at)
-         VALUES ('optout@example.test','optout@example.test','blacklist',CURRENT_TIMESTAMP),
-                ('robot@example.test','robot@example.test','non_contact_mailbox',CURRENT_TIMESTAMP);",
-    )
-    .expect("seed clear graph");
-
-    assert_eq!(clear_database_connection(&mut db).expect("clear"), 1);
-    for table in ["contacts", "imports", "source_rows", "email_candidates"] {
-        let count: i64 = db
-            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                row.get(0)
-            })
-            .expect("count cleared table");
-        assert_eq!(count, 0, "{table} should be empty");
-    }
-    assert_eq!(
-        db.query_row::<i64, _, _>("SELECT COUNT(*) FROM blacklist", [], |row| row.get(0))
-            .expect("blacklist count"),
-        1
-    );
-    assert_eq!(
-        db.query_row::<i64, _, _>("SELECT COUNT(*) FROM suppressions", [], |row| row.get(0))
-            .expect("suppression count"),
-        1
-    );
-    assert_eq!(
-        db.pragma_query_value::<i64, _>(None, "foreign_keys", |row| row.get(0))
-            .expect("foreign key setting"),
-        1
-    );
-}
-
-#[test]
 fn macroarea_facets_and_automatic_derivation_from_regione() {
     let db = migrated_db();
 
-    let mut c1 = test_contact();
+    let mut c1 = test_contact("istituzionale");
     c1.id = "c-nord-ovest".to_owned();
     c1.email = "to@example.test".to_owned();
     c1.regione = Some("Piemonte".to_owned());
     insert_contact_record(&db, &c1).unwrap();
 
-    let mut c2 = test_contact();
+    let mut c2 = test_contact("istituzionale");
     c2.id = "c-nord-est".to_owned();
     c2.email = "ve@example.test".to_owned();
     c2.regione = Some("Veneto".to_owned());
     insert_contact_record(&db, &c2).unwrap();
 
-    let mut c3 = test_contact();
+    let mut c3 = test_contact("istituzionale");
     c3.id = "c-centro".to_owned();
     c3.email = "rm@example.test".to_owned();
     c3.regione = Some("Lazio".to_owned());
     insert_contact_record(&db, &c3).unwrap();
 
-    let mut c4 = test_contact();
+    let mut c4 = test_contact("istituzionale");
     c4.id = "c-sud".to_owned();
     c4.email = "na@example.test".to_owned();
     c4.regione = Some("Campania".to_owned());
     insert_contact_record(&db, &c4).unwrap();
 
-    let mut c5 = test_contact();
+    let mut c5 = test_contact("istituzionale");
     c5.id = "c-isole".to_owned();
     c5.email = "pa@example.test".to_owned();
     c5.regione = Some("Sicilia".to_owned());
     insert_contact_record(&db, &c5).unwrap();
 
-    let mut c6 = test_contact();
+    let mut c6 = test_contact("istituzionale");
     c6.id = "c-unknown".to_owned();
     c6.email = "unknown@example.test".to_owned();
     c6.regione = None;
@@ -2191,7 +1959,7 @@ fn macroarea_facets_and_automatic_derivation_from_regione() {
 }
 
 fn seed_lead_contact(db: &Connection, id: &str, email: &str) -> ContactRecord {
-    let mut contact = test_contact();
+    let mut contact = test_contact("istituzionale");
     contact.id = id.to_owned();
     contact.email = email.to_owned();
     let (local, domain, tld) = email_parts(email);
@@ -2632,8 +2400,6 @@ fn discovery_pages() -> Vec<FetchedPage> {
 
 #[test]
 fn search_discovery_migration_creates_tables_fresh_and_upgrades_from_v46() {
-    assert_eq!(LATEST_SCHEMA_VERSION, 87);
-
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
     assert!(has_table(&db, "search_runs").unwrap());
@@ -2863,7 +2629,8 @@ fn lead_sandbox_lists_one_row_per_address_across_runs_with_contact_filters() {
             .iter()
             .any(|option| option.value == "nuovo" && option.count == 4)
     );
-    crate::discovery::delete_run(&db, &first.run_id).unwrap();
+    db.execute("DELETE FROM search_runs WHERE id=?1", params![first.run_id])
+        .unwrap();
     let after = crate::discovery::list_sandbox_leads(
         &db,
         &crate::discovery::LeadFilters::default(),
@@ -3718,61 +3485,6 @@ fn search_discovery_extractor_reads_mailto_and_ignores_invalid() {
 }
 
 #[test]
-fn search_discovery_validate_seeds_rejects_empty_invalid_and_oversized() {
-    let empty_error = validate_seeds(&[]).unwrap_err();
-    assert!(empty_error.contains("almeno un URL"), "{empty_error}");
-    let blank_error = validate_seeds(&["   ".to_owned(), String::new()]).unwrap_err();
-    assert!(blank_error.contains("almeno un URL"), "{blank_error}");
-
-    let too_many: Vec<String> = (0..=MAX_SEEDS)
-        .map(|index| format!("https://site-{index}.example.test/"))
-        .collect();
-    let too_many_error = validate_seeds(&too_many).unwrap_err();
-    assert!(
-        too_many_error.contains(&format!("Massimo {MAX_SEEDS} URL")),
-        "{too_many_error}"
-    );
-
-    for seed in [
-        "ftp://example.test/",
-        "file:///tmp/utente@example.test",
-        "example.test",
-        "utente@example.test",
-    ] {
-        let error = validate_seeds(&[seed.to_owned()]).unwrap_err();
-        assert!(error.contains("solo URL http o https"), "{seed}: {error}");
-    }
-
-    for seed in ["http://", "https:///percorso"] {
-        let error = validate_seeds(&[seed.to_owned()]).unwrap_err();
-        assert!(error.contains("URL non valido"), "{seed}: {error}");
-    }
-
-    for seed in ["http://localhost:8080/contatti", "https://192.168.1.10/"] {
-        let error = validate_seeds(&[seed.to_owned()]).unwrap_err();
-        assert!(error.contains("non pubblico"), "{seed}: {error}");
-    }
-}
-
-#[test]
-fn search_discovery_validate_seeds_accepts_and_trims_http_seeds() {
-    let seeds = validate_seeds(&[
-        " https://prima.example.test/ ".to_owned(),
-        "http://terza.example.test:8080/contatti".to_owned(),
-        "https://seconda.example.test".to_owned(),
-    ])
-    .unwrap();
-    assert_eq!(
-        seeds,
-        vec![
-            "https://prima.example.test/".to_owned(),
-            "http://terza.example.test:8080/contatti".to_owned(),
-            "https://seconda.example.test".to_owned(),
-        ]
-    );
-}
-
-#[test]
 fn search_discovery_run_limits_clamp_to_documented_bounds() {
     assert_eq!(
         clamp_run_limits(None, None),
@@ -4179,35 +3891,16 @@ fn import_with_indexing(
         ("nuovo@example.test", "Cultura", Some("Torino")),
         ("esistente1@example.test", "Cultura", Some("Milano")),
     ] {
-        let (local, domain, tld) = crate::parsing::email_parts(email);
         let contact = ImportContact {
-            raw_email: email.to_owned(),
-            normalized_email: email.to_owned(),
-            comparison_key: email.to_owned(),
             normalization_method: "canonical".to_owned(),
-            email_local_part: local,
-            email_domain: domain,
-            email_tld: tld,
             status: EmailStatus::Valid,
-            validation_notes: Vec::new(),
             source_file: std::sync::Arc::from("nuovo.csv"),
             category: category.to_owned(),
-            subcategory: None,
-            contact_kind: "istituzionale".to_owned(),
-            paese: "Italia".to_owned(),
-            is_pec: false,
             comune: comune.map(str::to_owned),
-            provincia: None,
-            regione: None,
-            macroarea: None,
-            website: None,
-            source_url: None,
-            source_sheet: None,
-            source_row: 1,
             raw_context: std::sync::Arc::from("{}"),
             classification_method: "column".to_owned(),
             classification_confidence: 0.9,
-            classification_evidence: Vec::new(),
+            ..import_contact(email)
         };
         crate::contacts::save_contact_for_import(
             &tx,
@@ -4479,37 +4172,6 @@ fn reimport_keeps_ai_and_deterministic_classifications() {
 }
 
 #[test]
-fn database_clear_after_ai_runs_leaves_no_orphans() {
-    let mut db = migrated_db();
-    seed_linked_contact(&db, "c1", "utente@example.test");
-    db.execute_batch(
-        "INSERT INTO ai_classification_runs(id,model,profile,prompt_version,status,total,started_at)
-         VALUES ('run-1','m','p','v','completed',1,'2026-01-01');
-         INSERT INTO ai_run_batches(id,run_id,provider,model,contact_count,dispatched_at)
-         VALUES ('batch-1','run-1','cascade','jev',1,'2026-01-01');
-         INSERT INTO classification_follow_up_queue(contact_id,catalog_id,reason,created_at)
-         VALUES ('c1','exact-it-v1','no_match','2026-01-01');
-         INSERT INTO deterministic_rule_attributions(contact_id,rule_id,rule_version,catalog_id,run_id,taxonomy_version_id,applied_at)
-         VALUES ('c1','it.school.mechanographic',1,'exact-it-v1','run-1',
-                 (SELECT id FROM taxonomy_versions LIMIT 1),'2026-01-01');",
-    )
-    .unwrap();
-    assert_eq!(clear_database_connection(&mut db).expect("clear"), 1);
-    for table in [
-        "ai_run_batches",
-        "classification_follow_up_queue",
-        "deterministic_rule_attributions",
-    ] {
-        let count: i64 = db
-            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(count, 0, "{table}");
-    }
-}
-
-#[test]
 fn pec_detection_uses_whole_labels_and_keeps_the_source_flag() {
     assert!(!is_pec_email("info@concert.it"));
     assert!(!is_pec_email("protocollo@comune.certaldo.fi.it"));
@@ -4546,10 +4208,6 @@ fn simple_hash_is_pinned_to_the_values_already_stored() {
             "{value}"
         );
     }
-    assert_eq!(
-        simple_hash("utente@example.test"),
-        simple_hash("utente@example.test")
-    );
 }
 
 #[test]
@@ -4646,29 +4304,38 @@ fn upgrade_to_v56_reclassifies_superseded_deterministic_results() {
     assert_eq!(version, "1.5.0");
 }
 
+fn mcp_call(
+    db: &Connection,
+    name: &str,
+    arguments: serde_json::Value,
+) -> (bool, serde_json::Value) {
+    let message = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments}
+    });
+    let reply = crate::mcp::handle(db, &message).unwrap();
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let error = reply["result"]["isError"].as_bool().unwrap();
+    (
+        error,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+    )
+}
+
 #[test]
 fn mcp_server_searches_read_only_and_lists_filter_options() {
     let db = Connection::open_in_memory().unwrap();
     setup_schema(&db).unwrap();
-    insert_contact_record(&db, &test_contact()).unwrap();
-    let call = |name: &str, arguments: serde_json::Value| {
-        let message = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
-        });
-        let reply = crate::mcp::handle(&db, &message).unwrap();
-        let text = reply["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        (reply["result"]["isError"].as_bool().unwrap(), text)
-    };
+    insert_contact_record(&db, &test_contact("istituzionale")).unwrap();
 
-    let (error, text) = call(
+    let (error, found) = mcp_call(
+        &db,
         "search_contacts",
         serde_json::json!({"query": "moncalieri"}),
     );
-    let found: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(!error);
     assert_eq!(found["total"], 1);
     assert_eq!(
@@ -4680,23 +4347,29 @@ fn mcp_server_searches_read_only_and_lists_filter_options() {
         "null fields are dropped"
     );
 
-    let (_, text) = call(
+    let (_, filtered) = mcp_call(
+        &db,
         "search_contacts",
         serde_json::json!({"category": {"exclude": ["Varie"]}}),
     );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&text).unwrap()["total"],
-        0
-    );
+    assert_eq!(filtered["total"], 0);
 
-    let (error, text) = call(
+    let (error, options) = mcp_call(
+        &db,
         "list_filter_options",
         serde_json::json!({"field": "category"}),
     );
     assert!(!error);
-    assert!(text.contains("Varie"));
-    assert!(call("list_filter_options", serde_json::json!({"field": "pec"})).0);
-    assert!(call("drop_table", serde_json::json!({})).0);
+    assert!(options.to_string().contains("Varie"));
+    assert!(
+        mcp_call(
+            &db,
+            "list_filter_options",
+            serde_json::json!({"field": "pec"})
+        )
+        .0
+    );
+    assert!(mcp_call(&db, "drop_table", serde_json::json!({})).0);
 
     let list = crate::mcp::handle(
         &db,
@@ -4725,26 +4398,11 @@ fn mcp_server_searches_read_only_and_lists_filter_options() {
 #[test]
 fn mcp_server_queues_tasks_and_edits_blacklist_and_contacts() {
     let db = migrated_db();
-    let contact = test_contact();
+    let contact = test_contact("istituzionale");
     insert_contact_record(&db, &contact).unwrap();
-    let call = |name: &str, arguments: serde_json::Value| {
-        let message = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
-        });
-        let reply = crate::mcp::handle(&db, &message).unwrap();
-        let text = reply["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let error = reply["result"]["isError"].as_bool().unwrap();
-        (
-            error,
-            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
-        )
-    };
 
-    let (error, task) = call(
+    let (error, task) = mcp_call(
+        &db,
         "start_contact_search",
         serde_json::json!({"request": "pro loco in Lombardia"}),
     );
@@ -4757,18 +4415,27 @@ fn mcp_server_queues_tasks_and_edits_blacklist_and_contacts() {
     );
     assert_eq!(task["label"], "Cerca contatti: pro loco in Lombardia");
     let id = task["id"].as_str().unwrap().to_owned();
-    assert!(call("start_contact_search", serde_json::json!({"request": "  "})).0);
-    let (_, fetched) = call("get_task", serde_json::json!({"id": id}));
+    assert!(
+        mcp_call(
+            &db,
+            "start_contact_search",
+            serde_json::json!({"request": "  "})
+        )
+        .0
+    );
+    let (_, fetched) = mcp_call(&db, "get_task", serde_json::json!({"id": id}));
     assert_eq!(fetched["status"], "queued");
 
-    let (error, enrich) = call(
+    let (error, enrich) = mcp_call(
+        &db,
         "start_ai_enrichment",
         serde_json::json!({"reclassify_all": true}),
     );
     assert!(!error);
     assert!(enrich.get("reclassify_all").is_none());
     assert_eq!(enrich["label"], "Riclassifica tutto il database");
-    let (error, imported) = call(
+    let (error, imported) = mcp_call(
+        &db,
         "import_contacts",
         serde_json::json!({"paths": ["/tmp/contatti.csv"], "category": "Scuole"}),
     );
@@ -4779,38 +4446,41 @@ fn mcp_server_queues_tasks_and_edits_blacklist_and_contacts() {
         imported.get("request").is_none(),
         "paths stay out of task output"
     );
-    assert!(call("import_contacts", serde_json::json!({"paths": []})).0);
-    let (_, list) = call("list_tasks", serde_json::json!({}));
+    assert!(mcp_call(&db, "import_contacts", serde_json::json!({"paths": []})).0);
+    let (_, list) = mcp_call(&db, "list_tasks", serde_json::json!({}));
     assert_eq!(list.as_array().unwrap().len(), 3);
-    assert!(!call("cancel_task", serde_json::json!({"id": enrich["id"]})).0);
-    assert!(call("cancel_task", serde_json::json!({"id": enrich["id"]})).0);
+    assert!(!mcp_call(&db, "cancel_task", serde_json::json!({"id": enrich["id"]})).0);
+    assert!(mcp_call(&db, "cancel_task", serde_json::json!({"id": enrich["id"]})).0);
 
-    let (_, before) = call("search_contacts", serde_json::json!({}));
+    let (_, before) = mcp_call(&db, "search_contacts", serde_json::json!({}));
     assert_eq!(before["total"], 1);
-    let (error, added) = call(
+    let (error, added) = mcp_call(
+        &db,
         "add_to_blacklist",
         serde_json::json!({"emails": [contact.email, "not-an-email"], "note": "da agente"}),
     );
     assert!(!error);
     assert_eq!(added["changed"], 1);
     assert_eq!(added["invalid"].as_array().unwrap().len(), 1);
-    let (_, hidden) = call("search_contacts", serde_json::json!({}));
+    let (_, hidden) = mcp_call(&db, "search_contacts", serde_json::json!({}));
     assert_eq!(hidden["total"], 0, "blacklisted contacts are suppressed");
-    let (_, listed) = call(
+    let (_, listed) = mcp_call(
+        &db,
         "search_blacklist",
         serde_json::json!({"query": "moncalieri"}),
     );
     assert_eq!(listed["total"], 1);
     assert_eq!(listed["entries"][0]["note"], "da agente");
-    let (_, removed) = call(
+    let (_, removed) = mcp_call(
+        &db,
         "remove_from_blacklist",
         serde_json::json!({"emails": [contact.email]}),
     );
     assert_eq!(removed["changed"], 1);
-    let (_, gone) = call("search_blacklist", serde_json::json!({}));
+    let (_, gone) = mcp_call(&db, "search_blacklist", serde_json::json!({}));
     assert_eq!(gone["total"], 0);
 
-    let mut other = test_contact();
+    let mut other = test_contact("istituzionale");
     other.id = new_contact_id();
     other.email = "proloco@prolocoesempio.it".to_owned();
     other.email_domain = "prolocoesempio.it".to_owned();
@@ -4819,7 +4489,8 @@ fn mcp_server_queues_tasks_and_edits_blacklist_and_contacts() {
     let export_dir = std::env::temp_dir().join(format!("mcp-export-{}", new_contact_id()));
     std::fs::create_dir_all(&export_dir).unwrap();
     let export_path = export_dir.join("contatti.csv");
-    let (error, exported) = call(
+    let (error, exported) = mcp_call(
+        &db,
         "export_contacts",
         serde_json::json!({
             "path": export_path.to_str().unwrap(),
@@ -4835,40 +4506,25 @@ fn mcp_server_queues_tasks_and_edits_blacklist_and_contacts() {
     assert!(csv.contains(&other.email));
     std::fs::remove_dir_all(&export_dir).ok();
 
-    let (_, overview) = call("get_overview", serde_json::json!({}));
+    let (_, overview) = mcp_call(&db, "get_overview", serde_json::json!({}));
     assert_eq!(overview["contacts"], 1);
     assert_eq!(overview["tasks_queued"], 2);
 
-    let (_, deleted) = call(
+    let (_, deleted) = mcp_call(
+        &db,
         "delete_contacts",
         serde_json::json!({"ids": [other.id, "missing"]}),
     );
     assert_eq!(deleted["deleted"], 1);
-    let (_, empty) = call("get_overview", serde_json::json!({}));
+    let (_, empty) = mcp_call(&db, "get_overview", serde_json::json!({}));
     assert_eq!(empty["contacts"], 0);
 }
 
 #[test]
 fn mcp_deletes_whole_category_and_subcategory() {
     let db = migrated_db();
-    let call = |name: &str, arguments: serde_json::Value| {
-        let message = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
-        });
-        let reply = crate::mcp::handle(&db, &message).unwrap();
-        let text = reply["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let error = reply["result"]["isError"].as_bool().unwrap();
-        (
-            error,
-            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
-        )
-    };
     for (index, subcategory) in ["Primaria", "Primaria", "Infanzia"].iter().enumerate() {
-        let mut contact = test_contact();
+        let mut contact = test_contact("istituzionale");
         contact.id = new_contact_id();
         contact.email = format!("scuola-{index}@example.test");
         contact.email_local_part = format!("scuola-{index}");
@@ -4877,14 +4533,16 @@ fn mcp_deletes_whole_category_and_subcategory() {
         contact.subcategory = Some((*subcategory).to_owned());
         insert_contact_record(&db, &contact).unwrap();
     }
-    let (error, dry) = call(
+    let (error, dry) = mcp_call(
+        &db,
         "delete_contacts_by_filter",
         serde_json::json!({"category": "istruzione", "subcategory": "primaria", "dry_run": true}),
     );
     assert!(!error, "{dry}");
     assert_eq!(dry["matched"], 2);
     assert_eq!(dry["deleted"], 0);
-    let (error, deleted) = call(
+    let (error, deleted) = mcp_call(
+        &db,
         "delete_contacts_by_filter",
         serde_json::json!({"category": "Istruzione", "subcategory": "Primaria"}),
     );

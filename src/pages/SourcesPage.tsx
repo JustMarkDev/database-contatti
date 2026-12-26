@@ -33,6 +33,24 @@ const MANUAL_LIST = "Siti aggiunti";
 const MAX_SITES_TO_FIND = 200;
 const MAX_GAP_SEEDS = 500;
 
+function exploreQueued(
+  listName: string | null,
+  pagesPerSite: number,
+  pdfsPerSite: number,
+  maxCredits: number,
+) {
+  return exploreSeeds({
+    listName,
+    category: null,
+    subcategory: null,
+    regione: null,
+    limit: 50,
+    maxPages: pagesPerSite,
+    maxPdfs: pdfsPerSite,
+    maxCredits,
+  });
+}
+
 type Props = {
   active: boolean;
   embedded?: boolean;
@@ -140,14 +158,19 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
   useEffect(() => {
     if (!active) return;
     let unlisten: (() => void) | undefined;
+    let cancelled = false;
     void platform
       .listen<CrawlProgress>("lead-crawl-progress", (event) => {
         setProgress(event.payload.finished ? null : event.payload);
       })
       .then((cleanup) => {
-        unlisten = cleanup;
+        if (cancelled) cleanup();
+        else unlisten = cleanup;
       });
-    return () => unlisten?.();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, [active]);
 
   const statusById = new Map(statuses.map((row) => [row.source_id, row]));
@@ -236,16 +259,7 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
     });
     if (!confirmed) return;
     void perform("Leggo i siti in coda", async () => {
-      const summary = await exploreSeeds({
-        listName: null,
-        category: null,
-        subcategory: null,
-        regione: null,
-        limit: 50,
-        maxPages: pagesPerSite,
-        maxPdfs: pdfsPerSite,
-        maxCredits,
-      });
+      const summary = await exploreQueued(null, pagesPerSite, pdfsPerSite, maxCredits);
       return `${summary.lead_count.toLocaleString("it-IT")} indirizzi, ${summary.page_count.toLocaleString("it-IT")} pagine lette`;
     });
   }
@@ -274,16 +288,7 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
     });
     if (!confirmed) return;
     void perform(`Leggo ${list.list_name}`, async () => {
-      const summary = await exploreSeeds({
-        listName: list.list_name,
-        category: null,
-        subcategory: null,
-        regione: null,
-        limit: 50,
-        maxPages: pagesPerSite,
-        maxPdfs: pdfsPerSite,
-        maxCredits,
-      });
+      const summary = await exploreQueued(list.list_name, pagesPerSite, pdfsPerSite, maxCredits);
       return `${list.list_name}: ${summary.lead_count.toLocaleString("it-IT")} indirizzi, ${summary.page_count.toLocaleString("it-IT")} pagine lette`;
     });
   }

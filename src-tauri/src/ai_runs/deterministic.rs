@@ -20,46 +20,6 @@ pub(crate) fn evaluate_deterministic(
     .map(|matched| matched.result)
 }
 
-pub(crate) fn count_deterministic_catalog_matches(
-    db: &Connection,
-    catalog_id: &str,
-) -> Result<usize, String> {
-    let catalog = crate::deterministic_rules::catalog_by_id(db, catalog_id)?;
-    let compiled = catalog.compile();
-    let mut statement = db
-        .prepare(
-            "SELECT email,denomination,source_url FROM contacts WHERE contact_kind <> 'personale'",
-        )
-        .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })
-        .map_err(|error| error.to_string())?;
-    let mut matches = 0;
-    for row in rows {
-        let (email, denomination, source_url) = row.map_err(|error| error.to_string())?;
-        if matches!(
-            crate::deterministic_rules::evaluate_compiled(
-                &compiled,
-                crate::deterministic_rules::DeterministicEvidence {
-                    email: &email,
-                    denomination: denomination.as_deref(),
-                    source_url: source_url.as_deref(),
-                },
-            ),
-            Ok(Some(_))
-        ) {
-            matches += 1;
-        }
-    }
-    Ok(matches)
-}
-
 fn enqueue_deterministic_follow_up(
     tx: &rusqlite::Transaction<'_>,
     contact_id: &str,
@@ -182,6 +142,17 @@ pub(crate) fn run_deterministic_catalog_pass(
     let mut resolved_count = 0;
     let mut skipped_count = 0;
     let mut scanned_count = 0;
+    let emit = |scanned: usize, resolved: usize, skipped: usize| {
+        emit_deterministic_progress(
+            app,
+            report.processed + resolved + skipped,
+            total,
+            report.updated + resolved,
+            report.skipped + skipped,
+            scanned,
+            candidate_total,
+        );
+    };
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
@@ -219,15 +190,7 @@ pub(crate) fn run_deterministic_catalog_pass(
             let should_emit = scanned_count % 512 == 0 || scanned_count == candidate_total;
             let Some(compiled) = compiled.as_ref() else {
                 if should_emit {
-                    emit_deterministic_progress(
-                        app,
-                        report.processed + resolved_count + skipped_count,
-                        total,
-                        report.updated + resolved_count,
-                        report.skipped + skipped_count,
-                        scanned_count,
-                        candidate_total,
-                    );
+                    emit(scanned_count, resolved_count, skipped_count);
                 }
                 continue;
             };
@@ -268,15 +231,7 @@ pub(crate) fn run_deterministic_catalog_pass(
                             .map_err(|error| error.to_string())?;
                     }
                     if should_emit {
-                        emit_deterministic_progress(
-                            app,
-                            report.processed + resolved_count + skipped_count,
-                            total,
-                            report.updated + resolved_count,
-                            report.skipped + skipped_count,
-                            scanned_count,
-                            candidate_total,
-                        );
+                        emit(scanned_count, resolved_count, skipped_count);
                     }
                     continue;
                 }
@@ -295,15 +250,7 @@ pub(crate) fn run_deterministic_catalog_pass(
                             .map_err(|error| error.to_string())?;
                     }
                     if should_emit {
-                        emit_deterministic_progress(
-                            app,
-                            report.processed + resolved_count + skipped_count,
-                            total,
-                            report.updated + resolved_count,
-                            report.skipped + skipped_count,
-                            scanned_count,
-                            candidate_total,
-                        );
+                        emit(scanned_count, resolved_count, skipped_count);
                     }
                     continue;
                 }
@@ -386,15 +333,7 @@ pub(crate) fn run_deterministic_catalog_pass(
                     skipped_count += 1;
                 }
                 if should_emit {
-                    emit_deterministic_progress(
-                        app,
-                        report.processed + resolved_count + skipped_count,
-                        total,
-                        report.updated + resolved_count,
-                        report.skipped + skipped_count,
-                        scanned_count,
-                        candidate_total,
-                    );
+                    emit(scanned_count, resolved_count, skipped_count);
                 }
                 continue;
             }
@@ -410,15 +349,7 @@ pub(crate) fn run_deterministic_catalog_pass(
                 .map_err(|error| error.to_string())?;
                 skipped_count += 1;
                 if should_emit {
-                    emit_deterministic_progress(
-                        app,
-                        report.processed + resolved_count + skipped_count,
-                        total,
-                        report.updated + resolved_count,
-                        report.skipped + skipped_count,
-                        scanned_count,
-                        candidate_total,
-                    );
+                    emit(scanned_count, resolved_count, skipped_count);
                 }
                 continue;
             }
@@ -466,15 +397,7 @@ pub(crate) fn run_deterministic_catalog_pass(
                 resolved_count += 1;
             }
             if should_emit {
-                emit_deterministic_progress(
-                    app,
-                    report.processed + resolved_count + skipped_count,
-                    total,
-                    report.updated + resolved_count,
-                    report.skipped + skipped_count,
-                    scanned_count,
-                    candidate_total,
-                );
+                emit(scanned_count, resolved_count, skipped_count);
             }
         }
     }

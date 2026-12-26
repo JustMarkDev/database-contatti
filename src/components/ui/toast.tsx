@@ -243,10 +243,6 @@ function shorthand(type: "success" | "error" | "warning" | "info") {
 }
 
 export const toast = Object.assign(manager.add, {
-  add: manager.add,
-  close: manager.close,
-  update: manager.update,
-  promise: manager.promise,
   success: shorthand("success"),
   error: shorthand("error"),
   warning: shorthand("warning"),

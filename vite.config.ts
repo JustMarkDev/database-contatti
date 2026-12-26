@@ -130,15 +130,6 @@ export default defineConfig(() => ({
         test: {
           name: "dom",
           setupFiles: "./src/test/setup.ts",
-          forceRerunTriggers: [
-            "**/package.json",
-            "**/vitest.config.*",
-            "**/vite.config.*",
-            "**/index.html",
-            "**/src/**/*.css",
-            "**/src/test/setup.ts",
-            "**/src/lib/windowChrome.ts",
-          ],
           exclude: [
             "**/node_modules/**",
             "**/.git/**",
@@ -155,7 +146,6 @@ export default defineConfig(() => ({
       {
         test: {
           name: "browser",
-          dir: "src",
           include: ["components/MultiFilter.test.tsx", "features/htmlLayout.test.ts"],
           browser: {
             enabled: true,

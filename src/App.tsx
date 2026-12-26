@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { restoreAutomationPrefs } from "./api/agentTasks";
 import { createPortal } from "react-dom";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -111,7 +111,7 @@ function TitlebarSidebarTrigger({ className }: { className?: string }) {
 }
 
 function WindowChrome({ overlay }: { overlay: boolean }) {
-  if (!overlay || typeof document === "undefined") return null;
+  if (!overlay) return null;
   return createPortal(
     <div className="window-chrome-layer window-chrome-overlay" aria-hidden="true">
       <div className="window-drag-region" data-tauri-drag-region aria-hidden="true" />
@@ -120,11 +120,9 @@ function WindowChrome({ overlay }: { overlay: boolean }) {
   );
 }
 
-function SidebarBrand({ overlay }: { overlay: boolean }) {
+function SidebarBrand() {
   return (
-    <div
-      className={cn("brand", overlay && "brand-overlay", "group-data-[collapsible=icon]:hidden")}
-    >
+    <div className={cn("brand", "group-data-[collapsible=icon]:hidden")}>
       <strong>Database Contatti</strong>
     </div>
   );
@@ -190,7 +188,7 @@ export default function App() {
   const [loadedPages, setLoadedPages] = useState<Set<DeferredPage>>(() => new Set());
   const [activity, setActivity] = useState<string | null>(null);
   const busy = activity !== null;
-  const setBusy = useCallback((value: string | false) => setActivity(value || null), []);
+  const setBusy = (value: string | false) => setActivity(value || null);
   const [databaseTotal, setDatabaseTotal] = useState(0);
   const [blacklistCount, setBlacklistCount] = useState(0);
   const [reviewCount, setReviewCount] = useState(0);
@@ -218,17 +216,14 @@ export default function App() {
     document.documentElement.dataset.windowChrome = resolveWindowChrome();
   }, []);
 
-  const updateSummary = useCallback(
-    (contacts: number, blacklist: number, nextReviewCount: number) => {
-      setDatabaseTotal(contacts);
-      setBlacklistCount(blacklist);
-      setReviewCount(nextReviewCount);
-    },
-    [],
-  );
-  const updateBlacklistCount = useCallback((value: number) => setBlacklistCount(value), []);
-  const updateReviewCount = useCallback((value: number) => setReviewCount(value), []);
-  const reloadContacts = useCallback(() => setDatabaseRefreshKey((value) => value + 1), []);
+  const updateSummary = (contacts: number, blacklist: number, nextReviewCount: number) => {
+    setDatabaseTotal(contacts);
+    setBlacklistCount(blacklist);
+    setReviewCount(nextReviewCount);
+  };
+  const updateBlacklistCount = (value: number) => setBlacklistCount(value);
+  const updateReviewCount = (value: number) => setReviewCount(value);
+  const reloadContacts = () => setDatabaseRefreshKey((value) => value + 1);
   useEffect(() => {
     const sync = () => {
       syncEmailSuppressions().then(
@@ -242,33 +237,30 @@ export default function App() {
     const timer = window.setInterval(sync, 5 * 60_000);
     return () => window.clearInterval(timer);
   }, [reloadContacts]);
-  const updateExport = useCallback((value: ExportReport) => {
+  const updateExport = (value: ExportReport) => {
     toast.success(`Esportazione completata: ${value.rows_written.toLocaleString("it-IT")} righe`, {
       description: `File salvato in ${value.path}.`,
     });
-  }, []);
-  const handleDatabaseRestored = useCallback(async () => {
+  };
+  const handleDatabaseRestored = async () => {
     setDatabaseRefreshKey((value) => value + 1);
     try {
       const data = await refreshDashboard(emptyFilters());
       updateSummary(data.database_total, data.blacklist_count, data.pending_review_count);
     } catch {}
-  }, [updateSummary]);
-  const activatePage = useCallback(
-    (page: Page) => {
-      if (page !== "contacts") {
-        setLoadedPages((previous) => {
-          if (previous.has(page)) return previous;
-          const next = new Set(previous);
-          next.add(page);
-          return next;
-        });
-      }
-      if (page === "contacts" && activePage !== "contacts") setContactsView("rubrica");
-      setActivePage(page);
-    },
-    [activePage],
-  );
+  };
+  const activatePage = (page: Page) => {
+    if (page !== "contacts") {
+      setLoadedPages((previous) => {
+        if (previous.has(page)) return previous;
+        const next = new Set(previous);
+        next.add(page);
+        return next;
+      });
+    }
+    if (page === "contacts" && activePage !== "contacts") setContactsView("rubrica");
+    setActivePage(page);
+  };
 
   return (
     <TooltipProvider>
@@ -279,7 +271,7 @@ export default function App() {
         <Sidebar role="navigation" aria-label="Menu principale" collapsible="icon">
           <SidebarHeader>
             <div className="sidebar-header-row">
-              <SidebarBrand overlay={overlayChrome} />
+              <SidebarBrand />
               <TitlebarSidebarTrigger className="sidebar-header-toggle" />
             </div>
           </SidebarHeader>

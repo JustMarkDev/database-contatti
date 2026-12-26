@@ -59,7 +59,7 @@ fn model(taxonomy: &crate::lead_ai::Taxonomy, name: &str, effort: Option<&str>) 
     }
 }
 
-fn known_emails(db: &Connection, host: &str) -> HashSet<String> {
+pub(super) fn known_emails(db: &Connection, host: &str) -> HashSet<String> {
     let mut statement = db
         .prepare("SELECT lower(email) FROM contacts WHERE lower(email_domain||email_tld)=?1")
         .expect("known query");
@@ -142,7 +142,7 @@ fn job() -> CrawlJob {
 }
 
 #[tokio::test]
-#[ignore = "live context.dev + OpenCode check, spends context.dev credits; see the module docs"]
+#[ignore = "live context.dev + OpenCode check, spends context.dev credits"]
 async fn contextdev_live_crawl_check() {
     let key = std::env::var("CONTEXT_DEV_API_KEY").expect("CONTEXT_DEV_API_KEY");
     let path = std::env::var("CONTEXT_DEV_SPIKE_DB").expect("CONTEXT_DEV_SPIKE_DB");
@@ -475,15 +475,8 @@ fn mailbox_kind(email: &str) -> &'static str {
     }
 }
 
-fn is_pec(email: &str) -> bool {
-    let domain = email.rsplit('@').next().unwrap_or("");
-    ["pec", "legalmail", "postecert", "cert"]
-        .iter()
-        .any(|word| domain.contains(word))
-}
-
 #[tokio::test]
-#[ignore = "live context.dev check, spends context.dev credits; see the module docs"]
+#[ignore = "live context.dev check, spends context.dev credits"]
 async fn contextdev_live_page_depth() {
     let key = std::env::var("CONTEXT_DEV_API_KEY").expect("CONTEXT_DEV_API_KEY");
     let path = std::env::var("CONTEXT_DEV_SPIKE_DB").expect("CONTEXT_DEV_SPIKE_DB");
@@ -687,7 +680,7 @@ async fn contextdev_live_page_depth() {
                     "personal" => cell.new_personal += 1,
                     _ => {}
                 }
-                cell.new_pec += usize::from(is_pec(lead.email()));
+                cell.new_pec += usize::from(is_pec_email(lead.email()));
             }
             cell.credits += crawl.credits - (crawl.pages.len() - prefix.len()) as u64;
         }
@@ -778,7 +771,7 @@ async fn contextdev_live_page_depth() {
 }
 
 #[test]
-#[ignore = "reads the real database; see the module docs"]
+#[ignore = "reads the real database"]
 fn shared_sites_send_a_named_address_to_its_own_seed() {
     let path = std::env::var("CONTEXT_DEV_SPIKE_DB").expect("CONTEXT_DEV_SPIKE_DB");
     let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

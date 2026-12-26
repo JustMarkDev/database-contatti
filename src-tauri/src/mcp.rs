@@ -53,14 +53,8 @@ fn database_path() -> Result<PathBuf, String> {
     }
     let base = if cfg!(target_os = "macos") {
         std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
-    } else if cfg!(target_os = "windows") {
-        std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            })
+        std::env::var_os("APPDATA").map(PathBuf::from)
     };
     base.map(|base| base.join(APP_IDENTIFIER).join("contatti.sqlite3"))
         .ok_or_else(|| "Cartella dati non trovata: impostare DATABASE_CONTATTI_DB".to_owned())

@@ -100,6 +100,7 @@ struct ListFilters {
     macroarea: FieldFilter,
     provincia: FieldFilter,
     regione: FieldFilter,
+    comune: FieldFilter,
     pec: FieldFilter,
     classification_method: FieldFilter,
     classification_confidence: FieldFilter,
@@ -433,6 +434,7 @@ struct AiEnrichmentReport {
     misclassified: Vec<String>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize, Clone)]
 struct AiRollbackReport {
     reverted: usize,
@@ -617,23 +619,6 @@ pub struct TaxonomyResult {
     pub summary: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[cfg_attr(not(test), allow(dead_code))]
-struct AiContactSuggestion {
-    tipo_email: Option<String>,
-    categoria: Option<String>,
-    sottocategoria: Option<String>,
-    tipo_contatto: Option<String>,
-    paese: Option<String>,
-    comune: Option<String>,
-    provincia: Option<String>,
-    regione: Option<String>,
-    confidence: Option<f64>,
-    evidence: Option<Vec<String>>,
-    reason_code: Option<String>,
-    conflict_with_existing: Option<bool>,
-}
-
 #[derive(Debug, Serialize)]
 struct FilterOption {
     value: String,
@@ -650,6 +635,7 @@ struct FilterOptions {
     macroarea: Vec<FilterOption>,
     regione: Vec<FilterOption>,
     provincia: Vec<FilterOption>,
+    comune: Vec<FilterOption>,
     pec: Vec<FilterOption>,
     classification_method: Vec<FilterOption>,
     classification_confidence: Vec<FilterOption>,
@@ -777,12 +763,9 @@ pub mod benchmark;
 #[cfg(test)]
 pub mod benchmark_extended;
 pub mod blacklist;
-pub mod candidates;
-mod classification_benchmarks;
 mod classification_core;
 pub mod contacts;
 mod contextdev;
-mod contextdev_monitors;
 pub mod database;
 pub mod database_backup;
 pub mod deterministic_rules;
@@ -847,18 +830,6 @@ mod tests_schema;
 #[cfg(windows)]
 mod updater;
 
-#[cfg(feature = "fuzzing")]
-#[doc(hidden)]
-pub fn fuzz_parse_delimited(bytes: &[u8]) {
-    let file = ImportFile {
-        name: "fuzz.csv".to_owned(),
-        relative_path: "fuzz.csv".to_owned(),
-        bytes: bytes.to_vec(),
-        path: None,
-    };
-    let _ = parsing::parse_delimited_with_quoting(&file, b';', true);
-}
-
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -886,18 +857,12 @@ pub fn run() {
             agent_tasks::sync_automation_prefs,
             agent_tasks::get_automation_prefs,
             agent_tasks::mcp_command,
-            imports::import_contact_path,
             imports::import_contact_paths,
             imports::control_import,
             imports::list_contacts,
-            candidates::list_candidates,
-            imports::export_contacts_csv,
             imports::export_contact_emails_csv,
-            discovery::start_search_run,
             discovery::list_search_leads,
             discovery::get_lead_filter_options,
-            discovery::list_search_runs,
-            discovery::delete_search_run,
             discovery::export_search_leads_txt,
             discovery::promote_search_leads,
             lead_directories::list_lead_directories,
@@ -905,11 +870,7 @@ pub fn run() {
             lead_crawl::list_subcategory_coverage,
             lead_crawl::source_totals,
             lead_crawl::source_statuses,
-            lead_crawl::coverage_report,
-            lead_crawl::reset_directory_cursors,
-            lead_crawl::delete_seed_list,
             lead_crawl::add_contact_seeds,
-            lead_crawl::add_seed_urls,
             lead_crawl::explore_seeds,
             lead_crawl::explore_directory,
             lead_crawl::find_seed_sites,
@@ -918,68 +879,37 @@ pub fn run() {
             search_pause::pause_search,
             search_pause::get_paused_search,
             search_pause::clear_paused_search,
-            lead_crawl::list_lead_taxonomy,
             lead_candidates::discover_by_search,
             lead_candidates::discover_by_maps,
             contextdev::get_contextdev_settings,
             contextdev::get_contextdev_usage,
-            lead_crawl::estimate_explore,
-            lead_candidates::list_channel_yields,
             contextdev::set_contextdev_settings,
             contextdev::get_contextdev_api_key,
             contextdev::set_contextdev_api_key,
             contextdev::get_contextdev_usage_history,
-            contextdev_monitors::get_contextdev_monitors,
-            contextdev_monitors::sync_contextdev_monitors,
-            contextdev_monitors::set_contextdev_monitor,
-            contextdev_monitors::read_monitor_updates,
             imports::get_filter_options,
             imports::refresh_dashboard,
-            imports::delete_contact,
-            imports::delete_all_invalid,
-            imports::clear_database,
             database_backup::export_database_backup,
             database_backup::import_database_backup,
             ai_commands::start_ai_classification,
-            ai_commands::start_deterministic_classification,
-            ai_commands::start_geographic_enrichment,
             ai_runs::resume_ai_classification,
-            ai_runs::get_ai_run_status,
             ai_runs::list_ai_runs,
-            ai_runs::delete_ai_run,
             ai_runs::get_resumable_ai_run,
             ai_runs::pause_ai_classification,
             ai_runs::cancel_ai_classification,
-            ai_runs::reset_ai_classification,
-            ai_runs::rollback_ai_run,
-            ai_runs::rollback_ai_runs,
             ai_runs::list_ai_field_changes,
-            ai_runs::list_ai_run_batches,
-            ai_runs::list_ai_run_failures,
-            ai_commands::retry_failed_contacts,
-            ai_commands::start_deterministic_recheck,
-            classification_benchmarks::run_classification_benchmark,
-            classification_benchmarks::list_classification_benchmarks,
-            classification_benchmarks::pause_classification_benchmark,
-            classification_benchmarks::resume_classification_benchmark,
-            classification_benchmarks::cancel_classification_benchmark,
             ai_opencode::detect_opencode,
             ai_subq::detect_subq,
             ai_subq::get_subq_api_key,
             ai_subq::set_subq_api_key,
-            deterministic_rules::list_deterministic_catalogs,
-            deterministic_rules::activate_deterministic_catalog,
             ai_runs::list_classification_reviews,
             ai_runs::approve_classification_review,
             ai_runs::reject_classification_review,
             blacklist::import_blacklist_paths,
             blacklist::list_blacklist,
-            imports::export_blacklist_csv,
             imports::export_blacklist_emails_csv,
             blacklist::add_blacklist_entry,
             blacklist::remove_blacklist_entry,
-            blacklist::clear_blacklist,
-            blacklist::get_blacklist_stats,
             email_campaigns::get_email_setup,
             email_documents::extract_email_document,
             email_documents::read_proposal_file,

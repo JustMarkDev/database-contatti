@@ -1,3 +1,4 @@
+use crate::{ContactRecord, EmailStatus};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -148,4 +149,60 @@ pub(crate) fn migrated_db_at(path: &Path) -> Connection {
     db.execute_batch("PRAGMA foreign_keys=ON;")
         .expect("foreign keys");
     db
+}
+
+pub(crate) fn open_bench_db() -> Connection {
+    let mut db = Connection::open_in_memory().expect("memory db");
+    crate::schema::migrate_database(&mut db, None, false).expect("migrate");
+    db
+}
+
+pub(crate) fn synthetic_email(case_id: &str, index: usize) -> String {
+    let slug = case_id
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect::<String>();
+    format!("utente{index}-{slug}@example.test")
+}
+
+pub(crate) fn test_contact(kind: &str) -> ContactRecord {
+    ContactRecord {
+        id: "contact-1".to_owned(),
+        email: "protocollo@comune.moncalieri.to.it".to_owned(),
+        email_local_part: "protocollo".to_owned(),
+        email_domain: "comune.moncalieri.to".to_owned(),
+        email_tld: ".it".to_owned(),
+        status: EmailStatus::Valid,
+        validation_notes: Vec::new(),
+        source_file: "test.txt".to_owned(),
+        category: "Varie".to_owned(),
+        subcategory: None,
+        contact_kind: kind.to_owned(),
+        paese: "Italia".to_owned(),
+        is_pec: false,
+        comune: None,
+        provincia: None,
+        regione: None,
+        macroarea: None,
+        website: None,
+        source_url: None,
+        category_id: None,
+        subcategory_id: None,
+        classification_method: "legacy".to_owned(),
+        classification_confidence: 0.0,
+        classification_evidence: Vec::new(),
+        needs_review: false,
+        classification_hash: None,
+        taxonomy_version_id: None,
+        taxonomy_version: None,
+        classification_state: "unprocessed".to_owned(),
+        classification_state_reason: None,
+    }
+}
+
+pub(crate) fn migration_test_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "database-contatti-{name}-{}.sqlite3",
+        uuid::Uuid::new_v4()
+    ))
 }

@@ -411,7 +411,6 @@ fn text_field(value: &Value, key: &str) -> Option<String> {
 pub(crate) struct LeadPlan {
     pub(crate) category: Option<String>,
     pub(crate) subcategory: Option<String>,
-    #[serde(default)]
     pub(crate) subcategories: Vec<String>,
     pub(crate) regione: Option<String>,
     pub(crate) source_ids: Vec<String>,
@@ -497,7 +496,7 @@ pub(crate) fn parse_plan(
             wanted_subcategories.push(value.to_owned());
         }
     }
-    let mut subcategories = category
+    let subcategories = category
         .map(|(_, allowed)| {
             wanted_subcategories
                 .iter()
@@ -516,10 +515,6 @@ pub(crate) fn parse_plan(
         })
         .unwrap_or_default();
     let subcategory = subcategories.first().cloned();
-    if let Some(primary) = subcategory.clone() {
-        subcategories.retain(|name| name != &primary);
-        subcategories.insert(0, primary);
-    }
     let regione = text_field(answer, "regione").and_then(|wanted| {
         crate::parsing::REGIONS
             .iter()

@@ -85,11 +85,6 @@ const expectedKind = (value: Kind) => {
   return value;
 };
 
-export const formatterOutputsAreStrings = () =>
-  typeof formatClassificationMethod(method) === "string" &&
-  typeof formatContactKind(kind) === "string" &&
-  typeof formatClassification(method, state) === "string";
-
 export const untrustedMatchesKnownStates = () =>
   isUntrustedClassification(state) === (expectedWarning(state) !== "");
 
