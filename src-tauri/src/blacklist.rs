@@ -17,6 +17,40 @@ pub(crate) fn suppress_blacklisted_email(
     suppress_blacklisted_keys(db, &[comparison_key.to_owned()], source_file, created_at)
 }
 
+const FULLY_BLACKLISTED_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM blacklist WHERE normalized_email=?1 COLLATE NOCASE)
+     AND EXISTS (SELECT 1 FROM suppressions
+                 WHERE comparison_key=?1 COLLATE NOCASE AND lifted_at IS NULL
+                   AND reason IN ('blacklist','non_contact_mailbox'))
+     AND NOT EXISTS (SELECT 1 FROM contacts WHERE email_comparison_key=?1 COLLATE NOCASE)
+     AND NOT EXISTS (SELECT 1 FROM contacts WHERE email=?1 COLLATE NOCASE)
+     AND NOT EXISTS (
+         SELECT 1 FROM email_candidates ec
+         WHERE ec.comparison_key=?1 COLLATE NOCASE
+           AND coalesce(ec.disposition_reason,'')<>'non_contact_mailbox'
+           AND NOT (ec.status='suppressed' AND ec.candidate_status='suppressed'
+                    AND ec.current_disposition='suppressed' AND ec.disposition_reason IS 'blacklist'
+                    AND ec.contact_id IS NULL AND ec.outreach_eligible=0
+                    AND EXISTS (SELECT 1 FROM candidate_dispositions cd
+                                WHERE cd.candidate_id=ec.id AND cd.is_current=1
+                                  AND cd.disposition='suppressed' AND cd.reason_code='blacklist')))
+     AND NOT EXISTS (
+         SELECT 1 FROM email_candidates ec
+         WHERE ec.canonical_email=?1 COLLATE NOCASE
+           AND coalesce(ec.disposition_reason,'')<>'non_contact_mailbox'
+           AND NOT (ec.status='suppressed' AND ec.candidate_status='suppressed'
+                    AND ec.current_disposition='suppressed' AND ec.disposition_reason IS 'blacklist'
+                    AND ec.contact_id IS NULL AND ec.outreach_eligible=0
+                    AND EXISTS (SELECT 1 FROM candidate_dispositions cd
+                                WHERE cd.candidate_id=ec.id AND cd.is_current=1
+                                  AND cd.disposition='suppressed' AND cd.reason_code='blacklist')))";
+
+pub(crate) fn is_fully_blacklisted(db: &Connection, key: &str) -> Result<bool, String> {
+    db.prepare_cached(FULLY_BLACKLISTED_SQL)
+        .and_then(|mut statement| statement.query_row(params![key], |row| row.get(0)))
+        .map_err(|err| err.to_string())
+}
+
 fn stage_blacklist_keys(db: &Connection, keys: &[String]) -> Result<(), String> {
     db.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS blacklist_keys(key TEXT PRIMARY KEY);
@@ -1075,6 +1109,24 @@ mod tests {
                 "{steps:?}"
             );
         }
+        let steps = plan(
+            &db,
+            &FULLY_BLACKLISTED_SQL.replace("?1", "'someone@example.test'"),
+        );
+        assert!(
+            steps
+                .iter()
+                .all(|step| !step.starts_with("SCAN ") || step == "SCAN CONSTANT ROW"),
+            "{steps:?}"
+        );
+        for index in [
+            "idx_contacts_comparison_key_nocase",
+            "idx_contacts_email_nocase",
+            "idx_candidates_comparison_nocase",
+            "idx_candidates_canonical_nocase",
+        ] {
+            assert!(steps.iter().any(|step| step.contains(index)), "{steps:?}");
+        }
     }
 
     fn seeded_database() -> Connection {
@@ -1112,6 +1164,185 @@ mod tests {
         )
         .expect("candidate");
         db
+    }
+
+    const KEY: &str = "keep@example.test";
+
+    fn sync(db: &mut Connection, emails: &[&str]) -> usize {
+        let emails = emails
+            .iter()
+            .map(|email| ((*email).to_owned(), "Disiscritto".to_owned()))
+            .collect::<Vec<_>>();
+        crate::email_campaigns::record_suppressions(db, &emails).expect("sync")
+    }
+
+    fn sync_without_skip(db: &Connection) {
+        db.execute(
+            "INSERT OR IGNORE INTO blacklist(normalized_email,source_file,imported_at,note)
+             VALUES (?1,'nightmail','2026-02-02T00:00:00Z','Disiscritto')",
+            params![KEY],
+        )
+        .expect("blacklist");
+        suppress_blacklisted_email(db, KEY, "nightmail", "2026-02-02T00:00:00Z").expect("suppress");
+    }
+
+    fn history_rows(db: &Connection) -> i64 {
+        db.query_row("SELECT COUNT(*) FROM candidate_dispositions", [], |row| {
+            row.get(0)
+        })
+        .expect("history")
+    }
+
+    fn snapshot(db: &Connection) -> Vec<String> {
+        [
+            "SELECT json_array('blacklist',normalized_email,source_file,note) FROM blacklist ORDER BY 1",
+            "SELECT json_array('suppression',comparison_key,canonical_email,reason,source_authority,lifted_at IS NULL)
+             FROM suppressions ORDER BY 1",
+            "SELECT json_array('contact',id,email,suppression_status,is_exportable) FROM contacts ORDER BY 1",
+            "SELECT json_array('candidate',ec.id,ec.status,ec.candidate_status,ec.current_disposition,
+                    ec.disposition_reason,ec.contact_id,ec.outreach_eligible,ec.quality_score,
+                    ec.score_factors_json,cd.disposition,cd.reason_code)
+             FROM email_candidates ec
+             LEFT JOIN candidate_dispositions cd ON cd.candidate_id=ec.id AND cd.is_current=1
+             ORDER BY 1",
+        ]
+        .into_iter()
+        .flat_map(|sql| {
+            db.prepare(sql)
+                .expect("snapshot")
+                .query_map([], |row| row.get::<_, String>(0))
+                .expect("snapshot rows")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("snapshot values")
+        })
+        .collect()
+    }
+
+    #[test]
+    fn repeat_sync_adds_no_history() {
+        let mut db = seeded_database();
+        assert_eq!(sync(&mut db, &[KEY]), 1);
+        let (rows, state) = (history_rows(&db), snapshot(&db));
+        for _ in 0..3 {
+            assert_eq!(sync(&mut db, &["Keep@Example.test"]), 0);
+        }
+        assert_eq!(history_rows(&db), rows);
+        assert_eq!(snapshot(&db), state);
+    }
+
+    #[test]
+    fn email_in_both_lists_is_processed_once() {
+        let mut db = seeded_database();
+        assert_eq!(sync(&mut db, &[KEY, "KEEP@example.test"]), 1);
+        assert_eq!(history_rows(&db), 1);
+    }
+
+    #[test]
+    fn sync_skip_matches_full_suppression_in_every_state() {
+        const CONTACT: &str = "INSERT INTO contacts(
+                id,email,email_local_part,email_domain,email_tld,status,validation_notes,
+                source_file,category,email_comparison_key
+             ) VALUES";
+        const AUTOMATED: &str =
+            "UPDATE candidate_dispositions SET reason_code='non_contact_mailbox';
+             UPDATE email_candidates SET disposition_reason='non_contact_mailbox';
+             UPDATE suppressions SET reason='non_contact_mailbox';";
+        let by_key = format!(
+            "{CONTACT} ('contact-2','other@example.test','other','example.test','.test','valid','[]','x.csv','Scuole','KEEP@example.test')"
+        );
+        let by_email = format!(
+            "{CONTACT} ('contact-2','Keep@Example.test','keep','example.test','.test','valid','[]','x.csv','Scuole',NULL)"
+        );
+        let linked = format!(
+            "{CONTACT} ('contact-2','keep@example.test','keep','example.test','.test','valid','[]','x.csv','Scuole','keep@example.test');
+             UPDATE candidate_dispositions SET disposition='linked',reason_code=NULL;
+             UPDATE email_candidates SET status='linked',candidate_status='linked',
+                 current_disposition='linked',disposition_reason=NULL,contact_id='contact-2'"
+        );
+        let mixed = "INSERT INTO email_candidates(
+                id,source_row_id,raw_email,canonical_email,comparison_key,normalization_method,
+                status,candidate_status,current_disposition,disposition_reason,occurrence_index,
+                first_seen_at,last_seen_at
+             ) VALUES ('candidate-2','row-1','keep@example.test','keep@example.test','keep@example.test','lowercase',
+                       'suppressed','suppressed','suppressed','non_contact_mailbox',1,
+                       '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+             UPDATE suppressions SET reason='non_contact_mailbox'";
+        let states: [(&str, &str, bool); 15] = [
+            ("already suppressed", "", true),
+            (
+                "candidate suppressed as manual",
+                "UPDATE candidate_dispositions SET reason_code='manual';
+                 UPDATE email_candidates SET disposition_reason='manual'",
+                false,
+            ),
+            (
+                "manual suppression",
+                "UPDATE suppressions SET reason='manual'",
+                false,
+            ),
+            (
+                "no current history",
+                "UPDATE candidate_dispositions SET is_current=0",
+                false,
+            ),
+            ("lifted", "lift", false),
+            ("cleared", "clear", false),
+            ("contact by key", &by_key, false),
+            ("contact by email", &by_email, false),
+            ("contact linked", &linked, false),
+            (
+                "invalid candidate",
+                "UPDATE candidate_dispositions SET disposition='invalid_syntax',reason_code='syntax_invalid';
+                 UPDATE email_candidates SET status='invalid_syntax',candidate_status='invalid_syntax',
+                     current_disposition='invalid_syntax',disposition_reason='syntax_invalid'",
+                false,
+            ),
+            ("automated mailbox", AUTOMATED, true),
+            ("automated and blacklisted candidates", mixed, true),
+            (
+                "suppression lifted",
+                "UPDATE suppressions SET lifted_at='2026-02-01T00:00:00Z'",
+                false,
+            ),
+            ("suppression missing", "DELETE FROM suppressions", false),
+            ("blacklist row missing", "DELETE FROM blacklist", false),
+        ];
+        for (name, change, skipped) in states {
+            let prepare = || {
+                let mut db = seeded_database();
+                sync(&mut db, &[KEY]);
+                match change {
+                    "lift" => assert!(remove_blacklist_email(&db, KEY).expect("lift")),
+                    "clear" => assert_eq!(clear_blacklist_connection(&mut db).expect("clear"), 1),
+                    sql => db.execute_batch(sql).expect(name),
+                }
+                db
+            };
+            for clear in [false, true] {
+                let mut actual = prepare();
+                let mut expected = prepare();
+                assert_eq!(
+                    is_fully_blacklisted(&actual, KEY).expect("check"),
+                    skipped,
+                    "{name}"
+                );
+                sync(&mut actual, &[KEY]);
+                sync_without_skip(&expected);
+                assert_eq!(snapshot(&actual), snapshot(&expected), "{name}: sync");
+                for db in [&mut actual, &mut expected] {
+                    if clear {
+                        clear_blacklist_connection(db).expect("clear");
+                    } else {
+                        remove_blacklist_email(db, KEY).expect("lift");
+                    }
+                }
+                assert_eq!(
+                    snapshot(&actual),
+                    snapshot(&expected),
+                    "{name}: clear={clear}"
+                );
+            }
+        }
     }
 
     #[test]
