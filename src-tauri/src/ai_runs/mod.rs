@@ -40,9 +40,11 @@ pub(crate) const AI_PROFILE_LABEL: &str = "default";
 #[cfg(test)]
 mod taxonomy_result_tests {
     use super::{
-        AI_PROFILE_LABEL, classification_hash, classification_source_context, clean_source_path,
-        evaluate_deterministic, parse_geography_result, parse_taxonomy_result, taxonomy_boundary,
-        validate_geography_result, validate_taxonomy_result,
+        AI_PROFILE_LABEL, GeographicPlaceClaim, GeographicResult, apply_geography_result,
+        classification_hash, classification_input_hash, classification_source_context,
+        clean_source_path, evaluate_deterministic, parse_geography_result, parse_taxonomy_result,
+        refresh_classification_hash_after_geography, taxonomy_boundary, validate_geography_result,
+        validate_taxonomy_result,
     };
     use rusqlite::{Connection, params};
 
@@ -617,9 +619,11 @@ mod taxonomy_result_tests {
         let contact_id = "c1";
         db.execute(
             "INSERT INTO contacts(id, email, email_local_part, email_domain, email_tld, status, validation_notes,
-             source_file, category, subcategory, contact_kind, paese, is_pec)
+             source_file, category, subcategory, contact_kind, paese, is_pec,
+             denomination, address, postal_code, comune, provincia, regione, source_url)
              VALUES (?1, 'info@example.test', 'info', 'example.test', '.test', 'valid', '[]',
-             'Associazioni/Proloco.xlsx', 'Associazioni', 'Pro Loco', 'istituzionale', 'Italia', 0)",
+             'Associazioni/Proloco.xlsx', 'Associazioni', 'Pro Loco', 'istituzionale', 'Italia', 0,
+             'Pro Loco Esempio', 'Via Roma 1', '10121', 'Torino', 'TO', 'Piemonte', 'https://example.test/scheda')",
             params![contact_id],
         ).unwrap();
 
@@ -673,9 +677,59 @@ mod taxonomy_result_tests {
         let context_json = classification_source_context(&db, contact_id).unwrap();
         let records: Vec<serde_json::Value> = serde_json::from_str(&context_json).unwrap();
 
-        assert_eq!(records.len(), 1);
-        let r0 = &records[0];
-        assert_eq!(r0["source_id"].as_str().unwrap(), "cs1");
+        assert_eq!(records.len(), 2);
+        let canonical = &records[0];
+        assert_eq!(canonical["source_id"].as_str().unwrap(), "canonical_record");
+        assert_eq!(
+            canonical["source_path"].as_str().unwrap(),
+            "Database/canonical_contact"
+        );
+        assert_eq!(
+            canonical["source_url"].as_str().unwrap(),
+            "https://example.test/scheda"
+        );
+        let canonical_fields = canonical["fields"].as_object().unwrap();
+        assert_eq!(
+            canonical_fields.get("Email").unwrap().as_str().unwrap(),
+            "info@example.test"
+        );
+        assert_eq!(
+            canonical_fields
+                .get("Denominazione")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            "Pro Loco Esempio"
+        );
+        assert_eq!(
+            canonical_fields.get("Indirizzo").unwrap().as_str().unwrap(),
+            "Via Roma 1"
+        );
+        assert_eq!(
+            canonical_fields.get("CAP").unwrap().as_str().unwrap(),
+            "10121"
+        );
+        assert_eq!(
+            canonical_fields.get("Comune").unwrap().as_str().unwrap(),
+            "Torino"
+        );
+        assert_eq!(
+            canonical_fields.get("Provincia").unwrap().as_str().unwrap(),
+            "TO"
+        );
+        assert_eq!(
+            canonical_fields.get("Regione").unwrap().as_str().unwrap(),
+            "Piemonte"
+        );
+        assert_eq!(
+            canonical_fields.get("Sito Web").unwrap().as_str().unwrap(),
+            "https://example.test/scheda"
+        );
+
+        let r0 = records
+            .iter()
+            .find(|record| record["source_id"].as_str() == Some("cs1"))
+            .unwrap();
         assert_eq!(
             r0["source_path"].as_str().unwrap(),
             "Associazioni/Proloco.xlsx"
@@ -696,6 +750,84 @@ mod taxonomy_result_tests {
         assert!(!fields.contains_key("id"));
         assert!(!fields.contains_key("category"));
         assert_eq!(fields.get("Comune").unwrap().as_str().unwrap(), "Torino");
+    }
+
+    #[test]
+    fn classification_source_context_propagates_contact_query_errors() {
+        let db = Connection::open_in_memory().unwrap();
+        let error = classification_source_context(&db, "c1").unwrap_err();
+        assert!(
+            error.contains("no such table: contacts"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn geography_refresh_stores_hash_of_post_geography_context() {
+        let db = geography_db();
+        let contact = sample_contact("contact-geography-hash", "protocollo@example.test", "Varie");
+        crate::contacts::insert_contact_record(&db, &contact).unwrap();
+        db.execute(
+            "INSERT INTO ai_classification_runs(
+                id,model,profile,prompt_version,status,total,started_at
+             ) VALUES('run-geography-hash','test-model','default','taxonomy-v1','running',1,'now')",
+            [],
+        )
+        .unwrap();
+        let request = crate::AiClassificationRequest {
+            thinking: false,
+            context_size: 4096,
+            timeout_seconds: 60,
+            force: false,
+            mode: "fill".to_owned(),
+            selection: crate::ai_selection::ProviderSelection::default(),
+        };
+        let before_hash =
+            classification_input_hash(&db, &contact, "test-model", &request, "taxonomy-v1")
+                .unwrap();
+        let result = GeographicResult {
+            outcome: "proposal".to_owned(),
+            country: None,
+            claims: vec![GeographicPlaceClaim {
+                observed_place: "Torino".to_owned(),
+                level_hint: Some("municipality".to_owned()),
+                evidence: vec![crate::GroundedSourceReference {
+                    source_id: "canonical_record".to_owned(),
+                    field: "Denominazione".to_owned(),
+                    quote: "Torino".to_owned(),
+                }],
+            }],
+            summary: Some("Torino".to_owned()),
+        };
+        assert_eq!(
+            apply_geography_result(&db, &contact, &result, "run-geography-hash").unwrap(),
+            "updated"
+        );
+        refresh_classification_hash_after_geography(
+            &db,
+            &contact,
+            "test-model",
+            &request,
+            "taxonomy-v1",
+            "run-geography-hash",
+        )
+        .unwrap();
+        let refreshed = crate::load_ai_candidate(&db, &contact.id).unwrap();
+        assert_eq!(refreshed.comune.as_deref(), Some("Torino"));
+        assert_eq!(refreshed.provincia.as_deref(), Some("Torino"));
+        assert_eq!(refreshed.regione.as_deref(), Some("Piemonte"));
+        let expected_hash =
+            classification_input_hash(&db, &refreshed, "test-model", &request, "taxonomy-v1")
+                .unwrap();
+        assert_ne!(before_hash, expected_hash);
+        let stored_hash: Option<String> = db
+            .query_row(
+                "SELECT classification_hash FROM contacts WHERE id=?1",
+                params![contact.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_hash.as_deref(), Some(expected_hash.as_str()));
     }
 
     #[test]

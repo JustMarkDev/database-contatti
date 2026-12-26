@@ -508,6 +508,45 @@ pub(crate) fn apply_geography_result(
     Ok(if applied { "updated" } else { "skipped" })
 }
 
+pub(crate) fn refresh_classification_hash_after_geography(
+    db: &Connection,
+    contact: &ContactRecord,
+    model: &str,
+    request: &AiClassificationRequest,
+    catalog_version: &str,
+    run_id: &str,
+) -> Result<(), String> {
+    let refreshed = crate::load_ai_candidate(db, &contact.id)?;
+    let input_hash = classification_input_hash(db, &refreshed, model, request, catalog_version)?;
+    let previous_hash: Option<String> = db
+        .query_row(
+            "SELECT classification_hash FROM contacts WHERE id=?1",
+            params![contact.id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    record_ai_field_change(
+        db,
+        run_id,
+        contact,
+        FieldChange {
+            review_id: None,
+            field_name: "classification_hash",
+            old_value: previous_hash.as_deref(),
+            new_value: Some(&input_hash),
+            confidence: 1.0,
+            evidence: &[],
+            pending_review: false,
+        },
+    )?;
+    db.execute(
+        "UPDATE contacts SET classification_hash=?1 WHERE id=?2",
+        params![input_hash, contact.id],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 fn ensure_ai_classification_fallback(
     db: &Connection,
     contact: &ContactRecord,
