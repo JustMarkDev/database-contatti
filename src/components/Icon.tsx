@@ -12,6 +12,7 @@ import {
   File01Icon,
   FilterIcon,
   PlusSignIcon,
+  PencilEdit02Icon,
   ViewIcon,
   PauseIcon,
   PlayIcon,
@@ -40,6 +41,7 @@ export type IconName =
   | "delete"
   | "download"
   | "file"
+  | "edit"
   | "folder"
   | "filter"
   | "plus"
@@ -63,6 +65,7 @@ const icons: Record<IconName, IconSvgElement> = {
   delete: Delete02Icon,
   download: Download01Icon,
   file: File01Icon,
+  edit: PencilEdit02Icon,
   folder: FolderOpenIcon,
   filter: FilterIcon,
   plus: PlusSignIcon,

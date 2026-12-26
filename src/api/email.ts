@@ -61,6 +61,9 @@ export const reviseEmailCampaign = (input: {
 export const saveEmailDraft = (draft: EmailContent & { id: string | null }) =>
   invoke<DraftState>("save_email_draft", { draft });
 export const formatEmailHtml = (html: string) => invoke<string>("format_email_html", { html });
+export const emailImageData = (attachmentIds: string[]) =>
+  invoke<Record<string, string>>("email_image_data", { attachmentIds });
+export const warmEmailAi = () => invoke("warm_email_ai");
 export const loadEmailDraft = (campaignId: string) =>
   invoke<LoadedDraft>("load_email_draft", { campaignId });
 export const reviewEmailDraft = (campaignId: string) =>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { previewEmailClient } from "../api/email";
+import { HEAVY_IMAGE_SHARE, measureImageShare } from "../features/imageWeight";
 import type { ClientPreview, ContentCheck, DraftReview } from "../types";
 import { Icon } from "./Icon";
 import { Button } from "./ui/button";
@@ -13,108 +14,86 @@ export function gradeTone(grade: string | null | undefined) {
   return "bad";
 }
 
-const TEXT_CATEGORIES = ["content", "size", "rendering"];
-
 const points = (value: number) => value.toLocaleString("it-IT", { maximumFractionDigits: 1 });
 
 export function scoreReasons(check: ContentCheck) {
   const total = check.categories.reduce((sum, category) => sum + category.weight, 0) || 1;
   return check.categories
     .map((category) => {
-      const improvable = TEXT_CATEGORIES.includes(category.id);
       const findings = check.findings.filter((finding) => finding.category === category.id);
-      const reasons = findings
-        .filter((finding) => finding.severity !== "info")
-        .map(({ title, fixable, hint }) => ({
-          title,
-          problems: improvable && fixable ? [hint] : [],
-        }));
       const fixable = findings.filter((finding) => finding.fixable).map((finding) => finding.hint);
-      const covered = reasons.some((reason) => reason.problems.length > 0);
-      const general = findings.length > 0 ? fixable : [`${category.label}: ${category.score}/100`];
       return {
         id: category.id,
         label: category.label,
         lost: (category.weight * (100 - category.score)) / total,
-        reasons,
-        problems: improvable && !covered ? general : [],
+        reasons: findings
+          .filter((finding) => finding.severity !== "info")
+          .map((finding) => finding.title),
+        problems: findings.length > 0 ? fixable : [`${category.label}: ${category.score}/100`],
       };
     })
     .filter((row) => row.lost >= 0.05)
     .sort((a, b) => b.lost - a.lost);
 }
 
-type Improve = (problems: string[]) => void;
+const heavyImagesProblem = (share: number) =>
+  `Le immagini occupano circa il ${Math.round(share * 100)}% di quello che si vede: rimpiccioliscile ` +
+  "(width in percentuale) o affiancale al testo in colonne, senza toglierle e senza cambiare le parole.";
 
-function ImproveButton({
-  title,
-  problems,
-  disabled,
-  onImprove,
-}: {
-  title: string;
-  problems: string[];
-  disabled: boolean;
-  onImprove: Improve;
-}) {
-  if (problems.length === 0) return null;
-  return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-sm"
-      aria-label={`Migliora con l'IA: ${title}`}
-      disabled={disabled}
-      onClick={() => onImprove(problems)}
-    >
-      <Icon name="sparkle" size={14} className="size-3.5" />
-    </Button>
-  );
+function useImageShare(html: string) {
+  const [measured, setMeasured] = useState({ html: "", share: 0 });
+  useEffect(() => {
+    if (!html.includes("<img")) return;
+    return measureImageShare(html, (share) => setMeasured({ html, share }));
+  }, [html]);
+  return measured.html === html ? measured.share : 0;
 }
+
+type Improve = (problems: string[]) => void;
 
 function ScoreReasons({
   check,
+  share,
   busy,
   onImprove,
 }: {
   check: ContentCheck;
+  share: number;
   busy: boolean;
   onImprove: Improve;
 }) {
   const rows = scoreReasons(check);
+  const heavy = share > HEAVY_IMAGE_SHARE;
+  const problems = [
+    ...rows.flatMap((row) => row.problems),
+    ...(heavy ? [heavyImagesProblem(share)] : []),
+  ];
   return (
     <div className="email-score">
-      <strong>{rows.length === 0 ? "Voto pieno" : `${check.score}/100`}</strong>
-      {rows.length > 0 && (
+      <strong>{rows.length === 0 ? "Voto pieno" : `Contenuto e resa: ${check.score}/100`}</strong>
+      {(rows.length > 0 || heavy) && (
         <ul>
           {rows.map((row) => (
             <li key={row.id}>
               <span className="email-score-row">
-                <span className="email-score-reason">
-                  {row.label}
-                  <ImproveButton
-                    title={row.label}
-                    problems={row.problems}
-                    disabled={busy}
-                    onImprove={onImprove}
-                  />
-                </span>
+                <span>{row.label}</span>
                 <strong>−{points(row.lost)}</strong>
               </span>
               {row.reasons.map((reason) => (
-                <span key={reason.title} className="email-score-reason email-score-note">
-                  {reason.title}
-                  <ImproveButton
-                    title={reason.title}
-                    problems={reason.problems}
-                    disabled={busy}
-                    onImprove={onImprove}
-                  />
+                <span key={reason} className="email-score-note">
+                  {reason}
                 </span>
               ))}
             </li>
           ))}
+          {heavy && <li>Le immagini pesano più del testo</li>}
         </ul>
+      )}
+      {problems.length > 0 && (
+        <Button type="button" size="sm" disabled={busy} onClick={() => onImprove(problems)}>
+          <Icon name="sparkle" size={14} className="size-3.5" />
+          Migliora contenuto e resa
+        </Button>
       )}
     </div>
   );
@@ -122,12 +101,14 @@ function ScoreReasons({
 
 function Stamp({
   check,
+  html,
   busy,
   failed,
   error,
   onImprove,
 }: {
   check: ContentCheck | null;
+  html: string;
   busy: boolean;
   failed: boolean;
   error: string | null;
@@ -135,6 +116,7 @@ function Stamp({
 }) {
   const broken = failed && !busy;
   const [open, setOpen] = useState(false);
+  const share = useImageShare(html);
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
@@ -168,6 +150,7 @@ function Stamp({
         ) : check ? (
           <ScoreReasons
             check={check}
+            share={share}
             busy={busy}
             onImprove={(problems) => {
               setOpen(false);
@@ -377,6 +360,7 @@ export function EmailPreview({
         </div>
         <Stamp
           check={review?.check ?? null}
+          html={review?.html ?? ""}
           busy={busy}
           failed={Boolean(error)}
           error={error}

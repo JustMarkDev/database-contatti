@@ -724,6 +724,7 @@ export type CampaignAudience = {
   groups: AudienceGroup[];
   list?: RecipientList;
   combine?: boolean;
+  includePec?: boolean;
 };
 
 export type AudienceChange = { audience: CampaignAudience; summary: string };
@@ -762,6 +763,7 @@ export type AudiencePreview = {
   sample: string[];
   recentlyMailed: number;
   personal?: number;
+  pec?: number;
   list?: {
     uploaded: number;
     blacklisted: number;
@@ -861,7 +863,13 @@ export type EmailDocument = {
 
 export type ProposalFile = { kind: "image" | "style"; content: string };
 
-export type Revision = { subject: string; previewText: string; html: string; changes: string[] };
+export type Revision = {
+  subject: string;
+  previewText: string;
+  html: string;
+  changes: string[];
+  images?: EmailImage[];
+};
 
 export type CheckFinding = {
   ruleId: string;

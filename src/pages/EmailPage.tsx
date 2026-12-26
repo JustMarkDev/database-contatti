@@ -28,6 +28,7 @@ import {
   saveEmailDraft,
   saveEmailProfile,
   sendEmailCampaignTest,
+  warmEmailAi,
   setEmailCampaignPacing,
   syncEmailSuppressions,
   uploadEmailImage,
@@ -57,6 +58,7 @@ import {
 } from "../features/pasteHtml";
 import { EmailPreview, gradeTone } from "../components/EmailPreview";
 import { EmailHtmlEditor } from "../components/EmailHtmlEditor";
+import { EmailVisualEditor } from "../components/EmailVisualEditor";
 import { Icon, type IconName } from "../components/Icon";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -1070,7 +1072,7 @@ function Composer({
   const [perDay, setPerDay] = useState("1000");
   const [speedShare, setSpeedShare] = useState("0.5");
   const [studioTab, setStudioTab] = useState<"write" | "send">("write");
-  const [htmlView, setHtmlView] = useState(false);
+  const [view, setView] = useState<"preview" | "text" | "html">("preview");
   const [postalAddress, setPostalAddress] = useState(setup.postalAddress ?? "");
   const [savingProfile, setSavingProfile] = useState(false);
   const previewGeneration = useRef(0);
@@ -1116,6 +1118,11 @@ function Composer({
     return () => window.clearTimeout(timer);
   }, [audience, active]);
 
+  const drafting = content !== null;
+  useEffect(() => {
+    if (drafting && active) warmEmailAi().catch(() => undefined);
+  }, [drafting, active]);
+
   const currentScore = nightmail.review?.check?.score ?? null;
   useEffect(() => {
     if (ready?.verdict === "ramp_required") setPacingMode("recommended");
@@ -1141,6 +1148,8 @@ function Composer({
           previewText: revision.previewText,
           html: revision.html,
         };
+        const found = revision.images ?? [];
+        if (found.length > 0) setImages((current) => [...current, ...found]);
         if (!sameContent(next, content)) {
           setAi((current) => ({
             changes: revision.changes,
@@ -1347,8 +1356,25 @@ function Composer({
 
   async function askAi(instruction: string) {
     if (!instruction.trim()) return;
-    setHtmlView(false);
+    setView("preview");
     if (await revise(instruction, "Applico la modifica…")) setAsk("");
+  }
+
+  async function pickImage() {
+    try {
+      const picked = await platform.openFiles({
+        multiple: false,
+        filters: [{ name: "Immagini", extensions: ["png", "jpg", "jpeg", "gif", "webp"] }],
+      });
+      const path = Array.isArray(picked) ? picked[0] : picked;
+      if (!path) return null;
+      const image = await uploadEmailImage(path);
+      setImages((current) => [...current, image]);
+      return image;
+    } catch (error) {
+      toast.error(errorText(error));
+      return null;
+    }
   }
 
   async function addImage() {
@@ -1358,7 +1384,7 @@ function Composer({
     });
     const path = Array.isArray(picked) ? picked[0] : picked;
     if (!path) return;
-    setHtmlView(false);
+    setView("preview");
     setAiBusy("Carico l'immagine…");
     try {
       const image = await uploadEmailImage(path);
@@ -1378,6 +1404,8 @@ function Composer({
         problems: [],
         audience: plan?.summary ?? "",
       });
+      const found = revision.images ?? [];
+      if (found.length > 0) setImages((current) => [...current, ...found]);
       setAi({ changes: revision.changes, before: content, scoreBefore: currentScore });
       setContent({
         ...content,
@@ -1761,9 +1789,15 @@ function Composer({
             <div className="email-studio-stage">
               <nav className="email-toolrail" aria-label="Strumenti di modifica">
                 <RailButton
+                  icon={view === "text" ? "view" : "edit"}
+                  label={view === "text" ? "Anteprima" : "Editor"}
+                  disabled={aiBusy !== null}
+                  onClick={() => setView(view === "text" ? "preview" : "text")}
+                />
+                <RailButton
                   icon="file"
-                  label={htmlView ? "Anteprima" : "HTML"}
-                  onClick={() => setHtmlView((value) => !value)}
+                  label={view === "html" ? "Anteprima" : "HTML"}
+                  onClick={() => setView(view === "html" ? "preview" : "html")}
                 />
                 <RailButton icon="play" label="Invia" onClick={() => setStudioTab("send")} />
                 {ai && (
@@ -1779,8 +1813,15 @@ function Composer({
                 )}
               </nav>
               <div className="email-stage-canvas">
-                {htmlView ? (
+                {view === "html" ? (
                   <EmailHtmlEditor html={content.html} onChange={(html) => editByHand({ html })} />
+                ) : view === "text" ? (
+                  <EmailVisualEditor
+                    html={content.html}
+                    attachments={saved?.attachments ?? []}
+                    onChange={(html) => editByHand({ html })}
+                    onAddImage={pickImage}
+                  />
                 ) : (
                   <EmailPreview
                     draftId={nightmail.draftId}
@@ -1819,7 +1860,7 @@ function Composer({
                     void askAi(ask);
                   }
                 }}
-                placeholder="Cosa vuoi cambiare?"
+                placeholder="Cosa vuoi cambiare? Es. metti la foto del duomo dalla cartella Gita"
               />
               <div className="email-ask-row">
                 <div className="email-suggestions">
@@ -1903,7 +1944,6 @@ function Composer({
                             preview.list.blacklisted
                               ? `${number(preview.list.blacklisted)} esclusi perché in blacklist`
                               : "",
-                            preview.list.pec ? `${number(preview.list.pec)} PEC escluse` : "",
                           ]
                             .filter(Boolean)
                             .join(" · ")}
@@ -1923,6 +1963,31 @@ function Composer({
                         </label>
                       )}
                     </>
+                  )}
+                  {Boolean(preview?.pec) && (
+                    <label className="email-list-recent">
+                      <input
+                        type="checkbox"
+                        checked={plan.audience.includePec ?? false}
+                        disabled={busy !== null || locked}
+                        onChange={(event) => {
+                          setReady(null);
+                          setPreview(null);
+                          setPlan((current) =>
+                            current
+                              ? {
+                                  ...current,
+                                  audience: {
+                                    ...current.audience,
+                                    includePec: event.target.checked,
+                                  },
+                                }
+                              : current,
+                          );
+                        }}
+                      />
+                      {`Includi ${number(preview?.pec ?? 0)} PEC (molte caselle PEC rifiutano le email normali)`}
+                    </label>
                   )}
                   {(recipientList || Boolean(preview?.personal)) && (
                     <p className="settings-note">{RECIPIENT_NOTE}</p>

@@ -791,6 +791,7 @@ mod document_layout;
 mod docx_layout;
 mod email_campaigns;
 mod email_documents;
+mod email_photos;
 mod email_recipients;
 pub mod gazetteer;
 pub mod imports;
@@ -990,6 +991,8 @@ pub fn run() {
             email_campaigns::change_email_audience,
             email_campaigns::save_email_draft,
             email_campaigns::format_email_html,
+            email_campaigns::email_image_data,
+            email_campaigns::warm_email_ai,
             email_campaigns::review_email_draft,
             email_campaigns::preview_email_client,
             email_campaigns::revise_email_campaign,

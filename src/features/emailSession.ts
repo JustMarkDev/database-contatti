@@ -52,12 +52,14 @@ export function withRecipientList(
   audience: CampaignAudience,
   list: RecipientList | null,
 ): CampaignAudience {
-  if (!list) return { groups: audience.groups };
+  const pec = audience.includePec ? { includePec: true } : {};
+  if (!list) return { groups: audience.groups, ...pec };
   if (audience.list?.id === list.id) return { ...audience, list };
   return {
     groups: usesDatabase(audience) ? audience.groups : [emptyGroup()],
     list,
     combine: true,
+    ...pec,
   };
 }
 
@@ -152,7 +154,10 @@ export function parseAudience(value: unknown): CampaignAudience | null {
       if (group === null) return null;
       groups.push(group);
     }
-    const audience: CampaignAudience = { groups: groups.length > 0 ? groups : [emptyGroup()] };
+    const audience: CampaignAudience = {
+      groups: groups.length > 0 ? groups : [emptyGroup()],
+      ...(value.includePec === true && { includePec: true }),
+    };
     if (value.list === undefined || value.list === null) return audience;
     if (!isRecipientList(value.list)) return null;
     return { ...audience, list: value.list, ...(value.combine === true && { combine: true }) };
