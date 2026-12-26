@@ -4532,6 +4532,9 @@ pub(crate) fn record_suppressions(
         if !crate::parsing::is_valid_email_syntax(&key) {
             continue;
         }
+        if crate::blacklist::is_fully_blacklisted(&tx, &key)? {
+            continue;
+        }
         added += tx
             .execute(
                 "INSERT OR IGNORE INTO blacklist(normalized_email,source_file,imported_at,note)
