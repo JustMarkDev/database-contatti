@@ -186,22 +186,14 @@ function ruleBodyFor(selector: string, occurrence = 0): string {
   return ruleBody(css, scanCss, selector, occurrence);
 }
 
-const PANEL_CLASSES = ["ai-panel", "blacklist-panel", "settings-panel", "ai-log-panel"] as const;
+const PANEL_CLASSES = ["ai-panel", "blacklist-panel"] as const;
 
 const FLATTEN_SELECTORS = PANEL_CLASSES.map((panel) => `.content-island > .${panel}`);
 const FLATTEN_CARD_SELECTORS = PANEL_CLASSES.flatMap((panel) => [
   `.content-island > .${panel} > [data-slot="card-header"]`,
   `.content-island > .${panel} > [data-slot="card-content"]`,
 ]);
-const FLATTEN_DETAILS_SELECTORS = [
-  ".content-island > .settings-panel > details > summary",
-  '.content-island > .settings-panel > details > [data-slot="card-content"]',
-];
-const ALL_FLATTEN_SELECTORS = [
-  ...FLATTEN_SELECTORS,
-  ...FLATTEN_CARD_SELECTORS,
-  ...FLATTEN_DETAILS_SELECTORS,
-];
+const ALL_FLATTEN_SELECTORS = [...FLATTEN_SELECTORS, ...FLATTEN_CARD_SELECTORS];
 
 describe("static parser hardening", () => {
   it("keeps string and comment masking offset-aligned with the raw source", () => {
@@ -359,8 +351,4 @@ describe("dead selectors and undefined variables", () => {
   it("keeps the dark native color scheme", () => {
     expect(css).toContain("color-scheme: dark");
   });
-});
-
-describe.skip("computed island flattening (needs a real CSS engine)", () => {
-  it("renders a nested island panel Card without its own border", () => {});
 });

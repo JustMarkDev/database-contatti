@@ -1,41 +1,6 @@
 use super::*;
 
 #[tauri::command]
-pub(crate) async fn get_ai_run_status(
-    app: tauri::AppHandle,
-    run_id: String,
-) -> Result<AiRunStatus, String> {
-    crate::database::blocking(move || {
-        open_db(&app)?
-            .query_row(
-                "SELECT id,model,profile,status,total,processed,updated,reviews_created,skipped,errors,interruption_reason,started_at,provider,parent_run_id
-         FROM ai_classification_runs WHERE id=?1",
-                params![run_id],
-                |r| {
-                    Ok(AiRunStatus {
-                        id: r.get(0)?,
-                        model: r.get(1)?,
-                        profile: r.get(2)?,
-                        status: r.get(3)?,
-                        total: r.get::<_, i64>(4)? as usize,
-                        processed: r.get::<_, i64>(5)? as usize,
-                        updated: r.get::<_, i64>(6)? as usize,
-                        reviews_created: r.get::<_, i64>(7)? as usize,
-                        skipped: r.get::<_, i64>(8)? as usize,
-                        errors: r.get::<_, i64>(9)? as usize,
-                        interruption_reason: r.get(10)?,
-                        started_at: r.get(11)?,
-                        provider: r.get(12)?,
-                        parent_run_id: r.get(13)?,
-                    })
-                },
-            )
-            .map_err(|e| e.to_string())
-    })
-    .await
-}
-
-#[tauri::command]
 pub(crate) async fn resume_ai_classification(
     app: tauri::AppHandle,
     run_id: String,
@@ -68,14 +33,8 @@ pub(crate) async fn resume_ai_classification(
     if deterministic_only {
         return crate::ai_commands::process_deterministic_only_run(&app, &run_id);
     }
-    crate::ai_commands::spawn_ai_run_for_resume(app, run_id, request);
-    Ok(AiEnrichmentReport {
-        processed: 0,
-        updated: 0,
-        skipped: 0,
-        errors: Vec::new(),
-        misclassified: Vec::new(),
-    })
+    crate::ai_commands::spawn_ai_run(app, run_id, request);
+    Ok(crate::ai_commands::empty_run_report())
 }
 
 pub(crate) fn transition_ai_run(
@@ -157,30 +116,7 @@ pub(crate) async fn cancel_ai_classification(
     .await
 }
 
-#[tauri::command]
-pub(crate) async fn reset_ai_classification(
-    app: tauri::AppHandle,
-    run_id: String,
-    _request: AiClassificationRequest,
-) -> Result<AiRollbackReport, String> {
-    crate::database::blocking(move || {
-        let mut db = open_db(&app)?;
-        let status: String = db
-            .query_row(
-                "SELECT status FROM ai_classification_runs WHERE id=?1",
-                params![run_id],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if matches!(status.as_str(), "running" | "pausing" | "paused") {
-            transition_ai_run(&db, &run_id, &["running", "pausing", "paused"], "cancelled")?;
-            wait_for_ai_run_release(&db, &run_id)?;
-        }
-        rollback_ai_run_conn(&mut db, &run_id)
-    })
-    .await
-}
-
+#[cfg(test)]
 pub(crate) fn wait_for_ai_run_release(db: &Connection, run_id: &str) -> Result<(), String> {
     let deadline =
         std::time::Instant::now() + Duration::from_secs(2 * crate::AI_LEASE_SECONDS.unsigned_abs());
@@ -203,30 +139,7 @@ pub(crate) fn wait_for_ai_run_release(db: &Connection, run_id: &str) -> Result<(
     }
 }
 
-#[tauri::command]
-pub(crate) async fn rollback_ai_run(
-    app: tauri::AppHandle,
-    run_id: String,
-) -> Result<AiRollbackReport, String> {
-    crate::database::blocking(move || {
-        let mut db = open_db(&app)?;
-        rollback_ai_run_conn(&mut db, &run_id)
-    })
-    .await
-}
-
-#[tauri::command]
-pub(crate) async fn rollback_ai_runs(
-    app: tauri::AppHandle,
-    scope: String,
-) -> Result<AiRollbackReport, String> {
-    crate::database::blocking(move || {
-        let mut db = open_db(&app)?;
-        rollback_ai_scope_conn(&mut db, &scope)
-    })
-    .await
-}
-
+#[cfg(test)]
 pub(crate) fn rollback_ai_run_conn(
     db: &mut Connection,
     run_id: &str,
@@ -268,6 +181,7 @@ pub(crate) fn rollback_ai_run_conn(
     rollback_ai_scope_conn(db, "latest")
 }
 
+#[cfg(test)]
 pub(crate) fn rollback_ai_scope_conn(
     db: &mut Connection,
     scope: &str,
@@ -324,6 +238,7 @@ pub(crate) fn rollback_ai_scope_conn(
             let column = match field_name.as_str() {
                 "category"
                 | "subcategory"
+                | "paese"
                 | "comune"
                 | "provincia"
                 | "regione"
@@ -425,15 +340,7 @@ pub(crate) fn row_to_ai_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<AiRunSt
     })
 }
 
-#[tauri::command]
-pub(crate) async fn delete_ai_run(app: tauri::AppHandle, run_id: String) -> Result<(), String> {
-    crate::database::blocking(move || {
-        let mut db = open_db(&app)?;
-        delete_ai_run_from_db(&mut db, &run_id)
-    })
-    .await
-}
-
+#[cfg(test)]
 pub(crate) fn delete_ai_run_from_db(db: &mut Connection, run_id: &str) -> Result<(), String> {
     let delete_start = std::time::Instant::now();
     let tx = db
@@ -509,45 +416,6 @@ pub(crate) async fn list_ai_runs(
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
-    })
-    .await
-}
-
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct AiRunFailure {
-    contact_id: String,
-    email: String,
-    error: String,
-    failure_kind: String,
-    attempt_count: usize,
-}
-
-#[tauri::command]
-pub(crate) async fn list_ai_run_failures(
-    app: tauri::AppHandle,
-    run_id: String,
-) -> Result<Vec<AiRunFailure>, String> {
-    crate::database::blocking(move || {
-        let db = open_db(&app)?;
-        let mut statement = db.prepare(
-            "SELECT r.contact_id,c.email,coalesce(r.error,'Errore sconosciuto'),coalesce(r.failure_kind,'validation'),r.attempt_count
-         FROM ai_run_candidates r JOIN contacts c ON c.id=r.contact_id
-         WHERE r.run_id=?1 AND r.status='error' ORDER BY r.ordinal",
-        ).map_err(|error| error.to_string())?;
-        let failures = statement
-            .query_map(params![run_id], |row| {
-                Ok(AiRunFailure {
-                    contact_id: row.get(0)?,
-                    email: row.get(1)?,
-                    error: row.get(2)?,
-                    failure_kind: row.get(3)?,
-                    attempt_count: row.get::<_, i64>(4)? as usize,
-                })
-            })
-            .map_err(|error| error.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
-        Ok(failures)
     })
     .await
 }
@@ -642,75 +510,6 @@ pub(crate) async fn list_ai_field_changes(
                 .map_err(|e| e.to_string())?,
             total,
         })
-    })
-    .await
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct AiBatchLog {
-    id: String,
-    run_id: String,
-    taxonomy_version: Option<String>,
-    provider: String,
-    model: String,
-    status: String,
-    contact_count: usize,
-    dispatched_at: String,
-    completed_at: Option<String>,
-    system_prompt: String,
-    user_prompt: String,
-    raw_response: Option<String>,
-    error: Option<String>,
-    attempt: usize,
-    origin_batch_id: Option<String>,
-    usage: serde_json::Value,
-    input_bytes: usize,
-}
-
-#[tauri::command]
-pub(crate) async fn list_ai_run_batches(
-    app: tauri::AppHandle,
-    run_id: String,
-) -> Result<Vec<AiBatchLog>, String> {
-    crate::database::blocking(move || {
-        let db = open_db(&app)?;
-        let mut statement = db
-            .prepare(
-                "SELECT b.id,b.run_id,v.semantic_version,b.provider,b.model,b.status,b.contact_count,
-                    b.dispatched_at,b.completed_at,b.system_prompt,b.user_prompt,b.raw_response,b.error,
-                    b.attempt,b.origin_batch_id,b.usage_json,b.input_bytes
-             FROM ai_run_batches b
-             LEFT JOIN taxonomy_versions v ON v.id=b.taxonomy_version_id
-             WHERE b.run_id=?1 ORDER BY b.dispatched_at,b.rowid",
-            )
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map(params![run_id], |row| {
-                Ok(AiBatchLog {
-                    id: row.get(0)?,
-                    run_id: row.get(1)?,
-                    taxonomy_version: row.get(2)?,
-                    provider: row.get(3)?,
-                    model: row.get(4)?,
-                    status: row.get(5)?,
-                    contact_count: row.get::<_, i64>(6)? as usize,
-                    dispatched_at: row.get(7)?,
-                    completed_at: row.get(8)?,
-                    system_prompt: row.get(9)?,
-                    user_prompt: row.get(10)?,
-                    raw_response: row.get(11)?,
-                    error: row.get(12)?,
-                    attempt: row.get::<_, i64>(13)? as usize,
-                    origin_batch_id: row.get(14)?,
-                    usage: serde_json::from_str(&row.get::<_, String>(15)?)
-                        .unwrap_or_else(|_| serde_json::json!({})),
-                    input_bytes: row.get::<_, i64>(16)? as usize,
-                })
-            })
-            .map_err(|error| error.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
-        Ok(rows)
     })
     .await
 }

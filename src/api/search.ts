@@ -1,14 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { aiChoice } from "../features/opencodePrefs";
 import type {
-  ChannelYield,
-  ContextDevMonitors,
   ContextDevSettings,
   ContextDevUsage,
   ContextDevUsageHistory,
-  CoverageRow,
   DiscoveryReport,
-  ExploreEstimate,
+  ExportReport,
   LeadFilterOptions,
   LeadFilters,
   LeadDirectory,
@@ -17,20 +14,12 @@ import type {
   PlanContext,
   SearchLeadList,
   SearchRunSummary,
-  SearchRunView,
   SeedListView,
   SourceStatus,
   SourceTotals,
   SubcategoryCoverage,
   ApiKeyView,
 } from "../types";
-
-export type StartSearchRunInput = {
-  query: string;
-  seedUrls: string[];
-  maxPagesPerDomain: number;
-  maxPdfs: number;
-};
 
 export type ExploreRequest = {
   listName: string | null;
@@ -52,8 +41,6 @@ export type DirectoryRequest = {
   maxPages?: number;
 };
 
-export type SearchExportReport = { path: string; rows_written: number };
-
 export type PromoteSearchReport = {
   added: number;
   updated: number;
@@ -61,23 +48,13 @@ export type PromoteSearchReport = {
   unverified: number;
 };
 
-export const startSearchRun = (input: StartSearchRunInput) =>
-  invoke<SearchRunSummary>("start_search_run", { ...input, ...aiChoice() });
-
 export const listSearchLeads = (filters: LeadFilters, offset: number) =>
   invoke<SearchLeadList>("list_search_leads", { filters, limit: 100, offset });
 
 export const getLeadFilterOptions = (kinds: string[]) =>
   invoke<LeadFilterOptions>("get_lead_filter_options", { kinds });
 
-export const listSearchRuns = () => invoke<SearchRunView[]>("list_search_runs");
-
-export const deleteSearchRun = (runId: string) => invoke<void>("delete_search_run", { runId });
-
 export const listLeadDirectories = () => invoke<LeadDirectory[]>("list_lead_directories");
-
-export const resetDirectoryCursors = (sourceIds: string[]) =>
-  invoke<number>("reset_directory_cursors", { sourceIds });
 
 export const listSeedLists = () => invoke<SeedListView[]>("list_seed_lists");
 
@@ -85,13 +62,8 @@ export const getSourceTotals = () => invoke<SourceTotals>("source_totals");
 
 export const getSourceStatuses = () => invoke<SourceStatus[]>("source_statuses");
 
-export const getCoverageReport = () => invoke<CoverageRow[]>("coverage_report");
-
 export const listSubcategoryCoverage = (regione: string | null) =>
   invoke<SubcategoryCoverage[]>("list_subcategory_coverage", { regione });
-
-export const estimateExplore = (request: ExploreRequest) =>
-  invoke<ExploreEstimate>("estimate_explore", { request });
 
 export const exploreSeeds = (request: ExploreRequest) =>
   invoke<SearchRunSummary>("explore_seeds", { request: { ...request, ...aiChoice() } });
@@ -125,19 +97,8 @@ export const getContextdevSettings = () => invoke<ContextDevSettings>("get_conte
 
 export const getContextdevUsage = () => invoke<ContextDevUsage>("get_contextdev_usage");
 
-export const getContextdevUsageHistory = (days = 30) =>
-  invoke<ContextDevUsageHistory>("get_contextdev_usage_history", { days });
-
-export const getContextdevMonitors = () => invoke<ContextDevMonitors>("get_contextdev_monitors");
-
-export const readMonitorUpdates = () => invoke<ContextDevMonitors>("read_monitor_updates");
-
-export const syncContextdevMonitors = () => invoke<ContextDevMonitors>("sync_contextdev_monitors");
-
-export const setContextdevMonitor = (directoryId: string, enabled: boolean | null) =>
-  invoke<ContextDevMonitors>("set_contextdev_monitor", { directoryId, enabled });
-
-export const listChannelYields = () => invoke<ChannelYield[]>("list_channel_yields");
+export const getContextdevUsageHistory = () =>
+  invoke<ContextDevUsageHistory>("get_contextdev_usage_history", { days: 30 });
 
 export const setContextdevSettings = (settings: ContextDevSettings) =>
   invoke<ContextDevSettings>("set_contextdev_settings", { settings });
@@ -152,15 +113,8 @@ export const addContactSeeds = (
   limit: number,
 ) => invoke<number>("add_contact_seeds", { category, subcategory, regione, limit });
 
-export const addSeedUrls = (
-  listName: string,
-  urls: string[],
-  category: string | null,
-  subcategory: string | null,
-) => invoke<number>("add_seed_urls", { listName, urls, category, subcategory });
-
 export const exportSearchLeadsTxt = (filters: LeadFilters, path: string) =>
-  invoke<SearchExportReport>("export_search_leads_txt", { filters, path });
+  invoke<ExportReport>("export_search_leads_txt", { filters, path });
 
 export const promoteSearchLeads = (filters: LeadFilters) =>
   invoke<PromoteSearchReport>("promote_search_leads", { filters });

@@ -11,9 +11,10 @@ use crate::ai_selection::{
 use crate::ai_subq::{SubqClient, resolve_api_key};
 use crate::benchmark::{ReviewedCase, reviewed_corpus};
 use crate::contacts::insert_contact_record;
-use crate::normalize_key;
-use crate::schema::{ACTIVE_TAXONOMY_VERSION, migrate_database};
-use crate::{ContactRecord, EmailStatus, TAXONOMY};
+use crate::schema::ACTIVE_TAXONOMY_VERSION;
+use crate::snap_tuning_benchmark::taxonomy_fixture;
+use crate::test_support::{open_bench_db, synthetic_email};
+use crate::{ContactRecord, EmailStatus};
 use rusqlite::{Connection, params};
 use serde_json::json;
 use std::collections::HashMap;
@@ -81,61 +82,6 @@ impl FieldScore {
             self.correct as f64 / self.attempted as f64
         }
     }
-}
-
-type TaxonomyFixture = (
-    Vec<(String, Vec<String>)>,
-    HashMap<(String, Option<String>, String), String>,
-    String,
-);
-
-fn taxonomy_fixture() -> TaxonomyFixture {
-    let mut categories = Vec::new();
-    let mut display_names = HashMap::new();
-    let mut labels = Vec::new();
-    for (category, subcategories) in TAXONOMY {
-        let category_key = normalize_key(category);
-        display_names.insert(
-            ("category".to_owned(), None, category_key.clone()),
-            (*category).to_owned(),
-        );
-        let mut subcategory_keys = Vec::new();
-        let mut subcategory_labels = Vec::new();
-        for subcategory in *subcategories {
-            let subcategory_key = if *subcategory == "Forze dell'ordine" {
-                "law_enforcement".to_owned()
-            } else {
-                normalize_key(subcategory)
-            };
-            display_names.insert(
-                (
-                    "subcategory".to_owned(),
-                    Some(category_key.clone()),
-                    subcategory_key.clone(),
-                ),
-                (*subcategory).to_owned(),
-            );
-            subcategory_keys.push(subcategory_key);
-            subcategory_labels.push(*subcategory);
-        }
-        labels.push(format!("{category}: {}", subcategory_labels.join(", ")));
-        categories.push((category_key, subcategory_keys));
-    }
-    (categories, display_names, labels.join("\n"))
-}
-
-fn open_bench_db() -> Connection {
-    let mut db = Connection::open_in_memory().expect("memory db");
-    migrate_database(&mut db, None, false).expect("migrate");
-    db
-}
-
-fn synthetic_email(case_id: &str, index: usize) -> String {
-    let slug = case_id
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect::<String>();
-    format!("utente{index}-{slug}@example.test")
 }
 
 fn seed_mode(index: usize, case: &ReviewedCase) -> SeedMode {
@@ -361,7 +307,7 @@ async fn cascade_snap_luna_live_benchmark() {
         seeded.push((case, mode, contact));
     }
 
-    let (taxonomy, display_names, labels) = taxonomy_fixture();
+    let (taxonomy, display_names, labels) = taxonomy_fixture(false);
     let it_gazetteer = crate::gazetteer::catalog(&db, "Italia").expect("it gazetteer");
     let ch_gazetteer = crate::gazetteer::catalog(&db, "Svizzera").unwrap_or_default();
     let subq = SubqClient::new(
@@ -459,7 +405,7 @@ async fn cascade_snap_luna_live_benchmark() {
             .filter_map(|value| value.as_str().map(str::to_owned))
             .collect::<std::collections::HashSet<_>>();
 
-        for ((case, mode, contact), item) in chunk.iter().zip(items.iter()) {
+        for (case, mode, contact) in chunk.iter() {
             let before_cat = contact.category.clone();
             let before_sub = contact.subcategory.clone();
             let result = results.iter().find(|result| result.contact_id == case.id);
@@ -566,7 +512,6 @@ async fn cascade_snap_luna_live_benchmark() {
                 kinds.get("subcategory"),
                 if mismatch { " MISMATCH" } else { "" }
             );
-            let _ = item;
         }
 
         println!(

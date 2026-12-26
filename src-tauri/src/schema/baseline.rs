@@ -193,21 +193,8 @@ pub(super) fn install_baseline_schema(db: &Connection) -> Result<(), String> {
             created_at TEXT NOT NULL,
             resolved_at TEXT
         );
-        CREATE TABLE IF NOT EXISTS ai_run_retries (
-            run_id TEXT NOT NULL REFERENCES ai_classification_runs(id) ON DELETE CASCADE,
-            contact_id TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
-            validation_errors TEXT NOT NULL,
-            raw_response TEXT,
-            created_at TEXT NOT NULL,
-            PRIMARY KEY(run_id, contact_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_ai_run_retries_run ON ai_run_retries(run_id);
-        CREATE INDEX IF NOT EXISTS idx_contacts_email ON contacts(email);
-        CREATE INDEX IF NOT EXISTS idx_contacts_status ON contacts(status);
         CREATE INDEX IF NOT EXISTS idx_contacts_category ON contacts(category, subcategory);
-        CREATE INDEX IF NOT EXISTS idx_contacts_geo ON contacts(regione, provincia, comune);
-        CREATE INDEX IF NOT EXISTS idx_reviews_status ON classification_reviews(status);
-        CREATE INDEX IF NOT EXISTS idx_sources_contact ON contact_sources(contact_id);",
+        CREATE INDEX IF NOT EXISTS idx_reviews_status ON classification_reviews(status);",
     )
     .map_err(|err| err.to_string())?;
     Ok(())

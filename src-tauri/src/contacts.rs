@@ -2,7 +2,7 @@ use crate::{
     ContactList, ContactRecord, ContactView, EmailStatus, FilterOption, ImportContact, ListFilters,
     MAX_PAGE_SIZE,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) fn suppress_non_contact_mailbox(
@@ -63,8 +63,6 @@ pub(crate) struct SaveContactResult {
     pub(crate) contact_id: String,
     pub(crate) is_new: bool,
     pub(crate) existing_before_import: bool,
-    #[allow(dead_code)]
-    pub(crate) source_added: bool,
 }
 
 #[derive(Default)]
@@ -86,18 +84,10 @@ struct PendingContactSource {
     source_row_id: Option<String>,
 }
 
-#[allow(dead_code)]
-pub(crate) fn save_contact(
+fn existing_contact_rows(
     db: &Connection,
-    contact: &ImportContact,
-    extra_category: &str,
-    import_id: Option<&str>,
-    source_row_id: Option<&str>,
-    seen_at: &str,
-) -> Result<(SaveContactResult, ContactRecord), String> {
-    let category = standard_category([contact.category.as_str(), extra_category].into_iter());
-    let mut merged = contact_record(contact, category, new_contact_id());
-
+    comparison_key: &str,
+) -> Result<Vec<ContactRecord>, String> {
     let mut stmt = db
         .prepare_cached(
             "SELECT id, email, email_local_part, email_domain, email_tld, status, validation_notes,
@@ -111,36 +101,87 @@ pub(crate) fn save_contact(
              WHERE email_comparison_key=?1",
         )
         .map_err(|err| err.to_string())?;
-    let existing_rows = stmt
-        .query_map(params![contact.comparison_key], row_to_contact)
+    stmt.query_map(params![comparison_key], row_to_contact)
+        .map_err(|err| err.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())
+}
+
+fn legacy_contact_rows(db: &Connection, email: &str) -> Result<Vec<ContactRecord>, String> {
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT id, email, email_local_part, email_domain, email_tld, status, validation_notes,
+                source_file, category, subcategory, contact_kind, paese, is_pec, comune, provincia, regione, website,
+                source_url, category_id, subcategory_id, classification_method,
+                classification_confidence, classification_evidence, needs_review,
+                classification_hash, macroarea, taxonomy_version_id,
+                (SELECT semantic_version FROM taxonomy_versions WHERE id=contacts.taxonomy_version_id),
+                classification_state, classification_state_reason
+             FROM contacts
+             WHERE email_comparison_key IS NULL AND email=?1 COLLATE NOCASE",
+        )
         .map_err(|err| err.to_string())?;
+    stmt.query_map(params![email], row_to_contact)
+        .map_err(|err| err.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())
+}
+
+fn activate_contact_fields(
+    db: &Connection,
+    contact: &ImportContact,
+    contact_id: &str,
+    seen_at: &str,
+) -> Result<(), String> {
+    db.prepare_cached(
+        "UPDATE contacts SET raw_email=COALESCE(raw_email,?1),
+         email_comparison_key=COALESCE(email_comparison_key,?2),
+         normalization_method=COALESCE(NULLIF(normalization_method,'legacy'),?3),
+         routing_status=COALESCE(routing_status,?4),
+         mailbox_status=COALESCE(mailbox_status,'unknown'),
+         suppression_status='active',
+         first_seen_at=COALESCE(first_seen_at,?5),last_seen_at=?5
+     WHERE id=?6",
+    )
+    .and_then(|mut statement| {
+        statement.execute(params![
+            contact.raw_email,
+            contact.comparison_key,
+            contact.normalization_method,
+            if matches!(contact.status, EmailStatus::Valid) {
+                "routing_ok"
+            } else {
+                "unknown"
+            },
+            seen_at,
+            contact_id,
+        ])
+    })
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+pub(crate) fn save_contact(
+    db: &Connection,
+    contact: &ImportContact,
+    extra_category: &str,
+    import_id: Option<&str>,
+    source_row_id: Option<&str>,
+    seen_at: &str,
+) -> Result<(SaveContactResult, ContactRecord), String> {
+    let category = standard_category([contact.category.as_str(), extra_category].into_iter());
+    let mut merged = contact_record(contact, category, new_contact_id());
+
     let mut had_existing = false;
-    for existing in existing_rows {
+    for existing in existing_contact_rows(db, &contact.comparison_key)? {
         had_existing = true;
-        merged = merge_contact_records(existing.map_err(|err| err.to_string())?, merged);
+        merged = merge_contact_records(existing, merged);
     }
-    drop(stmt);
 
     if !had_existing {
-        let mut legacy_stmt = db
-            .prepare_cached(
-                "SELECT id, email, email_local_part, email_domain, email_tld, status, validation_notes,
-                    source_file, category, subcategory, contact_kind, paese, is_pec, comune, provincia, regione, website,
-                    source_url, category_id, subcategory_id, classification_method,
-                    classification_confidence, classification_evidence, needs_review,
-                    classification_hash, macroarea, taxonomy_version_id,
-                    (SELECT semantic_version FROM taxonomy_versions WHERE id=contacts.taxonomy_version_id),
-                    classification_state, classification_state_reason
-                 FROM contacts
-                 WHERE email_comparison_key IS NULL AND email=?1 COLLATE NOCASE",
-            )
-            .map_err(|err| err.to_string())?;
-        let legacy_rows = legacy_stmt
-            .query_map(params![contact.normalized_email], row_to_contact)
-            .map_err(|err| err.to_string())?;
-        for existing in legacy_rows {
+        for existing in legacy_contact_rows(db, &contact.normalized_email)? {
             had_existing = true;
-            merged = merge_contact_records(existing.map_err(|err| err.to_string())?, merged);
+            merged = merge_contact_records(existing, merged);
         }
     }
 
@@ -150,38 +191,13 @@ pub(crate) fn save_contact(
         insert_contact_record(db, &merged)?;
     }
 
-    let _ = db
-        .prepare_cached(
-            "UPDATE contacts SET raw_email=COALESCE(raw_email,?1),
-             email_comparison_key=COALESCE(email_comparison_key,?2),
-             normalization_method=COALESCE(NULLIF(normalization_method,'legacy'),?3),
-             routing_status=COALESCE(routing_status,?4),
-             mailbox_status=COALESCE(mailbox_status,'unknown'),
-             suppression_status='active',
-             first_seen_at=COALESCE(first_seen_at,?5),last_seen_at=?5
-         WHERE id=?6",
-        )
-        .and_then(|mut statement| {
-            statement.execute(params![
-                contact.raw_email,
-                contact.comparison_key,
-                contact.normalization_method,
-                if matches!(contact.status, EmailStatus::Valid) {
-                    "routing_ok"
-                } else {
-                    "unknown"
-                },
-                seen_at,
-                merged.id,
-            ])
-        });
-    let source_added = insert_contact_source(db, &merged.id, contact, import_id, source_row_id)?;
+    activate_contact_fields(db, contact, &merged.id, seen_at)?;
+    insert_contact_source(db, &merged.id, contact, import_id, source_row_id)?;
     Ok((
         SaveContactResult {
             contact_id: merged.id.clone(),
             is_new: !had_existing,
             existing_before_import: had_existing,
-            source_added,
         },
         merged,
     ))
@@ -218,7 +234,12 @@ pub(crate) fn save_contact_for_import(
 ) -> Result<SaveContactResult, String> {
     if let Some((existing, existing_before_import)) = cache.records.get_mut(&contact.comparison_key)
     {
-        merge_import_contact_into(existing, contact, extra_category);
+        let incoming = contact_record(
+            contact,
+            standard_category([contact.category.as_str(), extra_category].into_iter()),
+            String::new(),
+        );
+        merge_contact_record_into(existing, incoming);
         let contact_id = existing.id.clone();
         let existing_before_import = *existing_before_import;
         queue_contact_source(cache, &contact_id, contact, import_id, source_row_id);
@@ -227,35 +248,17 @@ pub(crate) fn save_contact_for_import(
             contact_id,
             is_new: false,
             existing_before_import,
-            source_added: true,
         });
     }
 
     let category = standard_category([contact.category.as_str(), extra_category].into_iter());
     let mut merged = contact_record(contact, category, new_contact_id());
 
-    let mut stmt = db
-        .prepare_cached(
-            "SELECT id, email, email_local_part, email_domain, email_tld, status, validation_notes,
-                source_file, category, subcategory, contact_kind, paese, is_pec, comune, provincia, regione, website,
-                source_url, category_id, subcategory_id, classification_method,
-                classification_confidence, classification_evidence, needs_review,
-                classification_hash, macroarea, taxonomy_version_id,
-                NULL,
-                classification_state, classification_state_reason
-            FROM contacts
-             WHERE email_comparison_key=?1",
-        )
-        .map_err(|err| err.to_string())?;
-    let existing_rows = stmt
-        .query_map(params![contact.comparison_key], row_to_contact)
-        .map_err(|err| err.to_string())?;
     let mut had_existing = false;
-    for existing in existing_rows {
+    for existing in existing_contact_rows(db, &contact.comparison_key)? {
         had_existing = true;
-        merged = merge_contact_records(existing.map_err(|err| err.to_string())?, merged);
+        merged = merge_contact_records(existing, merged);
     }
-    drop(stmt);
 
     if !had_existing {
         let needs_legacy = match cache.legacy_lookup_needed {
@@ -272,65 +275,24 @@ pub(crate) fn save_contact_for_import(
             }
         };
         if needs_legacy {
-            let mut legacy_stmt = db
-                .prepare_cached(
-                    "SELECT id, email, email_local_part, email_domain, email_tld, status, validation_notes,
-                        source_file, category, subcategory, contact_kind, paese, is_pec, comune, provincia, regione, website,
-                        source_url, category_id, subcategory_id, classification_method,
-                        classification_confidence, classification_evidence, needs_review,
-                        classification_hash, macroarea, taxonomy_version_id,
-                        NULL,
-                        classification_state, classification_state_reason
-                     FROM contacts
-                     WHERE email_comparison_key IS NULL AND email=?1 COLLATE NOCASE",
-                )
-                .map_err(|err| err.to_string())?;
-            let legacy_rows = legacy_stmt
-                .query_map(params![contact.normalized_email], row_to_contact)
-                .map_err(|err| err.to_string())?;
-            for existing in legacy_rows {
+            for existing in legacy_contact_rows(db, &contact.normalized_email)? {
                 had_existing = true;
-                merged = merge_contact_records(existing.map_err(|err| err.to_string())?, merged);
+                merged = merge_contact_records(existing, merged);
             }
         }
     }
 
     if had_existing {
         update_contact_record(db, &merged)?;
-        let _ = db
-            .prepare_cached(
-                "UPDATE contacts SET raw_email=COALESCE(raw_email,?1),
-                 email_comparison_key=COALESCE(email_comparison_key,?2),
-                 normalization_method=COALESCE(NULLIF(normalization_method,'legacy'),?3),
-                 routing_status=COALESCE(routing_status,?4),
-                 mailbox_status=COALESCE(mailbox_status,'unknown'),
-                 suppression_status='active',
-                 first_seen_at=COALESCE(first_seen_at,?5),last_seen_at=?5
-             WHERE id=?6",
-            )
-            .and_then(|mut statement| {
-                statement.execute(params![
-                    contact.raw_email,
-                    contact.comparison_key,
-                    contact.normalization_method,
-                    if matches!(contact.status, EmailStatus::Valid) {
-                        "routing_ok"
-                    } else {
-                        "unknown"
-                    },
-                    seen_at,
-                    merged.id,
-                ])
-            });
+        activate_contact_fields(db, contact, &merged.id, seen_at)?;
     } else {
-        insert_contact_record_for_import(db, &merged, contact, seen_at)?;
+        insert_contact_record_with_import(db, &merged, Some((contact, seen_at)))?;
     }
     queue_contact_source(cache, &merged.id, contact, import_id, source_row_id);
     let outcome = SaveContactResult {
         contact_id: merged.id.clone(),
         is_new: !had_existing,
         existing_before_import: had_existing,
-        source_added: true,
     };
     cache.records.insert(
         contact.comparison_key.clone(),
@@ -494,7 +456,11 @@ pub(crate) fn resume_contact_triggers(db: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-fn contact_record(contact: &ImportContact, category: String, id: String) -> ContactRecord {
+pub(crate) fn contact_record(
+    contact: &ImportContact,
+    category: String,
+    id: String,
+) -> ContactRecord {
     let macroarea = contact.macroarea.clone().or_else(|| {
         contact
             .regione
@@ -551,7 +517,6 @@ fn contact_record(contact: &ImportContact, category: String, id: String) -> Cont
     }
 }
 
-#[allow(dead_code)]
 fn insert_contact_source(
     db: &Connection,
     contact_id: &str,
@@ -652,72 +617,39 @@ pub(crate) fn insert_contact_record(
     db: &Connection,
     contact: &ContactRecord,
 ) -> Result<(), String> {
-    db.prepare_cached(
-        "INSERT INTO contacts (
-            id, email, email_local_part, email_domain, email_tld, status, validation_notes,
-            source_file, category, subcategory, contact_kind, paese, is_pec, comune, provincia, regione, website,
-            source_url, classification_method, classification_confidence, classification_evidence,
-            needs_review, category_id, subcategory_id,
-            classification_state, classification_state_reason
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                  ?16, ?17, ?18, ?19, ?20, ?21, ?22,
-                  (SELECT id FROM categories WHERE name=?9),
-                  (SELECT s.id FROM subcategories s JOIN categories c ON c.id=s.category_id WHERE c.name=?9 AND lower(s.name)=lower(?10)),
-                  ?23, ?24)",
-    ).map_err(|err| err.to_string())?
-    .execute(
-        params![
-            contact.id,
-            contact.email,
-            contact.email_local_part,
-            contact.email_domain,
-            contact.email_tld,
-            contact.status.as_str(),
-            serde_json::to_string(&contact.validation_notes).map_err(|err| err.to_string())?,
-            contact.source_file,
-            contact.category,
-            contact.subcategory,
-            contact.contact_kind,
-            contact.paese,
-            i64::from(contact.is_pec),
-            contact.comune,
-            contact.provincia,
-            contact.regione,
-            contact.website,
-            contact.source_url,
-            contact.classification_method,
-            contact.classification_confidence,
-            serde_json::to_string(&contact.classification_evidence)
-                .map_err(|err| err.to_string())?,
-            contact.needs_review,
-            contact.classification_state,
-            contact.classification_state_reason,
-        ],
-    )
-    .map_err(|err| err.to_string())?;
-    Ok(())
+    insert_contact_record_with_import(db, contact, None)
 }
 
-fn insert_contact_record_for_import(
+fn insert_contact_record_with_import(
     db: &Connection,
     contact: &ContactRecord,
-    imported: &ImportContact,
-    seen_at: &str,
+    imported: Option<(&ImportContact, &str)>,
 ) -> Result<(), String> {
-    let routing = if matches!(imported.status, EmailStatus::Valid) {
-        "routing_ok"
-    } else {
-        "unknown"
-    };
-    let notes_json = if contact.validation_notes.is_empty() {
-        "[]".to_owned()
-    } else {
-        serde_json::to_string(&contact.validation_notes).map_err(|err| err.to_string())?
-    };
-    let evidence_json = if contact.classification_evidence.is_empty() {
-        "[]".to_owned()
-    } else {
-        serde_json::to_string(&contact.classification_evidence).map_err(|err| err.to_string())?
+    let (
+        raw_email,
+        comparison_key,
+        normalization_method,
+        routing_status,
+        mailbox_status,
+        suppression_status,
+        first_seen_at,
+        last_seen_at,
+    ) = match imported {
+        Some((imported, seen_at)) => (
+            Some(imported.raw_email.as_str()),
+            Some(imported.comparison_key.as_str()),
+            imported.normalization_method.as_str(),
+            Some(if matches!(imported.status, EmailStatus::Valid) {
+                "routing_ok"
+            } else {
+                "unknown"
+            }),
+            Some("unknown"),
+            "active",
+            Some(seen_at),
+            Some(seen_at),
+        ),
+        None => (None, None, "legacy", None, None, "active", None, None),
     };
     db.prepare_cached(
         "INSERT INTO contacts (
@@ -732,10 +664,8 @@ fn insert_contact_record_for_import(
                   ?16, ?17, ?18, ?19, ?20, ?21, ?22,
                   (SELECT id FROM categories WHERE name=?9),
                   (SELECT s.id FROM subcategories s JOIN categories c ON c.id=s.category_id WHERE c.name=?9 AND lower(s.name)=lower(?10)),
-                  ?23, ?24,
-                  ?25, ?26, ?27, ?28, 'unknown', 'active', ?29, ?29)",
-    )
-    .map_err(|err| err.to_string())?
+                  ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)",
+    ).map_err(|err| err.to_string())?
     .execute(params![
         contact.id,
         contact.email,
@@ -743,7 +673,7 @@ fn insert_contact_record_for_import(
         contact.email_domain,
         contact.email_tld,
         contact.status.as_str(),
-        notes_json,
+        serde_json::to_string(&contact.validation_notes).map_err(|err| err.to_string())?,
         contact.source_file,
         contact.category,
         contact.subcategory,
@@ -757,50 +687,21 @@ fn insert_contact_record_for_import(
         contact.source_url,
         contact.classification_method,
         contact.classification_confidence,
-        evidence_json,
+        serde_json::to_string(&contact.classification_evidence)
+            .map_err(|err| err.to_string())?,
         contact.needs_review,
         contact.classification_state,
         contact.classification_state_reason,
-        imported.raw_email,
-        imported.comparison_key,
-        imported.normalization_method,
-        routing,
-        seen_at,
+        raw_email,
+        comparison_key,
+        normalization_method,
+        routing_status,
+        mailbox_status,
+        suppression_status,
+        first_seen_at,
+        last_seen_at,
     ])
     .map_err(|err| err.to_string())?;
-    Ok(())
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn recompute_primary_classification(
-    db: &Connection,
-    contact_id: &str,
-) -> Result<(), String> {
-    let claim: Option<(String, Option<String>, f64, String)> = db
-        .prepare_cached(
-            "SELECT category,subcategory,confidence,method
-             FROM classification_claims
-             WHERE contact_id=?1
-             ORDER BY CASE WHEN lower(category)='varie' THEN 1 ELSE 0 END,
-                 confidence DESC,
-                 lower(category), lower(coalesce(subcategory,'')), id
-             LIMIT 1",
-        )
-        .and_then(|mut statement| {
-            statement.query_row(params![contact_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-        })
-        .optional()
-        .map_err(|e| e.to_string())?;
-    if let Some((category, subcategory, confidence, method)) = claim {
-        db.prepare_cached("UPDATE contacts SET category=?1,subcategory=?2,
-                 classification_confidence=?3,classification_method=?4,
-                 category_id=(SELECT id FROM categories WHERE name=?1),
-                 subcategory_id=(SELECT s.id FROM subcategories s JOIN categories c ON c.id=s.category_id WHERE c.name=?1 AND lower(s.name)=lower(?2))
-             WHERE id=?5 AND lower(classification_method) NOT IN ('ai','deterministic')").and_then(|mut statement| statement.execute(params![category, subcategory, confidence, method, contact_id]))
-        .map_err(|e| e.to_string())?;
-    }
     Ok(())
 }
 
@@ -813,19 +714,6 @@ pub(crate) struct ClassificationClaim<'a> {
     pub(crate) confidence: f64,
     pub(crate) method: &'a str,
     pub(crate) evidence: &'a [String],
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn insert_classification_claim(
-    db: &Connection,
-    claim: ClassificationClaim<'_>,
-) -> Result<(), String> {
-    let contact_id = claim.contact_id;
-    insert_classification_claim_deferred(db, &chrono::Utc::now().to_rfc3339(), claim)?;
-    if let Some(contact_id) = contact_id {
-        recompute_primary_classification(db, contact_id)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn insert_classification_claim_deferred(
@@ -934,65 +822,6 @@ pub(crate) fn merge_contact_records(
     existing
 }
 
-pub(crate) fn merge_import_contact_into(
-    existing: &mut ContactRecord,
-    contact: &ImportContact,
-    extra_category: &str,
-) {
-    existing.status = merge_status(existing.status, contact.status);
-    merge_slice(&mut existing.validation_notes, &contact.validation_notes);
-    existing.source_file = merge_text_str(
-        std::mem::take(&mut existing.source_file),
-        contact.source_file.as_ref(),
-    );
-    let category = standard_category([contact.category.as_str(), extra_category].into_iter());
-    let preserve_inferred_classification =
-        classification_authority(&existing.classification_method)
-            > classification_authority(&contact.classification_method);
-    if !preserve_inferred_classification {
-        existing.category = merge_category(std::mem::take(&mut existing.category), category);
-        existing.subcategory =
-            merge_option_str(existing.subcategory.take(), contact.subcategory.as_deref());
-    }
-    if existing.contact_kind == "non_determinato" {
-        existing.contact_kind = contact.contact_kind.clone();
-    }
-    if existing.paese == "Italia"
-        && crate::parsing::canonical_country(&contact.paese).as_deref() == Some("Svizzera")
-    {
-        existing.paese = "Svizzera".to_owned();
-    }
-    existing.is_pec = existing.is_pec || contact.is_pec;
-    if !preserve_inferred_classification {
-        existing.comune = merge_option_str(existing.comune.take(), contact.comune.as_deref());
-        existing.provincia =
-            merge_option_str(existing.provincia.take(), contact.provincia.as_deref());
-        existing.regione = merge_option_str(existing.regione.take(), contact.regione.as_deref());
-        existing.macroarea =
-            merge_option_str(existing.macroarea.take(), contact.macroarea.as_deref()).or_else(
-                || {
-                    existing
-                        .regione
-                        .as_deref()
-                        .and_then(crate::ai_enrichment::macroarea_from_regione)
-                        .map(String::from)
-                },
-            );
-    }
-    existing.website = merge_option_str(existing.website.take(), contact.website.as_deref());
-    existing.source_url =
-        merge_option_str(existing.source_url.take(), contact.source_url.as_deref());
-    if classification_authority(&contact.classification_method)
-        > classification_authority(&existing.classification_method)
-        || (classification_authority(&contact.classification_method)
-            == classification_authority(&existing.classification_method)
-            && contact.classification_confidence > existing.classification_confidence)
-    {
-        existing.classification_method = contact.classification_method.clone();
-        existing.classification_confidence = contact.classification_confidence;
-    }
-}
-
 pub(crate) fn merge_contact_record_into(existing: &mut ContactRecord, incoming: ContactRecord) {
     existing.email = incoming.email;
     existing.email_local_part = incoming.email_local_part;
@@ -1084,15 +913,6 @@ pub(crate) fn merge_option(existing: Option<String>, incoming: Option<String>) -
         (Some(existing), Some(incoming)) => Some(merge_text(existing, incoming)),
         (Some(existing), None) => Some(existing),
         (None, Some(incoming)) => Some(incoming),
-        (None, None) => None,
-    }
-}
-
-pub(crate) fn merge_option_str(existing: Option<String>, incoming: Option<&str>) -> Option<String> {
-    match (existing, incoming) {
-        (Some(existing), Some(incoming)) => Some(merge_text_str(existing, incoming)),
-        (Some(existing), None) => Some(existing),
-        (None, Some(incoming)) => Some(incoming.to_owned()),
         (None, None) => None,
     }
 }
@@ -1508,207 +1328,37 @@ pub(crate) const CONTACT_SCORE_INPUTS: &str = "email, email_local_part, person_n
 fn geographic_filter_aliases(column: &str, value: &str) -> Vec<String> {
     let norm_val = crate::gazetteer::norm(value);
     let mut tokens = vec![value.to_owned()];
-
-    if column == "macroarea" {
-        let regions: &[&str] = match norm_val.as_str() {
-            "nord" => &[
-                "Piemonte",
-                "Valle d'Aosta",
-                "Liguria",
-                "Lombardia",
-                "Trentino Alto Adige",
-                "Veneto",
-                "Friuli Venezia Giulia",
-                "Emilia Romagna",
-            ],
-            "centro" => &["Toscana", "Umbria", "Marche", "Lazio"],
-            "sud" => &[
-                "Abruzzo",
-                "Molise",
-                "Campania",
-                "Puglia",
-                "Basilicata",
-                "Calabria",
-            ],
-            "isole" => &["Sicilia", "Sardegna"],
-            _ => &[],
-        };
-        tokens.extend(regions.iter().map(|region| (*region).to_owned()));
-    } else if column == "regione" {
-        if norm_val.contains("valle") || norm_val == "vda" || norm_val == "aosta" {
-            tokens.extend(
-                [
-                    "Valle d'Aosta",
-                    "Valle daosta",
-                    "Val d'Aoste",
-                    "VDA",
-                    "Aosta",
-                ]
-                .iter()
-                .map(|s| s.to_string()),
-            );
-        } else if norm_val.contains("trentino") || norm_val.contains("alto adige") {
-            tokens.extend(
-                [
-                    "Trentino Alto Adige",
-                    "Trentino-Alto Adige",
-                    "Südtirol",
-                    "Sudtirol",
-                    "Alto Adige",
-                ]
-                .iter()
-                .map(|s| s.to_string()),
-            );
-        } else if norm_val.contains("friuli") || norm_val == "fvg" {
-            tokens.extend(
-                [
-                    "Friuli Venezia Giulia",
-                    "Friuli-Venezia Giulia",
-                    "Friuli",
-                    "FVG",
-                ]
-                .iter()
-                .map(|s| s.to_string()),
-            );
-        } else if norm_val.contains("emilia") || norm_val.contains("romagna") {
-            tokens.extend(
-                ["Emilia Romagna", "Emilia-Romagna", "Emilia"]
-                    .iter()
-                    .map(|s| s.to_string()),
-            );
-        } else if norm_val.contains("abruzzo") || norm_val.contains("abruzzi") {
-            tokens.extend(["Abruzzo", "Abruzzi"].iter().map(|s| s.to_string()));
+    match column {
+        "macroarea" => {
+            let target = match norm_val.as_str() {
+                "nord" => Some("Nord"),
+                "centro" => Some("Centro"),
+                "sud" => Some("Sud"),
+                "isole" => Some("Isole"),
+                _ => None,
+            };
+            if let Some(target) = target {
+                tokens.extend(
+                    crate::parsing::REGIONS
+                        .iter()
+                        .filter(|region| {
+                            crate::ai_enrichment::macroarea_from_regione(region) == Some(target)
+                        })
+                        .map(|region| (*region).to_owned()),
+                );
+            }
         }
-    } else if column == "provincia" {
-        if norm_val == "sud sardegna"
-            || norm_val == "su"
-            || norm_val == "ci"
-            || norm_val == "vs"
-            || norm_val == "og"
-        {
-            tokens.extend(
-                [
-                    "Sud Sardegna",
-                    "Carbonia-Iglesias",
-                    "Carbonia",
-                    "Iglesias",
-                    "Medio Campidano",
-                    "Ogliastra",
-                    "CI",
-                    "VS",
-                    "OG",
-                    "SU",
-                ]
-                .iter()
-                .map(|s| s.to_string()),
-            );
-        } else if norm_val == "sassari" || norm_val == "ss" || norm_val == "ot" {
-            tokens.extend(
-                ["Sassari", "Olbia-Tempio", "Olbia", "Tempio", "OT", "SS"]
-                    .iter()
-                    .map(|s| s.to_string()),
-            );
-        } else if norm_val.contains("forli") || norm_val.contains("cesena") || norm_val == "fc" {
-            tokens.extend(
-                [
-                    "Forlì-Cesena",
-                    "Forli-Cesena",
-                    "Forlì Cesena",
-                    "Forli' Cesena",
-                    "Forli",
-                    "Forlì",
-                    "FC",
-                    "Cesena",
-                ]
-                .iter()
-                .map(|s| s.to_string()),
-            );
-        } else if norm_val.contains("massa") || norm_val.contains("carrara") || norm_val == "ms" {
-            tokens.extend(
-                ["Massa-Carrara", "Massa Carrara", "Massa", "Carrara", "MS"]
-                    .iter()
-                    .map(|s| s.to_string()),
-            );
-        } else if norm_val.contains("pesaro") || norm_val.contains("urbino") || norm_val == "pu" {
-            tokens.extend(
-                [
-                    "Pesaro e Urbino",
-                    "Pesaro-Urbino",
-                    "Pesaro Urbino",
-                    "Pesaro",
-                    "Urbino",
-                    "PU",
-                ]
-                .iter()
-                .map(|s| s.to_string()),
-            );
-        } else if norm_val.contains("barletta")
-            || norm_val.contains("andria")
-            || norm_val.contains("trani")
-            || norm_val == "bt"
-        {
-            tokens.extend(
-                [
-                    "Barletta-Andria-Trani",
-                    "Barletta Andria Trani",
-                    "Barletta Andr5",
-                    "Barletta",
-                    "Andria",
-                    "Trani",
-                    "BT",
-                ]
-                .iter()
-                .map(|s| s.to_string()),
-            );
-        } else if norm_val.contains("monza") || norm_val.contains("brianza") || norm_val == "mb" {
-            tokens.extend(
-                ["Monza e Brianza", "Monza Brianza", "Monza", "Brianza", "MB"]
-                    .iter()
-                    .map(|s| s.to_string()),
-            );
-        } else if norm_val.contains("verbano")
-            || norm_val.contains("cusio")
-            || norm_val.contains("ossola")
-            || norm_val == "verbania"
-            || norm_val == "vb"
-        {
-            tokens.extend(
-                [
-                    "Verbano-Cusio-Ossola",
-                    "Verbano Cusio Ossola",
-                    "Verbania",
-                    "VB",
-                ]
-                .iter()
-                .map(|s| s.to_string()),
-            );
-        } else if norm_val.contains("reggio emilia") || norm_val == "re" {
-            tokens.extend(
-                ["Reggio Emilia", "Reggio nell'Emilia", "RE"]
-                    .iter()
-                    .map(|s| s.to_string()),
-            );
-        } else if norm_val.contains("reggio calabria") || norm_val == "rc" {
-            tokens.extend(
-                ["Reggio Calabria", "Reggio di Calabria", "RC"]
-                    .iter()
-                    .map(|s| s.to_string()),
-            );
-        } else if norm_val == "bolzano" || norm_val == "bozen" || norm_val == "bz" {
-            tokens.extend(
-                ["Bolzano", "Bozen", "Alto Adige", "BZ"]
-                    .iter()
-                    .map(|s| s.to_string()),
-            );
-        } else if norm_val == "aosta" || norm_val == "ao" {
-            tokens.extend(
-                ["Aosta", "AO", "Valle d'Aosta"]
-                    .iter()
-                    .map(|s| s.to_string()),
-            );
+        "regione" => {
+            tokens.extend(crate::gazetteer::region_aliases(value));
+            if norm_val.contains("emilia") || norm_val.contains("romagna") {
+                tokens.push("Emilia".to_owned());
+            }
         }
+        "provincia" => tokens.extend(crate::gazetteer::province_aliases(value)),
+        _ => {}
     }
-
+    let mut seen = HashSet::new();
+    tokens.retain(|token| seen.insert(token.to_lowercase()));
     tokens
 }
 
@@ -1788,6 +1438,7 @@ pub(crate) fn filter_where(filters: &ListFilters) -> (String, Vec<String>) {
         ("macroarea", &filters.macroarea),
         ("regione", &filters.regione),
         ("provincia", &filters.provincia),
+        ("comune", &filters.comune),
         ("classification_method", &filters.classification_method),
         (
             "classification_confidence",
@@ -1796,7 +1447,7 @@ pub(crate) fn filter_where(filters: &ListFilters) -> (String, Vec<String>) {
     ] {
         let is_multi_value = matches!(
             column,
-            "category" | "subcategory" | "regione" | "provincia" | "macroarea"
+            "category" | "subcategory" | "regione" | "provincia" | "comune" | "macroarea"
         );
         if column == "source_file" {
             if !filter.include.is_empty() {
@@ -1920,14 +1571,7 @@ pub(crate) fn filter_where(filters: &ListFilters) -> (String, Vec<String>) {
     if let Some(minimum) = filters.min_score {
         clauses.push(format!("contacts.quality_score >= {minimum}"));
     }
-    (
-        if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        },
-        values,
-    )
+    (format!("WHERE {}", clauses.join(" AND ")), values)
 }
 
 const FACET_COLUMNS: [&str; 10] = [
@@ -2040,6 +1684,26 @@ pub(crate) fn facet_options(db: &Connection) -> Result<crate::FilterOptions, Str
         macroarea: next("macroarea"),
         regione: next("regione"),
         provincia: next("provincia"),
+        comune: {
+            let mut counts = HashMap::<String, usize>::new();
+            let mut statement = db
+                .prepare(
+                    "SELECT comune,COUNT(*) FROM contacts
+                     WHERE is_exportable=1 AND trim(coalesce(comune,''))<>''
+                     GROUP BY comune",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+                })
+                .map_err(|error| error.to_string())?;
+            for row in rows {
+                let (value, count) = row.map_err(|error| error.to_string())?;
+                *counts.entry(value).or_default() += count;
+            }
+            facet_from_raw("comune", counts)
+        },
         classification_method: next("classification_method"),
         classification_confidence: next("classification_confidence"),
         pec: [("pec", pec[0]), ("standard", pec[1])]
@@ -2142,6 +1806,7 @@ pub(crate) fn facet_values(db: &Connection, column: &str) -> Result<Vec<FilterOp
         "macroarea" => options.macroarea,
         "regione" => options.regione,
         "provincia" => options.provincia,
+        "comune" => options.comune,
         "pec" => options.pec,
         "classification_method" => options.classification_method,
         "classification_confidence" => options.classification_confidence,

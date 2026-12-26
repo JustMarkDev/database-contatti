@@ -941,20 +941,8 @@ pub(crate) fn remove_blacklist_email(db: &Connection, email: &str) -> Result<boo
     Ok(removed > 0)
 }
 
-#[tauri::command]
-pub(crate) async fn clear_blacklist(app: tauri::AppHandle) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || clear_blacklist_inner(&app))
-        .await
-        .map_err(|error| format!("Cancellazione blacklist interrotta: {error}"))?
-}
-
-pub(crate) fn clear_blacklist_inner(app: &tauri::AppHandle) -> Result<usize, String> {
-    let mut db = open_db(app)?;
-    clear_blacklist_connection(&mut db)
-}
-
+#[cfg(test)]
 pub(crate) fn clear_blacklist_connection(db: &mut Connection) -> Result<usize, String> {
-    let delete_start = std::time::Instant::now();
     let tx = db.transaction().map_err(|err| err.to_string())?;
     let deleted = tx
         .execute("DELETE FROM blacklist", [])
@@ -1000,15 +988,10 @@ pub(crate) fn clear_blacklist_connection(db: &mut Connection) -> Result<usize, S
     )
     .map_err(|err| err.to_string())?;
     tx.commit().map_err(|err| err.to_string())?;
-    println!(
-        "[delete][blacklist_clear] entries_deleted={} imports_cleared={} duration_ms={:.2}",
-        deleted,
-        blacklist_import_ids.len(),
-        delete_start.elapsed().as_secs_f64() * 1000.0
-    );
     Ok(deleted)
 }
 
+#[cfg(test)]
 fn lift_all_blacklist_suppressions(db: &Connection, lifted_at: &str) -> Result<(), String> {
     db.execute(
         "UPDATE suppressions SET lifted_at=?1
@@ -1047,15 +1030,6 @@ fn lift_all_blacklist_suppressions(db: &Connection, lifted_at: &str) -> Result<(
             .map_err(|err| err.to_string())?;
     }
     Ok(())
-}
-
-#[tauri::command]
-pub(crate) async fn get_blacklist_stats(app: tauri::AppHandle) -> Result<usize, String> {
-    crate::database::blocking(move || {
-        let db = open_db(&app)?;
-        load_blacklist_stats(&db)
-    })
-    .await
 }
 
 pub(crate) fn load_blacklist_stats(db: &Connection) -> Result<usize, String> {
@@ -1398,58 +1372,6 @@ mod tests {
                 |row| row.get::<_, bool>(0),
             )
             .unwrap());
-    }
-
-    #[test]
-    fn clearing_blacklist_keeps_automated_mailboxes_suppressed() {
-        let db = seeded_database();
-        db.execute(
-            "INSERT INTO email_candidates(
-                id,source_row_id,raw_email,canonical_email,comparison_key,normalization_method,
-                status,candidate_status,current_disposition,disposition_reason,first_seen_at,last_seen_at
-             ) VALUES ('candidate-auto','row-1','noreply@example.test','noreply@example.test',
-                       'noreply@example.test','lowercase','linked','linked','linked',NULL,
-                       '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-            [],
-        )
-        .unwrap();
-        crate::contacts::suppress_non_contact_mailbox(
-            &db,
-            "noreply@example.test",
-            "noreply@example.test",
-            "legacy.csv",
-            "2026-01-02T00:00:00Z",
-        )
-        .unwrap();
-        for key in ["keep@example.test", "noreply@example.test"] {
-            suppress_blacklisted_email(&db, key, "user.csv", "2026-02-01T00:00:00Z").unwrap();
-        }
-        lift_all_blacklist_suppressions(&db, "2026-03-01T00:00:00Z").unwrap();
-
-        let state = |id: &str| -> (String, Option<String>) {
-            db.query_row(
-                "SELECT current_disposition,disposition_reason FROM email_candidates WHERE id=?1",
-                params![id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap()
-        };
-        assert_eq!(
-            state("candidate-auto"),
-            ("suppressed".into(), Some("non_contact_mailbox".into()))
-        );
-        assert_eq!(
-            state("candidate-1"),
-            ("quarantined".into(), Some("blacklist_lifted".into()))
-        );
-        let automated: (String, bool) = db
-            .query_row(
-                "SELECT reason,lifted_at IS NULL FROM suppressions WHERE comparison_key='noreply@example.test'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(automated, ("non_contact_mailbox".into(), true));
     }
 
     #[test]

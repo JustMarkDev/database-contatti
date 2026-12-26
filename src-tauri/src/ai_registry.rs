@@ -2,7 +2,9 @@ use crate::ai_opencode::OpenCodeProvider;
 use crate::ai_provider::InferenceProvider;
 use crate::ai_selection::{PROVIDER_OPENCODE, ProviderSelection};
 use crate::ai_subq::{SUBQ_SETTINGS_KEY, SubqClient, resolve_api_key};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +14,8 @@ pub(crate) fn load_setting(db: &Connection, key: &str) -> Result<Option<String>,
         params![key],
         |row| row.get(0),
     )
-    .optional_setting()
+    .optional()
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn save_setting(db: &Connection, key: &str, value: &str) -> Result<(), String> {
@@ -25,18 +28,28 @@ pub(crate) fn save_setting(db: &Connection, key: &str, value: &str) -> Result<()
     .map_err(|error| error.to_string())
 }
 
-trait OptionalSetting<T> {
-    fn optional_setting(self) -> Result<Option<T>, String>;
+pub(crate) fn load_json_setting<T: DeserializeOwned + Default>(
+    db: &Connection,
+    key: &str,
+) -> Result<T, String> {
+    Ok(load_setting(db, key)?
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default())
 }
 
-impl<T> OptionalSetting<T> for Result<T, rusqlite::Error> {
-    fn optional_setting(self) -> Result<Option<T>, String> {
-        match self {
-            Ok(value) => Ok(Some(value)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(error) => Err(error.to_string()),
-        }
-    }
+pub(crate) fn save_json_setting<T: Serialize>(
+    db: &Connection,
+    key: &str,
+    value: &T,
+) -> Result<(), String> {
+    let value = serde_json::to_string(value).map_err(|error| error.to_string())?;
+    save_setting(db, key, &value)
+}
+
+pub(crate) fn load_trimmed_setting(db: &Connection, key: &str) -> Result<Option<String>, String> {
+    Ok(load_setting(db, key)?
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty()))
 }
 
 pub(crate) fn build_generative_provider(
@@ -51,7 +64,7 @@ pub(crate) fn build_generative_provider_with_effort(
 ) -> Result<Arc<dyn InferenceProvider>, String> {
     let provider_id = selection.generative_provider_id();
     let model = selection.generative_model();
-    let timeout = Duration::from_secs(selection_timeout_hint(selection));
+    let timeout = Duration::from_secs(600);
     match provider_id {
         PROVIDER_OPENCODE => Ok(Arc::new(OpenCodeProvider::new(model, effort, timeout)?)),
         other => Err(format!("Provider generativo non supportato: {other}")),
@@ -70,10 +83,6 @@ pub(crate) fn build_subq_client(
         selection.decision_model.clone(),
         Duration::from_secs(timeout_seconds.max(60)),
     ))
-}
-
-fn selection_timeout_hint(_selection: &ProviderSelection) -> u64 {
-    600
 }
 
 type TaxonomyNames = std::collections::HashMap<(String, Option<String>, String), String>;

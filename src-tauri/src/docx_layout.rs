@@ -254,7 +254,7 @@ struct Reader<'a> {
     default_paragraph: Option<String>,
     lists: HashMap<(String, String), bool>,
     theme: HashMap<String, String>,
-    relations: HashMap<String, (String, String)>,
+    relations: HashMap<String, String>,
     images: usize,
     skipped: usize,
     sheet: Sheet,
@@ -276,10 +276,7 @@ fn read_xml(archive: &mut Archive, name: &str) -> Result<Option<Node>, String> {
     Node::parse(&String::from_utf8_lossy(&bytes)).map(Some)
 }
 
-fn relations(
-    archive: &mut Archive,
-    name: &str,
-) -> Result<HashMap<String, (String, String)>, String> {
+fn relations(archive: &mut Archive, name: &str) -> Result<HashMap<String, String>, String> {
     let Some(root) = read_xml(archive, name)? else {
         return Ok(HashMap::new());
     };
@@ -290,10 +287,7 @@ fn relations(
         .filter_map(|relation| {
             Some((
                 relation.attribute("Id")?.to_owned(),
-                (
-                    relation.attribute("Target")?.to_owned(),
-                    relation.attribute("Type").unwrap_or_default().to_owned(),
-                ),
+                relation.attribute("Target")?.to_owned(),
             ))
         })
         .collect())
@@ -487,7 +481,7 @@ impl Reader<'_> {
         if self.images >= MAX_IMAGES {
             return None;
         }
-        let target = self.relations.get(relation)?.0.clone();
+        let target = self.relations.get(relation)?.clone();
         let entry = self.archive.by_name(&part_name(&target)).ok()?;
         let mut bytes = Vec::new();
         entry
@@ -782,7 +776,7 @@ impl Reader<'_> {
                     let target = child
                         .attribute("id")
                         .and_then(|id| self.relations.get(id))
-                        .map(|(target, _)| target.clone());
+                        .cloned();
                     self.inline(child, target.as_ref().or(href), paragraph, ordered);
                 }
                 "ins" | "smartTag" | "sdt" | "sdtContent" | "fldSimple" | "moveTo" => {
@@ -934,7 +928,7 @@ impl Reader<'_> {
             .find(|node| node.name == "headerReference" && node.attribute("type") == Some(wanted))
             .and_then(|node| node.attribute("id"))
             .and_then(|id| self.relations.get(id))
-            .map(|(target, _)| part_name(target))
+            .map(|target| part_name(target))
         else {
             return Ok(Vec::new());
         };

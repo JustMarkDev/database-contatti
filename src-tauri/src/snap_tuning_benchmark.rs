@@ -3,16 +3,15 @@ use crate::ai_batch::BatchContactItem;
 use crate::ai_subq::{
     ChoiceAnswer, FieldProfile, SubqClient, ambiguous_places_for_snap, apply_unique_place_answers,
     build_batched_subcategory_questions, build_geography_questions,
-    category_needs_subcategory_pass, compact_snap_fields_with_profile, extract_place_candidates,
-    is_high_value_contact, optional_subcategory_answer, parse_projected_cascade_judgment,
-    project_contact_answers, resolve_api_key, taxonomy_state_blob_filtered,
+    category_needs_subcategory_pass, compact_snap_fields_with_profile, country_question,
+    extract_place_candidates, is_high_value_contact, optional_subcategory_answer,
+    parse_projected_cascade_judgment, project_contact_answers, resolve_api_key,
+    taxonomy_state_blob_filtered,
 };
 use crate::benchmark::{ReviewedCase, reviewed_corpus};
 use crate::benchmark_extended::extended_corpus;
 use crate::normalize_key;
-use crate::schema::migrate_database;
 use futures::{StreamExt, stream};
-use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -163,15 +162,17 @@ fn configs_from_env() -> Vec<TuneConfig> {
     }
 }
 
-type TaxonomyFixture = (
+pub(crate) type TaxonomyFixture = (
     Vec<(String, Vec<String>)>,
     HashMap<(String, Option<String>, String), String>,
+    String,
 );
 
-fn taxonomy_fixture(legacy: bool) -> TaxonomyFixture {
+pub(crate) fn taxonomy_fixture(legacy: bool) -> TaxonomyFixture {
     const EVOLVED: [&str; 3] = ["avis", "unitalsi", "circoloricreativoarci"];
     let mut categories = Vec::new();
     let mut display_names = HashMap::new();
+    let mut labels = Vec::new();
     for (category, subcategories) in TAXONOMY {
         let category_key = normalize_key(category);
         display_names.insert(
@@ -179,6 +180,7 @@ fn taxonomy_fixture(legacy: bool) -> TaxonomyFixture {
             (*category).to_owned(),
         );
         let mut subcategory_keys = Vec::new();
+        let mut subcategory_labels = Vec::new();
         for subcategory in *subcategories {
             let subcategory_key = if *subcategory == "Forze dell'ordine" {
                 "law_enforcement".to_owned()
@@ -197,19 +199,15 @@ fn taxonomy_fixture(legacy: bool) -> TaxonomyFixture {
                 (*subcategory).to_owned(),
             );
             subcategory_keys.push(subcategory_key);
+            subcategory_labels.push(*subcategory);
         }
+        labels.push(format!("{category}: {}", subcategory_labels.join(", ")));
         categories.push((category_key, subcategory_keys));
     }
-    (categories, display_names)
+    (categories, display_names, labels.join("\n"))
 }
 
-fn synthetic_email(case_id: &str, index: usize) -> String {
-    let slug = case_id
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect::<String>();
-    format!("utente{index}-{slug}@example.test")
-}
+use crate::test_support::{open_bench_db, synthetic_email};
 
 fn source_context(case: &ReviewedCase, index: usize, noise_geo: bool) -> String {
     let email = synthetic_email(case.id, index);
@@ -312,20 +310,6 @@ fn build_category_questions(
     questions
 }
 
-fn country_question(index: usize) -> Value {
-    json!({
-        "type": "choice",
-        "instructions": format!(
-            "Which country is `contacts[{index}].fields` in? Use address, phone prefix, canton/province and domain as evidence. Keep the stored `country` unless the evidence clearly contradicts it."
-        ),
-        "criteria": {
-            "Italia": "Italian comune, province, region, phone +39 or .it domain",
-            "Svizzera": "Swiss municipality, canton, phone +41 or .ch domain",
-            "unknown": "No country is reliably supported by the evidence"
-        }
-    })
-}
-
 fn build_batch_questions(
     chunk: &[TuneItem],
     criteria: &Map<String, Value>,
@@ -338,8 +322,12 @@ fn build_batch_questions(
         questions.insert(format!("country__{index}"), country_question(index));
         if let Some(candidates) = places.get(index) {
             let mut geography = build_geography_questions(&ambiguous_places_for_snap(candidates));
-            if geo_hint && let Some(question) = geography.get_mut("municipality") {
-                question["instructions"] = Value::String(crate::ai_subq::GEO_RULES.to_owned());
+            if let Some(question) = geography.get_mut("municipality") {
+                question["instructions"] = Value::String(if geo_hint {
+                    crate::ai_subq::GEO_RULES.to_owned()
+                } else {
+                    "Which gazetteer municipality is indicated by the evidence?".to_owned()
+                });
             }
             for (key, question) in geography {
                 questions.insert(format!("{key}__{index}"), question);
@@ -403,12 +391,6 @@ fn build_batch_state(
         object.insert("examples".to_owned(), few_shot_blob());
     }
     state
-}
-
-fn open_bench_db() -> Connection {
-    let mut db = Connection::open_in_memory().expect("memory db");
-    migrate_database(&mut db, None, false).expect("migrate");
-    db
 }
 
 fn gold_geo_map() -> HashMap<String, (Option<String>, Option<String>)> {
@@ -663,16 +645,20 @@ fn build_items(
         .collect()
 }
 
-fn shuffled<T>(items: &[T], seed: u64) -> Vec<usize> {
-    let mut indices = (0..items.len()).collect::<Vec<_>>();
+fn shuffle_in_place(items: &mut [usize], seed: u64) {
     let mut state = seed | 1;
-    for index in (1..indices.len()).rev() {
+    for index in (1..items.len()).rev() {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         let swap = (state as usize) % (index + 1);
-        indices.swap(index, swap);
+        items.swap(index, swap);
     }
+}
+
+fn shuffled<T>(items: &[T], seed: u64) -> Vec<usize> {
+    let mut indices = (0..items.len()).collect::<Vec<_>>();
+    shuffle_in_place(&mut indices, seed);
     indices
 }
 
@@ -1537,14 +1523,7 @@ async fn run_config(
                         (acc ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
                     })
                 });
-                let mut state = seed | 1;
-                for index in (1..window.len()).rev() {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    let swap = (state as usize) % (index + 1);
-                    window.swap(index, swap);
-                }
+                shuffle_in_place(window, seed);
             }
             indices
         }
@@ -1743,7 +1722,7 @@ async fn snap_tuning_live_benchmark() {
     let cases = &corpus[..limit.min(corpus.len())];
     let geo = gold_geo_map();
     let items = build_items(cases, std::env::var("SNAP_TUNE_NOISE_GEO").is_ok(), &geo);
-    let (taxonomy, display_names) =
+    let (taxonomy, display_names, _) =
         taxonomy_fixture(std::env::var("SNAP_TUNE_LEGACY_TAXONOMY").is_ok());
 
     for config in &configs {

@@ -112,8 +112,6 @@ const catalog: LeadDirectory[] = [
 const high = makeLead("high");
 const low = makeLead("low");
 
-let coveragePending = 0;
-
 function defaultInvoke(command: string): Promise<unknown> {
   switch (command) {
     case "plan_lead_request":
@@ -186,7 +184,7 @@ function defaultInvoke(command: string): Promise<unknown> {
           category: "Associazioni",
           subcategory: "CAI",
           sites: 4,
-          pending: coveragePending,
+          pending: 0,
           crawled: 4,
           failed: 0,
           to_verify: 0,
@@ -208,7 +206,6 @@ function defaultInvoke(command: string): Promise<unknown> {
         stato: [],
       });
     case "explore_seeds":
-      coveragePending = 0;
       return Promise.resolve(run);
     case "explore_directory":
       return Promise.resolve(run);
@@ -241,7 +238,6 @@ afterEach(() => {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  coveragePending = 0;
   invoke.mockImplementation(defaultInvoke);
   confirmDialog.mockResolvedValue(true);
 });
@@ -474,7 +470,6 @@ describe("SearchPage", () => {
   });
 
   it("searches the web when no known site exists", async () => {
-    coveragePending = 0;
     invoke.mockImplementation((command: string) => {
       if (command === "explore_seeds") {
         return Promise.reject("Nessun sito");

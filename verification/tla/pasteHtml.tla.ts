@@ -94,6 +94,3 @@ export const plainTextToHtmlMatchesContract = () => plainTextToHtml(text) === ex
 
 export const richMessageMatchesContract = () =>
   needsRichMessage(text, html) === expectedRich(text, html);
-
-export const plainTextNeverEmitsRawInputMarkup = () =>
-  plainTextToHtml("<b>x</b> & y").indexOf("<b>") === -1;

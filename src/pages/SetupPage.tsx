@@ -160,7 +160,7 @@ export function SetupPage({ active, onNavigate }: Props) {
 
   if (!active) return null;
 
-  const stepTitle = step === 4 ? "Puoi iniziare" : (SERVICES[step - 1]?.title ?? "");
+  const stepTitle = step === 4 ? "Puoi iniziare" : SERVICES[step - 1].title;
 
   return (
     <section className="content-island" aria-label="Primo avvio">

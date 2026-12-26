@@ -1,4 +1,4 @@
-import { safeDocument } from "./htmlLayout";
+import { escapeAttr, safeDocument } from "./htmlLayout";
 import type { ProposalFile } from "../types";
 
 const MAIL_PICTURE = /^data:image\/(png|jpe?g|gif);base64,/i;
@@ -56,9 +56,6 @@ export async function mailPicture(src: string): Promise<string> {
   const type = photo && opaque(pen, canvas.width, canvas.height) ? "image/jpeg" : "image/png";
   return canvas.toDataURL(type, 0.86);
 }
-
-const escapeAttr = (text: string) =>
-  text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 export async function mailPictures(html: string) {
   const parsed = new DOMParser().parseFromString(html, "text/html");

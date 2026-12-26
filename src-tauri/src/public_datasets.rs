@@ -4,11 +4,11 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::io::Read;
 
-pub(crate) const MAX_DATASET_BYTES: usize = 96 * 1024 * 1024;
-
 const PA: &str = "Pubblica amministrazione";
 const ISTRUZIONE: &str = "Istruzione";
 const SANITA: &str = "Sanità";
+
+pub(crate) const MAX_DATASET_BYTES: usize = 96 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -20,58 +20,9 @@ pub(crate) enum Dataset {
     Misericordie,
 }
 
-const INDICEPA_PAIRS: &[(&str, &str)] = &[
-    (PA, "Comune"),
-    (PA, "Consorzio / Ente pubblico"),
-    (PA, "Comunità montana"),
-    (PA, "Provincia / Città metropolitana"),
-    (PA, "Regione / Ente regionale"),
-    (PA, "Ministero / Ente statale"),
-    (PA, "Altro ente pubblico"),
-    (PA, "Forze dell'ordine"),
-    (ISTRUZIONE, "Università / alta formazione"),
-    (SANITA, "ASL / ASST / Distretto sanitario"),
-    (SANITA, "Ospedale / Azienda ospedaliera"),
-    (SANITA, "Altro ente sanitario"),
-    (
-        "Turismo e promozione territoriale",
-        "Azienda di Promozione Turistica",
-    ),
-    ("Cultura", "Teatro"),
-];
-
-const MIUR_STATALI_PAIRS: &[(&str, &str)] = &[
-    (ISTRUZIONE, "Infanzia"),
-    (ISTRUZIONE, "Primaria"),
-    (ISTRUZIONE, "Secondaria di primo grado"),
-    (ISTRUZIONE, "Secondaria di secondo grado"),
-    (ISTRUZIONE, "Istituto comprensivo"),
-    (ISTRUZIONE, "Centro territoriale / CPIA"),
-];
-
-const MIUR_PARITARIE_PAIRS: &[(&str, &str)] = &[
-    (ISTRUZIONE, "Infanzia"),
-    (ISTRUZIONE, "Primaria"),
-    (ISTRUZIONE, "Secondaria di primo grado"),
-    (ISTRUZIONE, "Secondaria di secondo grado"),
-];
-
-const ICCU_PAIRS: &[(&str, &str)] = &[("Cultura", "Biblioteca")];
-const MISERICORDIE_PAIRS: &[(&str, &str)] = &[("Associazioni", "Volontariato / solidarietà")];
-
 const MIUR_BASE: &str = "https://dati.istruzione.it/opendata/opendata/catalogo/elements1/";
 
 impl Dataset {
-    pub(crate) fn covered_pairs(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Self::IndicePa => INDICEPA_PAIRS,
-            Self::MiurStatali => MIUR_STATALI_PAIRS,
-            Self::MiurParitarie => MIUR_PARITARIE_PAIRS,
-            Self::IccuBiblioteche => ICCU_PAIRS,
-            Self::Misericordie => MISERICORDIE_PAIRS,
-        }
-    }
-
     pub(crate) fn file_prefix(self) -> Option<&'static str> {
         match self {
             Self::MiurStatali => Some("SCUANAGRAFESTAT"),
@@ -160,11 +111,7 @@ impl LeadSink<'_> {
 }
 
 fn present(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|value| {
-        !value.is_empty()
-            && !value.eq_ignore_ascii_case("null")
-            && !value.eq_ignore_ascii_case("non disponibile")
-    })
+    value.and_then(crate::lead_directories::present)
 }
 
 fn owned(value: Option<&str>) -> Option<String> {
@@ -231,7 +178,7 @@ fn get(row: &csv::StringRecord, index: usize) -> Option<&str> {
     present(row.get(index))
 }
 
-pub(crate) fn indicepa_pair(tipologia: &str) -> Option<(&'static str, &'static str)> {
+fn indicepa_pair(tipologia: &str) -> Option<(&'static str, &'static str)> {
     let value = tipologia.to_lowercase();
     let pair = |subcategory| Some((PA, subcategory));
     if value.starts_with("comuni e loro") {
@@ -366,7 +313,7 @@ fn read_indicepa(
     Ok(())
 }
 
-pub(crate) fn miur_grade(tipologia: &str) -> &'static str {
+fn miur_grade(tipologia: &str) -> &'static str {
     let value = tipologia.to_uppercase();
     if value.contains("INFANZIA") {
         "Infanzia"
@@ -383,7 +330,7 @@ pub(crate) fn miur_grade(tipologia: &str) -> &'static str {
     }
 }
 
-pub(crate) fn miur_institute_grade(code: &str) -> &'static str {
+fn miur_institute_grade(code: &str) -> &'static str {
     match code.get(2..4).map(str::to_ascii_uppercase).as_deref() {
         Some("AA") => "Infanzia",
         Some("EE") => "Primaria",

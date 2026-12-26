@@ -156,6 +156,69 @@ pub(crate) fn place_display_name(level: &str, name: &str) -> String {
     display_name(cleaned)
 }
 
+pub(crate) const EXTRA_REGIONS: &[(&str, &str)] = &[
+    ("valle daosta", "Valle d'Aosta"),
+    ("valle d aosta", "Valle d'Aosta"),
+    ("valle d'aosta", "Valle d'Aosta"),
+    ("valle d’aosta", "Valle d'Aosta"),
+    ("vda", "Valle d'Aosta"),
+    ("val d'aoste", "Valle d'Aosta"),
+    ("val d aoste", "Valle d'Aosta"),
+    ("vallee d aoste", "Valle d'Aosta"),
+    ("vallée d'aoste", "Valle d'Aosta"),
+    ("aosta", "Valle d'Aosta"),
+    ("abruzzi", "Abruzzo"),
+    ("abruzzo", "Abruzzo"),
+    ("friuli venezia giulia", "Friuli Venezia Giulia"),
+    ("friuli venezia g", "Friuli Venezia Giulia"),
+    ("friuli venezia g.", "Friuli Venezia Giulia"),
+    ("friuli vg", "Friuli Venezia Giulia"),
+    ("friuli v.g.", "Friuli Venezia Giulia"),
+    ("friuli v. g.", "Friuli Venezia Giulia"),
+    ("fvg", "Friuli Venezia Giulia"),
+    ("friuli", "Friuli Venezia Giulia"),
+    ("trentino alto adige", "Trentino Alto Adige"),
+    ("trentino-alto adige", "Trentino Alto Adige"),
+    ("trentino alto adige sudtirol", "Trentino Alto Adige"),
+    ("trentino alto adige südtirol", "Trentino Alto Adige"),
+    ("trentino", "Trentino Alto Adige"),
+    ("alto adige", "Trentino Alto Adige"),
+    ("sudtirol", "Trentino Alto Adige"),
+    ("südtirol", "Trentino Alto Adige"),
+    ("emilia romagna", "Emilia Romagna"),
+    ("emilia-romagna", "Emilia Romagna"),
+    ("puglie", "Puglia"),
+    ("lucania", "Basilicata"),
+];
+
+pub(crate) fn province_aliases(value: &str) -> Vec<String> {
+    let norm_val = norm(value);
+    let Some(canonical) = GAZETTEER_INDEX.provinces.get(&norm_val).copied() else {
+        return Vec::new();
+    };
+    let mut tokens = vec![canonical.to_owned()];
+    for &(alias, target) in EXTRA_PROVINCES {
+        if target == canonical && alias.chars().count() >= 3 {
+            tokens.push(alias.to_owned());
+        }
+    }
+    tokens
+}
+
+pub(crate) fn region_aliases(value: &str) -> Vec<String> {
+    let norm_val = norm(value);
+    let Some(canonical) = GAZETTEER_INDEX.regions.get(&norm_val).copied() else {
+        return Vec::new();
+    };
+    let mut tokens = vec![canonical.to_owned()];
+    for &(alias, target) in EXTRA_REGIONS {
+        if target == canonical && alias.chars().count() >= 3 {
+            tokens.push(alias.to_owned());
+        }
+    }
+    tokens
+}
+
 pub(crate) const EXTRA_PROVINCES: &[(&str, &str)] = &[
     ("roma capitale", "Roma"),
     ("og", "Sud Sardegna"),
@@ -257,6 +320,15 @@ pub(crate) const SAFE_MUNICIPALITY_ALIASES: &[(&str, &str)] = &[
     ("reggio calabria", "Reggio di Calabria"),
 ];
 
+fn index_aliases(map: &mut HashMap<String, &'static str>, canonical: &'static str, aliases: &str) {
+    for alias in aliases.split('|').filter(|a| !a.is_empty()) {
+        let n = norm(alias);
+        if n.len() >= 2 && !n.chars().all(|c| c.is_ascii_digit()) {
+            map.insert(n, canonical);
+        }
+    }
+}
+
 pub(crate) static GAZETTEER_INDEX: LazyLock<GazetteerIndex> = LazyLock::new(|| {
     let mut municipalities: HashMap<String, &'static str> = HashMap::with_capacity(16000);
     let mut municipality_names: HashMap<String, &'static str> = HashMap::with_capacity(8000);
@@ -302,85 +374,31 @@ pub(crate) static GAZETTEER_INDEX: LazyLock<GazetteerIndex> = LazyLock::new(|| {
                     municipalities.insert(norm(part), canonical_name);
                     municipality_names.insert(norm(part), canonical_name);
                 }
-                for alias in aliases_str.split('|').filter(|a| !a.is_empty()) {
-                    let n = norm(alias);
-                    if n.len() >= 2 && !n.chars().all(|c| c.is_ascii_digit()) {
-                        municipalities.insert(n, canonical_name);
-                    }
-                }
+                index_aliases(&mut municipalities, canonical_name, aliases_str);
             }
             "province" => {
                 let canonical_name = clean_province_name(raw_canonical_name);
                 provinces.insert(norm(raw_canonical_name), canonical_name);
                 provinces.insert(norm(canonical_name), canonical_name);
-                for alias in aliases_str.split('|').filter(|a| !a.is_empty()) {
-                    let n = norm(alias);
-                    if n.len() >= 2 && !n.chars().all(|c| c.is_ascii_digit()) {
-                        provinces.insert(n, canonical_name);
-                    }
-                }
+                index_aliases(&mut provinces, canonical_name, aliases_str);
             }
             "region" => {
                 let canonical_name = clean_region_name(raw_canonical_name);
                 regions.insert(norm(raw_canonical_name), canonical_name);
                 regions.insert(norm(canonical_name), canonical_name);
-                for alias in aliases_str.split('|').filter(|a| !a.is_empty()) {
-                    let n = norm(alias);
-                    if n.len() >= 2 && !n.chars().all(|c| c.is_ascii_digit()) {
-                        regions.insert(n, canonical_name);
-                    }
-                }
+                index_aliases(&mut regions, canonical_name, aliases_str);
             }
             "canton" => {
                 let canonical_name = clean_canton_name(raw_canonical_name);
                 cantons.insert(norm(raw_canonical_name), canonical_name);
                 cantons.insert(norm(canonical_name), canonical_name);
-                for alias in aliases_str.split('|').filter(|a| !a.is_empty()) {
-                    let n = norm(alias);
-                    if n.len() >= 2 && !n.chars().all(|c| c.is_ascii_digit()) {
-                        cantons.insert(n, canonical_name);
-                    }
-                }
+                index_aliases(&mut cantons, canonical_name, aliases_str);
             }
             _ => {}
         }
     }
 
-    let extra_regions = [
-        ("valle daosta", "Valle d'Aosta"),
-        ("valle d aosta", "Valle d'Aosta"),
-        ("valle d'aosta", "Valle d'Aosta"),
-        ("valle d’aosta", "Valle d'Aosta"),
-        ("vda", "Valle d'Aosta"),
-        ("val d'aoste", "Valle d'Aosta"),
-        ("val d aoste", "Valle d'Aosta"),
-        ("vallee d aoste", "Valle d'Aosta"),
-        ("vallée d'aoste", "Valle d'Aosta"),
-        ("aosta", "Valle d'Aosta"),
-        ("abruzzi", "Abruzzo"),
-        ("abruzzo", "Abruzzo"),
-        ("friuli venezia giulia", "Friuli Venezia Giulia"),
-        ("friuli venezia g", "Friuli Venezia Giulia"),
-        ("friuli venezia g.", "Friuli Venezia Giulia"),
-        ("friuli vg", "Friuli Venezia Giulia"),
-        ("friuli v.g.", "Friuli Venezia Giulia"),
-        ("friuli v. g.", "Friuli Venezia Giulia"),
-        ("fvg", "Friuli Venezia Giulia"),
-        ("friuli", "Friuli Venezia Giulia"),
-        ("trentino alto adige", "Trentino Alto Adige"),
-        ("trentino-alto adige", "Trentino Alto Adige"),
-        ("trentino alto adige sudtirol", "Trentino Alto Adige"),
-        ("trentino alto adige südtirol", "Trentino Alto Adige"),
-        ("trentino", "Trentino Alto Adige"),
-        ("alto adige", "Trentino Alto Adige"),
-        ("sudtirol", "Trentino Alto Adige"),
-        ("südtirol", "Trentino Alto Adige"),
-        ("emilia romagna", "Emilia Romagna"),
-        ("emilia-romagna", "Emilia Romagna"),
-        ("puglie", "Puglia"),
-        ("lucania", "Basilicata"),
-    ];
-    for (k, v) in extra_regions {
+    for &(k, v) in EXTRA_REGIONS {
         regions.insert(norm(k), v);
     }
 
@@ -649,7 +667,7 @@ pub(crate) static GAZETTEER_INDEX: LazyLock<GazetteerIndex> = LazyLock::new(|| {
         municipalities.insert(norm(k), v);
         municipality_names.insert(norm(k), v);
     }
-    for (external_id, (level, raw_name, parent_id, _)) in &records {
+    for (level, raw_name, parent_id, aliases) in records.values() {
         if *level != "municipality" {
             continue;
         }
@@ -669,10 +687,6 @@ pub(crate) static GAZETTEER_INDEX: LazyLock<GazetteerIndex> = LazyLock::new(|| {
             continue;
         };
         let canonical = raw_name.split('/').next().unwrap_or(raw_name);
-        let aliases = records
-            .get(external_id)
-            .map(|(_, _, _, aliases)| *aliases)
-            .unwrap_or_default();
         for name in std::iter::once(*raw_name)
             .chain(std::iter::once(canonical))
             .chain(raw_name.split('/'))

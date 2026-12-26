@@ -1,10 +1,6 @@
 use super::*;
 
 pub(crate) fn classification_hash(
-    _contact: &ContactRecord,
-    _model: &str,
-    _thinking: bool,
-    _context_size: usize,
     mode: &str,
     catalog_version: &str,
     normalized_input: &str,
@@ -25,6 +21,7 @@ pub(crate) fn classification_hash(
     format!("ai:{digest}")
 }
 
+#[cfg(test)]
 pub(crate) fn adaptive_context_size(requested: usize, source_context: &str) -> usize {
     let requested = requested.clamp(2048, 8192);
     if requested >= 8192 || source_context.chars().count() > 7000 {
@@ -489,17 +486,12 @@ pub fn classification_source_context(db: &Connection, contact_id: &str) -> Resul
 pub(crate) fn classification_input_hash(
     db: &Connection,
     contact: &ContactRecord,
-    model: &str,
+    _model: &str,
     request: &AiClassificationRequest,
     catalog_version: &str,
 ) -> Result<String, String> {
     let source_context = classification_source_context(db, &contact.id)?;
-    let context_size = adaptive_context_size(request.context_size, &source_context);
     Ok(classification_hash(
-        contact,
-        model,
-        request.thinking,
-        context_size,
         &request.mode,
         catalog_version,
         &source_context,
@@ -551,22 +543,11 @@ pub(crate) fn validate_geography_result(
             errors.push("geography.place.empty".to_owned());
         }
         for evidence in &claim.evidence {
-            let grounded = sources.as_array().into_iter().flatten().any(|source| {
-                source["source_id"]
-                    .as_str()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(evidence.source_id.trim()))
-                    && source["fields"]
-                        .as_object()
-                        .and_then(|f| {
-                            f.iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(evidence.field.trim()))
-                        })
-                        .is_some_and(|(_, v)| {
-                            normalize_grounding(v.as_str().unwrap_or(""))
-                                .contains(&normalize_grounding(&evidence.quote))
-                        })
-            });
-            if !grounded {
+            if normalize_grounding(&evidence.quote).is_empty() {
+                errors.push("evidence.quote.empty".to_owned());
+                continue;
+            }
+            if !evidence_is_grounded(&sources, evidence) {
                 errors.push("evidence.quote.not_found".to_owned());
             }
         }
@@ -588,18 +569,7 @@ pub(crate) fn parse_taxonomy_result(raw: &str) -> Result<TaxonomyResult, String>
 }
 
 pub(super) fn taxonomy_slug(s: &str) -> String {
-    let slug: String = s
-        .chars()
-        .filter_map(|c| match c {
-            'à' | 'á' | 'â' | 'ä' => Some('a'),
-            'è' | 'é' | 'ê' | 'ë' => Some('e'),
-            'ì' | 'í' | 'î' | 'ï' => Some('i'),
-            'ò' | 'ó' | 'ô' | 'ö' => Some('o'),
-            'ù' | 'ú' | 'û' | 'ü' => Some('u'),
-            c if c.is_alphanumeric() => Some(c.to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
+    let slug = normalize_grounding(s);
     match slug.as_str() {
         "forzedellordine" | "lawenforcement" => "law_enforcement".to_owned(),
         other => other.to_owned(),
@@ -619,6 +589,28 @@ pub(crate) fn normalize_grounding(value: &str) -> String {
             _ => None,
         })
         .collect()
+}
+
+fn evidence_is_grounded(
+    sources: &serde_json::Value,
+    evidence: &crate::GroundedSourceReference,
+) -> bool {
+    sources.as_array().into_iter().flatten().any(|source| {
+        source["source_id"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(evidence.source_id.trim()))
+            && source["fields"]
+                .as_object()
+                .and_then(|fields| {
+                    fields
+                        .iter()
+                        .find(|(field, _)| field.trim().eq_ignore_ascii_case(evidence.field.trim()))
+                })
+                .is_some_and(|(_, value)| {
+                    normalize_grounding(value.as_str().unwrap_or(""))
+                        .contains(&normalize_grounding(&evidence.quote))
+                })
+    })
 }
 
 pub(crate) fn validate_taxonomy_result(
@@ -684,23 +676,7 @@ pub(crate) fn validate_taxonomy_result(
                 errors.push("evidence.quote.empty".to_owned());
                 continue;
             }
-            let grounded = sources.as_array().into_iter().flatten().any(|source| {
-                source["source_id"]
-                    .as_str()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(evidence.source_id.trim()))
-                    && source["fields"]
-                        .as_object()
-                        .and_then(|fields| {
-                            fields.iter().find(|(field, _)| {
-                                field.trim().eq_ignore_ascii_case(evidence.field.trim())
-                            })
-                        })
-                        .is_some_and(|(_, value)| {
-                            normalize_grounding(value.as_str().unwrap_or(""))
-                                .contains(&normalize_grounding(&evidence.quote))
-                        })
-            });
-            if !grounded {
+            if !evidence_is_grounded(&sources, evidence) {
                 errors.push("evidence.quote.not_found".to_owned());
             }
         }

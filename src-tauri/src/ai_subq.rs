@@ -6,8 +6,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const SUBQ_PROVIDER_ID: &str = "subq";
@@ -18,7 +18,7 @@ const RATE_WINDOW: Duration = Duration::from_secs(60);
 const REQUESTS_PER_WINDOW: usize = 1_150;
 const TOKENS_PER_WINDOW: u64 = 5_800_000;
 pub const SNAP_CONTACT_BATCH: usize = 8;
-pub const SUBCATEGORY_STRONG_CONFIDENCE: f64 = 0.85;
+const SUBCATEGORY_STRONG_CONFIDENCE: f64 = 0.85;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpendPolicy {
@@ -88,7 +88,6 @@ pub struct SubqClient {
     model: String,
     http: reqwest::Client,
     warmed: Arc<AtomicBool>,
-    last_usage: Arc<Mutex<Option<Value>>>,
     rate: Arc<tokio::sync::Mutex<RateWindow>>,
 }
 
@@ -97,9 +96,6 @@ pub struct ChoiceAnswer {
     pub choice: String,
     #[serde(default)]
     pub confidence: f64,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub probabilities: HashMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -157,7 +153,6 @@ impl SubqClient {
             model: model.into(),
             http,
             warmed: Arc::new(AtomicBool::new(false)),
-            last_usage: Arc::new(Mutex::new(None)),
             rate: Arc::new(tokio::sync::Mutex::new(RateWindow::default())),
         }
     }
@@ -194,11 +189,6 @@ impl SubqClient {
             };
             tokio::time::sleep(wait).await;
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn take_last_usage(&self) -> Option<Value> {
-        self.last_usage.lock().ok()?.take()
     }
 
     pub async fn ensure_warm(&self) {
@@ -286,7 +276,6 @@ impl SubqClient {
                 Value::from((rtt_ms * 100.0).round() / 100.0),
             );
         }
-        record_usage(&self.last_usage, &value);
         Ok(value)
     }
 }
@@ -337,47 +326,7 @@ fn looks_like_overload(text: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn record_usage(slot: &Arc<Mutex<Option<Value>>>, response: &Value) {
-    let Some(usage) = response.get("usage") else {
-        return;
-    };
-    let input = usage
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = usage
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let Ok(mut guard) = slot.lock() else {
-        return;
-    };
-    match guard.as_mut() {
-        Some(Value::Object(existing)) => {
-            let prev_in = existing
-                .get("input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let prev_out = existing
-                .get("output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let prev_calls = existing.get("calls").and_then(Value::as_u64).unwrap_or(0);
-            existing.insert("input_tokens".to_owned(), json!(prev_in + input));
-            existing.insert("output_tokens".to_owned(), json!(prev_out + output));
-            existing.insert("calls".to_owned(), json!(prev_calls + 1));
-        }
-        _ => {
-            *guard = Some(json!({
-                "input_tokens": input,
-                "output_tokens": output,
-                "calls": 1,
-            }));
-        }
-    }
-}
-
-pub fn compact_snap_fields(source_context: &str) -> Map<String, Value> {
+fn compact_snap_fields(source_context: &str) -> Map<String, Value> {
     compact_snap_fields_with_profile(source_context, FieldProfile::Slim)
 }
 
@@ -727,7 +676,6 @@ fn unique_place_answer(place: &str) -> ChoiceAnswer {
     ChoiceAnswer {
         choice: place.to_owned(),
         confidence: 1.0,
-        probabilities: HashMap::new(),
     }
 }
 
@@ -744,30 +692,26 @@ fn inferred_disposition(judgment: &CascadeJudgment, policy: SpendPolicy) -> Choi
             return ChoiceAnswer {
                 choice: "escalate_generative".to_owned(),
                 confidence: judgment.needs_taxonomy_gap.noul,
-                probabilities: HashMap::new(),
             };
         }
         return ChoiceAnswer {
             choice: "insufficient".to_owned(),
             confidence: (1.0 - judgment.needs_taxonomy_gap.noul).clamp(0.0, 1.0),
-            probabilities: HashMap::new(),
         };
     }
     if judgment.category.confidence < apply_bar {
         return ChoiceAnswer {
             choice: "insufficient".to_owned(),
             confidence: (1.0 - judgment.category.confidence).clamp(0.0, 1.0),
-            probabilities: HashMap::new(),
         };
     }
     ChoiceAnswer {
         choice: "apply".to_owned(),
         confidence: judgment.category.confidence,
-        probabilities: HashMap::new(),
     }
 }
 
-pub fn category_needs_gap_followup(judgment: &CascadeJudgment, _policy: SpendPolicy) -> bool {
+pub fn category_needs_gap_followup(judgment: &CascadeJudgment) -> bool {
     judgment.category.choice == "none_fit"
 }
 
@@ -879,7 +823,7 @@ pub fn category_needs_subcategory_followup(
     judgment.category.confidence >= policy.subcategory_floor
 }
 
-pub fn effective_apply_confidence(
+fn effective_apply_confidence(
     judgment: &CascadeJudgment,
     high_value: bool,
     policy: SpendPolicy,
@@ -973,100 +917,7 @@ pub fn category_needs_subcategory_pass(category: &str, taxonomy: &[(String, Vec<
         .any(|(key, subs)| key == category && !subs.is_empty())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn build_cascade_questions(
-    taxonomy: &[(String, Vec<String>)],
-    display_names: &HashMap<(String, Option<String>, String), String>,
-) -> Map<String, Value> {
-    let mut category_criteria = Map::new();
-    for (category, _) in taxonomy {
-        let label = display_names
-            .get(&("category".to_owned(), None, category.clone()))
-            .cloned()
-            .unwrap_or_else(|| category.clone());
-        category_criteria.insert(category.clone(), Value::String(label));
-    }
-    category_criteria.insert(
-        "none_fit".to_owned(),
-        Value::String("Nessuna categoria attiva descrive questo ente".to_owned()),
-    );
-
-    let mut questions = Map::new();
-    questions.insert(
-        "disposition".to_owned(),
-        json!({
-            "type": "choice",
-            "instructions": "Given the contact source records and active taxonomy, how should software act? Prefer apply whenever one active category fits, even if subcategory is unclear. Choose escalate_generative ONLY when the entity needs a new taxonomy label that is not in the active closed set. Prefer insufficient when evidence is too thin. Prefer conflict when two incompatible closed-set labels are both strongly supported.",
-            "criteria": {
-                "apply": "An active category fits and software can write those closed-set labels",
-                "escalate_generative": "Needs a freeform taxonomy gap proposal: a new category or subcategory label that the active closed set cannot express",
-                "insufficient": "Evidence is too thin to pick any category",
-                "conflict": "Two or more incompatible closed-set classifications are both strongly supported"
-            }
-        }),
-    );
-    questions.insert(
-        "category".to_owned(),
-        json!({
-            "type": "choice",
-            "instructions": "Which active taxonomy category best fits this contact? Prefer the most specific sector over generic public administration when evidence supports it. Choose none_fit only when no active category covers the entity.",
-            "criteria": category_criteria
-        }),
-    );
-
-    for (category, subcategories) in taxonomy {
-        if subcategories.is_empty() {
-            continue;
-        }
-        let category_label = display_names
-            .get(&("category".to_owned(), None, category.clone()))
-            .cloned()
-            .unwrap_or_else(|| category.clone());
-        let mut subcategory_criteria = Map::new();
-        for subcategory in subcategories {
-            let label = display_names
-                .get(&(
-                    "subcategory".to_owned(),
-                    Some(category.clone()),
-                    subcategory.clone(),
-                ))
-                .cloned()
-                .unwrap_or_else(|| subcategory.clone());
-            subcategory_criteria.insert(subcategory.clone(), Value::String(label));
-        }
-        subcategory_criteria.insert(
-            "none_fit".to_owned(),
-            Value::String(format!(
-                "Category {category_label} fits but no listed subcategory describes this entity"
-            )),
-        );
-        questions.insert(
-            format!("subcategory__{category}"),
-            json!({
-                "type": "choice",
-                "instructions": format!(
-                    "Assuming the contact belongs to `{category}` ({category_label}), which subcategory best fits? Choose none_fit when only the category is clear."
-                ),
-                "criteria": subcategory_criteria
-            }),
-        );
-    }
-
-    questions.insert(
-        "needs_taxonomy_gap".to_owned(),
-        json!({
-            "type": "noul",
-            "instructions": "Does the evidence support adding a new taxonomy entry that is missing from the active list?",
-            "criteria": {
-                "true": "A concrete additive category or subcategory would be useful and is not already covered by an active label such as Volontariato, Altro ente culturale, or Associazione generica",
-                "false": "The active taxonomy already covers this contact, a nearby catch-all fits, or evidence is too weak for a gap"
-            }
-        }),
-    );
-    questions
-}
-
-fn country_question(index: usize) -> Value {
+pub(crate) fn country_question(index: usize) -> Value {
     json!({
         "type": "choice",
         "instructions": format!(
@@ -1452,7 +1303,7 @@ fn push_unique(values: &mut Vec<String>, value: &str) {
     }
 }
 
-pub fn parse_cascade_judgment(response: &Value) -> Result<CascadeJudgment, ProviderError> {
+fn parse_cascade_judgment(response: &Value) -> Result<CascadeJudgment, ProviderError> {
     let answers = response
         .get("answers")
         .ok_or_else(|| ProviderError::terminal("subq.answers.missing"))?;
@@ -1462,14 +1313,12 @@ pub fn parse_cascade_judgment(response: &Value) -> Result<CascadeJudgment, Provi
         None => optional_answer(answers, "subcategory")?.unwrap_or(ChoiceAnswer {
             choice: "none_fit".to_owned(),
             confidence: 0.0,
-            probabilities: HashMap::new(),
         }),
     };
     Ok(CascadeJudgment {
         disposition: optional_answer(answers, "disposition")?.unwrap_or(ChoiceAnswer {
             choice: String::new(),
             confidence: 0.0,
-            probabilities: HashMap::new(),
         }),
         category,
         subcategory,
@@ -1566,7 +1415,7 @@ pub fn decide_cascade_action(
     }
 }
 
-pub const AGREEMENT_CONFIDENCE: f64 = 0.6;
+const AGREEMENT_CONFIDENCE: f64 = 0.6;
 
 pub fn confirms_current_category(
     judgment: &CascadeJudgment,
@@ -1598,7 +1447,6 @@ pub fn clear_weak_subcategory(judgment: &mut CascadeJudgment) {
         judgment.subcategory = ChoiceAnswer {
             choice: "none_fit".to_owned(),
             confidence: 0.0,
-            probabilities: HashMap::new(),
         };
     }
 }
@@ -1633,7 +1481,6 @@ pub fn sanitize_subcategory_for_category(
         judgment.subcategory = ChoiceAnswer {
             choice: "none_fit".to_owned(),
             confidence: 0.0,
-            probabilities: HashMap::new(),
         };
         return;
     };
@@ -1645,7 +1492,6 @@ pub fn sanitize_subcategory_for_category(
         judgment.subcategory = ChoiceAnswer {
             choice: "none_fit".to_owned(),
             confidence: 0.0,
-            probabilities: HashMap::new(),
         };
     }
 }
@@ -1864,17 +1710,14 @@ mod tests {
             disposition: ChoiceAnswer {
                 choice: disposition.to_owned(),
                 confidence: disposition_conf,
-                probabilities: HashMap::new(),
             },
             category: ChoiceAnswer {
                 choice: category.to_owned(),
                 confidence: category_conf,
-                probabilities: HashMap::new(),
             },
             subcategory: ChoiceAnswer {
                 choice: subcategory.to_owned(),
                 confidence: subcategory_conf,
-                probabilities: HashMap::new(),
             },
             needs_taxonomy_gap: NoulAnswer { noul: gap },
             country: None,
@@ -1942,9 +1785,8 @@ mod tests {
         let none_fit = judgment("insufficient", 0.5, "none_fit", 0.7, "none_fit", 0.0, 0.1);
         assert!(!confirms_current_category(&none_fit, Some("Varie"), &names));
 
-        let policy = test_policy(0.8);
-        assert!(!category_needs_gap_followup(&agreeing, policy));
-        assert!(category_needs_gap_followup(&none_fit, policy));
+        assert!(!category_needs_gap_followup(&agreeing));
+        assert!(category_needs_gap_followup(&none_fit));
     }
 
     #[test]
@@ -2373,7 +2215,6 @@ mod tests {
                 );
             }
         }
-        let legacy = build_cascade_questions(&taxonomy, &display_names);
         let places = vec![PlaceCandidates::default(); SNAP_CONTACT_BATCH];
         let batched =
             build_batched_pass1_questions(SNAP_CONTACT_BATCH, &taxonomy, &display_names, &places);
@@ -2389,19 +2230,6 @@ mod tests {
             }])
             .to_string(),
         );
-        let legacy_per_contact = json!({
-            "questions": legacy,
-            "state": {
-                "source_records": [{
-                    "source_id": "canonical_record",
-                    "source_path": "Database/canonical_contact",
-                    "fields": compact_contact.clone()
-                }]
-            }
-        })
-        .to_string()
-        .len()
-            * SNAP_CONTACT_BATCH;
         let batched_request = json!({
             "questions": batched,
             "state": {
@@ -2414,8 +2242,8 @@ mod tests {
         .to_string()
         .len();
         assert!(
-            batched_request * 2 < legacy_per_contact,
-            "batched {batched_request} should be under half of legacy {legacy_per_contact}"
+            batched_request < 20_000,
+            "batched request {batched_request} should stay compact"
         );
     }
 

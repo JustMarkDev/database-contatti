@@ -232,6 +232,22 @@ fn app_performance_import_parse_and_persist() {
     let mut db = Connection::open_in_memory().expect("benchmark database");
     crate::database::configure_connection(&mut db, false).expect("benchmark connection");
     setup_schema(&db).expect("benchmark schema");
+    let query_plan = {
+        let mut statement = db
+            .prepare("EXPLAIN QUERY PLAN SELECT id FROM contacts WHERE email_comparison_key=?1")
+            .expect("deduplication query plan");
+        statement
+            .query_map(["utente@example.test"], |row| row.get::<_, String>(3))
+            .expect("deduplication query plan rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("deduplication query plan details")
+    };
+    assert!(
+        query_plan
+            .iter()
+            .any(|detail| detail.contains("idx_contacts_comparison_key")),
+        "contact deduplication must use its index: {query_plan:?}"
+    );
     let tx = db.transaction().expect("benchmark transaction");
     let mut cache = ContactImportCache::default();
     suspend_contact_triggers(&tx).expect("suspend fts");

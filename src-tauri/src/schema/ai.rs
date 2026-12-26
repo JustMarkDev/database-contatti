@@ -129,6 +129,17 @@ pub(crate) fn migrate_benchmark_lifecycle(db: &Connection) -> Result<(), String>
     .map_err(|error| error.to_string())
 }
 
+pub(crate) fn migrate_benchmark_result_escalation(db: &Connection) -> Result<(), String> {
+    if !table_columns(db, "classification_benchmark_results")?.contains(&"escalated".to_owned()) {
+        db.execute(
+            "ALTER TABLE classification_benchmark_results ADD COLUMN escalated INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn migrate_provider_runner_and_deterministic_catalog(
     db: &Connection,
 ) -> Result<(), String> {
@@ -231,42 +242,35 @@ pub(crate) fn migrate_provider_runner_and_deterministic_catalog(
     Ok(())
 }
 
-pub(crate) fn migrate_deterministic_catalog_v11(db: &Connection) -> Result<(), String> {
+fn migrate_deterministic_catalog_version(db: &Connection, version: &str) -> Result<(), String> {
     let now = chrono::Utc::now().to_rfc3339();
     db.execute(
         "INSERT OR IGNORE INTO deterministic_rule_catalogs(
             id,semantic_version,status,rules_json,created_at
-         ) VALUES('exact-it-v1','1.1.0','pending',?1,?2)",
-        params![crate::deterministic_rules::BUILTIN_CATALOG_JSON, now],
+         ) VALUES('exact-it-v1',?3,'pending',?1,?2)",
+        params![
+            crate::deterministic_rules::BUILTIN_CATALOG_JSON,
+            now,
+            version
+        ],
     )
     .map_err(|error| error.to_string())?;
     db.execute(
         "UPDATE deterministic_rule_catalogs
-         SET semantic_version='1.1.0', rules_json=?1
+         SET semantic_version=?2, rules_json=?1
          WHERE id='exact-it-v1'",
-        params![crate::deterministic_rules::BUILTIN_CATALOG_JSON],
+        params![crate::deterministic_rules::BUILTIN_CATALOG_JSON, version],
     )
     .map_err(|error| error.to_string())?;
     Ok(())
 }
 
+pub(crate) fn migrate_deterministic_catalog_v11(db: &Connection) -> Result<(), String> {
+    migrate_deterministic_catalog_version(db, "1.1.0")
+}
+
 pub(crate) fn migrate_deterministic_catalog_v12(db: &Connection) -> Result<(), String> {
-    let now = chrono::Utc::now().to_rfc3339();
-    db.execute(
-        "INSERT OR IGNORE INTO deterministic_rule_catalogs(
-            id,semantic_version,status,rules_json,created_at
-         ) VALUES('exact-it-v1','1.2.0','pending',?1,?2)",
-        params![crate::deterministic_rules::BUILTIN_CATALOG_JSON, now],
-    )
-    .map_err(|error| error.to_string())?;
-    db.execute(
-        "UPDATE deterministic_rule_catalogs
-         SET semantic_version='1.2.0', rules_json=?1
-         WHERE id='exact-it-v1'",
-        params![crate::deterministic_rules::BUILTIN_CATALOG_JSON],
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(())
+    migrate_deterministic_catalog_version(db, "1.2.0")
 }
 
 pub(crate) fn migrate_sandboxed_web_discovery(db: &Connection) -> Result<(), String> {

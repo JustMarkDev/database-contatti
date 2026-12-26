@@ -122,13 +122,15 @@ pub(crate) fn rgb_color(red: f64, green: f64, blue: f64) -> String {
     )
 }
 
+fn channel(color: &str, start: usize) -> Option<u8> {
+    color
+        .get(start..start + 2)
+        .and_then(|part| u8::from_str_radix(part, 16).ok())
+}
+
 fn luminance(color: &str) -> f64 {
-    let channel = |start: usize| {
-        color
-            .get(start..start + 2)
-            .and_then(|part| u8::from_str_radix(part, 16).ok())
-            .map_or(0.0, |value| f64::from(value) / 255.0)
-    };
+    let channel =
+        |start: usize| channel(color, start).map_or(0.0, |value| f64::from(value) / 255.0);
     0.299 * channel(1) + 0.587 * channel(3) + 0.114 * channel(5)
 }
 
@@ -169,12 +171,7 @@ fn readable(color: Option<&String>, background: Option<&String>) -> Option<Strin
 }
 
 fn channels(color: &str) -> [f64; 3] {
-    [1, 3, 5].map(|start| {
-        color
-            .get(start..start + 2)
-            .and_then(|part| u8::from_str_radix(part, 16).ok())
-            .map_or(0.0, |value| f64::from(value) / 255.0)
-    })
+    [1, 3, 5].map(|start| channel(color, start).map_or(0.0, |value| f64::from(value) / 255.0))
 }
 
 fn strength(color: &str) -> f64 {
@@ -668,17 +665,23 @@ fn body_size(blocks: &[Block]) -> u32 {
     dominant(sizes.into_iter()).unwrap_or(16)
 }
 
+fn block_text_chars(block: &Block) -> usize {
+    match &block.kind {
+        Kind::Text { spans, .. } | Kind::Item { spans, .. } => spans
+            .iter()
+            .map(|span| span.text.chars().count())
+            .sum::<usize>(),
+        Kind::Columns(columns) => columns.iter().flatten().map(block_text_chars).sum(),
+        _ => 0,
+    }
+}
+
 fn limited(blocks: Vec<Block>) -> Vec<Block> {
     let mut chars = 0;
     blocks
         .into_iter()
         .take_while(|block| {
-            if let Kind::Text { spans, .. } | Kind::Item { spans, .. } = &block.kind {
-                chars += spans
-                    .iter()
-                    .map(|span| span.text.chars().count())
-                    .sum::<usize>();
-            }
+            chars += block_text_chars(block);
             chars <= MAX_TEXT_CHARS
         })
         .collect()

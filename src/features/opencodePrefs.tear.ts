@@ -1,34 +1,7 @@
 import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
 import type { AiStartRequest } from "../types";
 import { aiChoice, saveOpenCodePrefs, withOpenCodePrefs } from "./opencodePrefs";
-
-class MemoryStorage {
-  private data = new Map<string, string>();
-
-  get length() {
-    return this.data.size;
-  }
-
-  clear() {
-    this.data.clear();
-  }
-
-  getItem(key: string) {
-    return this.data.get(key) ?? null;
-  }
-
-  key(index: number) {
-    return [...this.data.keys()][index] ?? null;
-  }
-
-  removeItem(key: string) {
-    this.data.delete(key);
-  }
-
-  setItem(key: string, value: string) {
-    this.data.set(key, String(value));
-  }
-}
+import { MemoryStorage } from "../test/memoryStorage";
 
 const MODELS = ["opencode-go/muse-spark", "", null];
 const EFFORTS = ["high", "", null, "max"];

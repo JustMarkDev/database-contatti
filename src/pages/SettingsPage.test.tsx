@@ -24,13 +24,11 @@ vi.mock("../api/backup", () => ({
   exportDatabaseBackup: vi.fn(),
   importDatabaseBackup: vi.fn(),
 }));
-vi.mock("../api/blacklist", () => ({ clearBlacklist: vi.fn() }));
 vi.mock("../api/agentTasks", () => ({
   getMcpCommand: vi.fn(() => Promise.resolve('"C:\\App\\Database Contatti.exe" --mcp')),
   syncAutomationPrefs: vi.fn(() => Promise.resolve()),
 }));
 vi.mock("../api/contacts", () => ({
-  clearContacts: vi.fn(),
   refreshDashboard: vi.fn(),
 }));
 vi.mock("../api/search", () => ({

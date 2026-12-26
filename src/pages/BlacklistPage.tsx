@@ -63,9 +63,6 @@ export function BlacklistPage({
     };
   }, []);
   useEffect(() => {
-    setOffset(0);
-  }, [query]);
-  useEffect(() => {
     const current = ++generation.current;
     if (!active) return;
     const timer = window.setTimeout(() => {
@@ -142,19 +139,8 @@ export function BlacklistPage({
       } else {
         toast.info("Indirizzo già presente negli esclusi", { description: clean });
       }
-      const current = ++generation.current;
       setOffset(0);
-      void listBlacklist(query, 0)
-        .then((result) => {
-          if (!mounted.current || current !== generation.current) return;
-          setEntries(result.entries);
-          setTotal(result.total);
-          setHasLoaded(true);
-          if (!query.trim()) onCount(result.total);
-        })
-        .catch((error) => {
-          if (mounted.current && current === generation.current) toast.error(String(error));
-        });
+      setReloadKey((value) => value + 1);
     } catch (error) {
       toast.error(String(error));
     } finally {
@@ -221,7 +207,10 @@ export function BlacklistPage({
               <Input
                 className="search-wide pl-9"
                 value={query}
-                onChange={(e) => setQuery(e.currentTarget.value)}
+                onChange={(e) => {
+                  setQuery(e.currentTarget.value);
+                  setOffset(0);
+                }}
                 placeholder="Cerca email…"
               />
             </div>

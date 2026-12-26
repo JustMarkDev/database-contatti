@@ -200,14 +200,11 @@ pub(crate) fn requeue_interrupted_tasks(db: &Connection, now: i64) -> Result<usi
 }
 
 pub(crate) fn load_prefs(db: &Connection) -> Result<AutomationPrefs, String> {
-    Ok(crate::ai_registry::load_setting(db, PREFS_KEY)?
-        .and_then(|value| serde_json::from_str(&value).ok())
-        .unwrap_or_default())
+    crate::ai_registry::load_json_setting(db, PREFS_KEY)
 }
 
 pub(crate) fn save_prefs(db: &Connection, prefs: &AutomationPrefs) -> Result<(), String> {
-    let value = serde_json::to_string(prefs).map_err(|error| error.to_string())?;
-    crate::ai_registry::save_setting(db, PREFS_KEY, &value)
+    crate::ai_registry::save_json_setting(db, PREFS_KEY, prefs)
 }
 
 fn now() -> i64 {
@@ -243,15 +240,13 @@ async fn pending_sites(
     category: &str,
     subcategory: &str,
     regione: Option<String>,
-) -> Option<i64> {
-    let rows = crate::lead_crawl::list_subcategory_coverage(app.clone(), regione)
-        .await
-        .ok()?;
-    Some(
+) -> Result<Option<i64>, String> {
+    let rows = crate::lead_crawl::list_subcategory_coverage(app.clone(), regione).await?;
+    Ok(Some(
         rows.iter()
             .find(|row| row.category == category && row.subcategory == subcategory)
             .map_or(0, |row| row.pending),
-    )
+    ))
 }
 
 struct SearchScope {
@@ -300,7 +295,7 @@ async fn read_all_sites(app: &tauri::AppHandle, scope: &SearchScope) -> Result<(
             &scope.subcategory,
             scope.regione.clone(),
         )
-        .await
+        .await?
         else {
             break;
         };

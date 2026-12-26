@@ -43,11 +43,6 @@ fn corpus_is_synthetic_and_covers_review_boundaries() {
         121,
         "the reviewed benchmark corpus must stay at 121 cases"
     );
-    assert!(
-        cases.len() >= 50,
-        "corpus should contain at least 50 cases, found {}",
-        cases.len()
-    );
 
     let mut ids = HashSet::new();
     for case in &cases {

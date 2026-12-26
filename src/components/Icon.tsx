@@ -1,6 +1,5 @@
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
 import {
-  AiBrain01Icon,
   AiSparklesIcon,
   ArrowLeft01Icon,
   ArrowRight01Icon,
@@ -12,7 +11,6 @@ import {
   File01Icon,
   FilterIcon,
   PlusSignIcon,
-  ViewIcon,
   PauseIcon,
   PlayIcon,
   Search01Icon,
@@ -25,7 +23,6 @@ import {
 export type IconName =
   | "contacts"
   | "mail"
-  | "ai"
   | "blacklist"
   | "collapse"
   | "expand"
@@ -36,7 +33,6 @@ export type IconName =
   | "play"
   | "stop"
   | "search"
-  | "view"
   | "delete"
   | "download"
   | "file"
@@ -48,7 +44,6 @@ export type IconName =
 const icons: Record<IconName, IconSvgElement> = {
   contacts: UserMultipleIcon,
   mail: Mail01Icon,
-  ai: AiBrain01Icon,
   blacklist: BanIcon,
   collapse: ArrowLeft01Icon,
   expand: ArrowRight01Icon,
@@ -59,7 +54,6 @@ const icons: Record<IconName, IconSvgElement> = {
   play: PlayIcon,
   stop: StopIcon,
   search: Search01Icon,
-  view: ViewIcon,
   delete: Delete02Icon,
   download: Download01Icon,
   file: File01Icon,

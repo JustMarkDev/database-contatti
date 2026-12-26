@@ -1,5 +1,4 @@
 import type { ComponentProps, CSSProperties } from "react";
-import { useState } from "react";
 import { mergeProps } from "@base-ui/react/merge-props";
 import { useRender } from "@base-ui/react/use-render";
 import { cva, type VariantProps } from "class-variance-authority";
@@ -7,9 +6,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { SidebarLeft01Icon } from "@hugeicons/core-free-icons";
 import { cn } from "../../lib/utils";
 import { Button } from "./button";
-import { Separator } from "./separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "./sheet";
-import { Skeleton } from "./skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./tooltip";
 import { SIDEBAR_WIDTH_MOBILE, useSidebar } from "./sidebar-context";
 
@@ -156,16 +153,6 @@ export function SidebarFooter({ className, ...props }: ComponentProps<"div">) {
   );
 }
 
-export function SidebarSeparator({ className, ...props }: ComponentProps<typeof Separator>) {
-  return (
-    <Separator
-      data-slot="sidebar-separator"
-      className={cn("mx-2 w-auto bg-sidebar-border", className)}
-      {...props}
-    />
-  );
-}
-
 export function SidebarContent({ className, ...props }: ComponentProps<"div">) {
   return (
     <div
@@ -184,19 +171,6 @@ export function SidebarGroup({ className, ...props }: ComponentProps<"div">) {
     <div
       data-slot="sidebar-group"
       className={cn("relative flex w-full min-w-0 flex-col p-0", className)}
-      {...props}
-    />
-  );
-}
-
-export function SidebarGroupLabel({ className, ...props }: ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="sidebar-group-label"
-      className={cn(
-        "sidebar-group-label flex h-7 shrink-0 items-center px-3 text-xs font-medium text-faint group-data-[collapsible=icon]:hidden",
-        className,
-      )}
       {...props}
     />
   );
@@ -292,26 +266,5 @@ export function SidebarMenuBadge({ className, ...props }: ComponentProps<"div">)
       )}
       {...props}
     />
-  );
-}
-
-export function SidebarMenuSkeleton({
-  className,
-  showIcon = false,
-  ...props
-}: ComponentProps<"div"> & { showIcon?: boolean }) {
-  const [width] = useState(() => `${Math.floor(Math.random() * 40) + 50}%`);
-  return (
-    <div
-      data-slot="sidebar-menu-skeleton"
-      className={cn("flex h-9 items-center gap-2 rounded-[2px] px-2", className)}
-      {...props}
-    >
-      {showIcon && <Skeleton className="size-4 rounded-[2px]" />}
-      <Skeleton
-        className="h-4 max-w-(--skeleton-width) flex-1"
-        style={{ "--skeleton-width": width } as CSSProperties}
-      />
-    </div>
   );
 }

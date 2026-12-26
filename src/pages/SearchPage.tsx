@@ -38,6 +38,9 @@ import {
   TableRow,
 } from "../components/ui/table";
 import { loadExplorePrefs } from "../features/explorePrefs";
+import { emptyField } from "../features/filters";
+import { yesNo } from "../features/contactFormat";
+import { useDebouncedSearch } from "../hooks/useDebouncedSearch";
 import { SourcesPage } from "./SourcesPage";
 import { platform } from "../platform";
 import { cn } from "../lib/utils";
@@ -88,9 +91,8 @@ const REGIONI = [
   "Veneto",
 ];
 
-export const LEAD_COLUMNS = ["contatto", "categoria", "macroarea", "zona"] as const;
+const LEAD_COLUMNS = ["contatto", "categoria", "macroarea", "zona"] as const;
 
-const emptyField = (): FieldFilter => ({ include: [], exclude: [] });
 export const emptyLeadFilters = (): LeadFilters => ({
   query: "",
   kind: emptyField(),
@@ -122,7 +124,6 @@ const STATO_LABELS: Record<string, string> = {
   nel_database: "Già nel database",
 };
 const formatStato = (value: string) => STATO_LABELS[value] ?? value;
-const yesNo = (value: boolean) => (value ? "Sì" : "No");
 
 function leadSections(lead: SearchLeadView): DetailSection[] {
   return [
@@ -181,9 +182,7 @@ type ChatEntry =
       query: string;
       reply: string;
       knownSites: number;
-      pending: number;
-      sourceNames: string[];
-      seedListNames: string[];
+      listedSources: boolean;
     }
   | {
       id: number;
@@ -359,7 +358,7 @@ function ChatBubble({
     );
     const sources = [
       entry.knownSites > 0 ? "Siti già noti" : null,
-      entry.sourceNames.length > 0 || entry.seedListNames.length > 0 ? "Elenchi" : null,
+      entry.listedSources ? "Elenchi" : null,
       "Ricerca web",
     ].filter(Boolean);
     return (
@@ -448,6 +447,9 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
   const [view, setView] = useState<"assistente" | "fonti">("assistente");
   const [filters, setFilters] = useState<LeadFilters>(emptyLeadFilters);
   const [searchText, setSearchText] = useState("");
+  const { search: debouncedSearch, cancel: cancelSearch } = useDebouncedSearch((query) =>
+    setFilters((previous) => ({ ...previous, query })),
+  );
   const [options, setOptions] = useState<LeadFilterOptions>(emptyOptions);
   const [leads, setLeads] = useState<SearchLeadView[]>([]);
   const [total, setTotal] = useState(0);
@@ -476,8 +478,8 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
   const [settings, setSettings] = useState<ContextDevSettings | null>(null);
 
   const generation = useRef(0);
+  const loadedFilters = useRef(filters);
   const mounted = useRef(true);
-  const searchTimer = useRef<number | null>(null);
   const chatRef = useRef<HTMLDivElement | null>(null);
   const entryId = useRef(0);
   const stopped = useRef(false);
@@ -491,9 +493,9 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
     return () => {
       mounted.current = false;
       generation.current += 1;
-      if (searchTimer.current) window.clearTimeout(searchTimer.current);
+      cancelSearch();
     };
-  }, []);
+  }, [cancelSearch]);
 
   useEffect(() => {
     if (initialPaused) setPaused((current) => current ?? initialPaused);
@@ -512,6 +514,7 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
   useEffect(() => {
     if (!active) return;
     let unlisten: (() => void) | undefined;
+    let cancelled = false;
     void platform
       .listen<CrawlProgress>("lead-crawl-progress", (event) => {
         if (!mounted.current) return;
@@ -519,9 +522,13 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
         if (event.payload.finished) refresh();
       })
       .then((cleanup) => {
-        unlisten = cleanup;
+        if (cancelled) cleanup();
+        else unlisten = cleanup;
       });
-    return () => unlisten?.();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, [active, refresh]);
 
   useEffect(() => {
@@ -561,6 +568,13 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
 
   useEffect(() => {
     if (!active) return;
+    if (loadedFilters.current !== filters) {
+      loadedFilters.current = filters;
+      if (offset !== 0) {
+        setOffset(0);
+        return;
+      }
+    }
     const current = ++generation.current;
     setLoading(true);
     void listSearchLeads(filters, offset)
@@ -589,17 +603,15 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
     return rows ?? coverage;
   }
 
-  function matchingSeedLists(category: string | null | undefined, subcategories: string[]) {
-    if (!category || subcategories.length === 0) return [];
-    return seedLists
-      .filter(
-        (list) =>
-          list.list_name.startsWith("Base:") &&
-          list.category === category &&
-          list.subcategory !== null &&
-          subcategories.includes(list.subcategory),
-      )
-      .map((list) => `${list.list_name} · ${list.total.toLocaleString("it-IT")} siti`);
+  function hasSeedLists(category: string | null | undefined, subcategories: string[]) {
+    if (!category || subcategories.length === 0) return false;
+    return seedLists.some(
+      (list) =>
+        list.list_name.startsWith("Base:") &&
+        list.category === category &&
+        list.subcategory !== null &&
+        subcategories.includes(list.subcategory),
+    );
   }
 
   function push(entry: ChatEntryInput) {
@@ -649,19 +661,16 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
           rows.find((row) => row.category === plan.category && row.subcategory === subcategory),
         )
         .filter((row): row is NonNullable<typeof row> => Boolean(row));
-      const sourceNames = plan.source_ids
-        .map((id) => directories.find((entry) => entry.id === id)?.name)
-        .filter((name): name is string => Boolean(name));
-      const seedListNames = matchingSeedLists(plan.category, targets);
+      const listedSources =
+        plan.source_ids.some((id) => directories.some((entry) => entry.id === id)) ||
+        hasSeedLists(plan.category, targets);
       const entry = push({
         kind: "plan",
         plan,
         query: trimmed,
         reply: plan.note?.trim() || buildPlanReply(plan, targets, lastPlan?.plan ?? null, trimmed),
         knownSites: currentRows.reduce((sum, row) => sum + row.sites, 0),
-        pending: currentRows.reduce((sum, row) => sum + row.pending, 0),
-        sourceNames,
-        seedListNames,
+        listedSources,
       });
       setActivePlanId(entry.id);
       setPhase("confirm");
@@ -788,17 +797,17 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
     };
     try {
       const targets = planTargets(plan);
-      for (const subcategory of targets) {
-        if (stopped.current || state.pause) break;
-        totals = addTotals(totals, await guarded(() => readAllSites(plan, subcategory), none));
-      }
+      const readTargets = async () => {
+        for (const subcategory of targets) {
+          if (stopped.current || state.pause) break;
+          totals = addTotals(totals, await guarded(() => readAllSites(plan, subcategory), none));
+        }
+      };
+      await readTargets();
       if (!stopped.current && totals.lead_count === 0 && plan.source_ids.length > 0) {
         extra = await guarded(() => explorePlanSources(plan), none);
         if (!stopped.current && !state.pause) {
-          for (const subcategory of targets) {
-            if (stopped.current || state.pause) break;
-            totals = addTotals(totals, await guarded(() => readAllSites(plan, subcategory), none));
-          }
+          await readTargets();
         }
       }
       if (!stopped.current && !state.pause && totals.lead_count + extra.lead_count === 0) {
@@ -807,10 +816,7 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
           await discoverWeb(plan, subcategory);
         }
         if (!stopped.current) {
-          for (const subcategory of targets) {
-            if (stopped.current || state.pause) break;
-            totals = addTotals(totals, await guarded(() => readAllSites(plan, subcategory), none));
-          }
+          await readTargets();
         }
       }
       const found = totals.new_count + extra.new_count;
@@ -896,10 +902,8 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
     const current = rows.find(
       (row) => row.category === plan.category && row.subcategory === plan.subcategory,
     );
-    const sourceNames = sourceIds
-      .map((id) => directories.find((entry) => entry.id === id)?.name)
-      .filter((name): name is string => Boolean(name));
-    const seedListNames = matchingSeedLists(target.category, [target.subcategory]);
+    const listedSources =
+      sourceIds.length > 0 || hasSeedLists(target.category, [target.subcategory]);
     push({ kind: "user", text: `Cerco ${target.subcategory} in ${regione || "tutta Italia"}` });
     const entry = push({
       kind: "plan",
@@ -907,9 +911,7 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
       query: target.subcategory,
       reply: buildPlanReply(plan, [target.subcategory], null, target.subcategory),
       knownSites: current?.sites ?? 0,
-      pending: current?.pending ?? 0,
-      sourceNames,
-      seedListNames,
+      listedSources,
     });
     setActivePlanId(entry.id);
     setPhase("confirm");
@@ -919,14 +921,6 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
   function stop() {
     stopped.current = true;
     void cancelLeadCrawl();
-  }
-
-  function onSearchChange(value: string) {
-    setSearchText(value);
-    if (searchTimer.current) window.clearTimeout(searchTimer.current);
-    searchTimer.current = window.setTimeout(() => {
-      setFilters((previous) => ({ ...previous, query: value }));
-    }, 300);
   }
 
   async function addToDatabase() {
@@ -1189,7 +1183,10 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
                 <Input
                   className="pl-9"
                   value={searchText}
-                  onChange={(event) => onSearchChange(event.currentTarget.value)}
+                  onChange={(event) => {
+                    setSearchText(event.currentTarget.value);
+                    debouncedSearch(event.currentTarget.value);
+                  }}
                   placeholder="Cerca email, ente, persona, ruolo, località…"
                   aria-label="Cerca nei contatti trovati"
                 />

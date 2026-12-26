@@ -28,6 +28,7 @@ import {
 } from "../components/ui/table";
 import { contactCategories, emptyFilterOptions, emptyFilters } from "../features/filters";
 import { formatContactKind } from "../features/contactFormat";
+import { useDebouncedSearch } from "../hooks/useDebouncedSearch";
 import { ContactDetailsSheet } from "../components/ContactDetailsSheet";
 import { platform } from "../platform";
 import type {
@@ -59,7 +60,7 @@ type Props = {
   onOpenSearch: () => void;
 };
 
-export const CONTACT_COLUMNS = ["contatto", "categoria", "macroarea", "zona"] as const;
+const CONTACT_COLUMNS = ["contatto", "categoria", "macroarea", "zona"] as const;
 
 const SORT_COLUMNS: Record<string, { key: string; first: "asc" | "desc" }> = {
   contatto: { key: "email", first: "asc" },
@@ -75,7 +76,7 @@ const COLUMN_WIDTHS: Record<(typeof CONTACT_COLUMNS)[number], number> = {
 };
 const TABLE_WIDTH = Object.values(COLUMN_WIDTHS).reduce((sum, width) => sum + width, 0);
 
-export function nextSort(current: ContactSort | null, label: string): ContactSort | null {
+function nextSort(current: ContactSort | null, label: string): ContactSort | null {
   const { key, first } = SORT_COLUMNS[label];
   if (current?.column !== key) return { column: key, direction: first };
   if (current.direction === first)
@@ -120,9 +121,11 @@ export function ContactsPage({
   const hasLoaded = useRef(false);
   const lastLoadedFilters = useRef<Filters | null>(null);
   const lastLoadedRefreshKey = useRef(refreshKey);
-  const searchTimer = useRef<number | null>(null);
   const lastImportRefresh = useRef(0);
   const [searchText, setSearchText] = useState("");
+  const { search: debouncedSearch, cancel: cancelSearch } = useDebouncedSearch((query) =>
+    setFilters((previous) => ({ ...previous, query })),
+  );
   const scroll = useScrollActivity();
   const offsetRef = useRef(0);
   offsetRef.current = offset;
@@ -219,6 +222,7 @@ export function ContactsPage({
   }, [active, busy, filters, refresh, refreshKey]);
   useEffect(() => {
     let unlisten: (() => void) | undefined;
+    let cancelled = false;
     void platform
       .listen<ImportProgress>("import-progress", (event) => {
         if (!mounted.current) return;
@@ -233,15 +237,20 @@ export function ContactsPage({
         }
       })
       .then((cleanup) => {
-        unlisten = cleanup;
+        if (cancelled) cleanup();
+        else unlisten = cleanup;
       });
-    return () => unlisten?.();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, [refresh]);
   useEffect(() => {
     setOffset(0);
   }, [filters]);
   useEffect(() => {
     if (!active || offset === 0) return;
+    if (lastLoadedFilters.current !== filters) return;
     const current = ++generation.current;
     setLoading(true);
     void listContacts(filters, offset, false)
@@ -377,39 +386,9 @@ export function ContactsPage({
       toast.error(String(error));
     }
   }
-  function onSearchChange(value: string) {
-    setSearchText(value);
-    if (searchTimer.current) window.clearTimeout(searchTimer.current);
-    searchTimer.current = window.setTimeout(() => {
-      setFilters((previous) => ({ ...previous, query: value }));
-    }, 300);
-  }
-
   function previousPage() {
-    if (offset <= 100) loadContactPage(0);
+    if (offset <= 100) void refresh("filters");
     else setOffset((value) => Math.max(0, value - 100));
-  }
-
-  function loadContactPage(nextOffset: number) {
-    const current = ++generation.current;
-    setLoading(true);
-    void listContacts(filters, nextOffset, nextOffset === 0)
-      .then((result) => {
-        if (mounted.current && current === generation.current) {
-          setContacts(result.contacts);
-          setTotal((previous) =>
-            nextOffset === 0 ? result.total : Math.max(previous, result.total),
-          );
-          setDataLoaded(true);
-          setOffset(nextOffset);
-        }
-      })
-      .catch((error) => {
-        if (mounted.current && current === generation.current) toast.error(String(error));
-      })
-      .finally(() => {
-        if (mounted.current && current === generation.current) setLoading(false);
-      });
   }
   const categoryOptions = useMemo(() => {
     const counts = new Map(options.category.map((option) => [option.value, option.count]));
@@ -430,6 +409,7 @@ export function ContactsPage({
     ].filter((field) => field.include.length > 0 || field.exclude.length > 0).length +
     (filters.min_score ? 1 : 0);
   const resetFilters = () => {
+    cancelSearch();
     setSearchText("");
     setFilters({ ...emptyFilters(), sort: filters.sort });
   };
@@ -580,7 +560,10 @@ export function ContactsPage({
                 <Input
                   className="search-wide pl-9"
                   value={searchText}
-                  onChange={(e) => onSearchChange(e.currentTarget.value)}
+                  onChange={(e) => {
+                    setSearchText(e.currentTarget.value);
+                    debouncedSearch(e.currentTarget.value);
+                  }}
                   placeholder="Cerca per email, ente, categoria o località…"
                   aria-label="Cerca nei contatti"
                 />

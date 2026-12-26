@@ -109,11 +109,6 @@ export type SearchRunSummary = {
   pdf_found: number;
   errors: string[];
 };
-export type PromoteSearchReport = {
-  added: number;
-  updated: number;
-  skipped_blacklist: number;
-};
 export type SearchLeadView = {
   email: string;
   email_local_part: string;
@@ -182,16 +177,6 @@ export type LeadFilterOptions = {
   pec: FilterOption[];
   stato: FilterOption[];
 };
-export type SearchRunView = {
-  id: string;
-  label: string;
-  kind: "web" | "source" | "directory" | "crawl" | "discovery";
-  status: "running" | "completed" | "cancelled" | "failed";
-  lead_count: number;
-  page_count: number;
-  error: string | null;
-  created_at: string;
-};
 export type SourceTotals = {
   sites: number;
   pending: number;
@@ -215,18 +200,6 @@ export type SeedListView = {
   priority: number;
   category: string | null;
   subcategory: string | null;
-};
-export type CoverageRow = {
-  category: string;
-  subcategory: string | null;
-  contacts: number;
-  without_region: number;
-  sites: number;
-  pending: number;
-  catalog_lists: number;
-  seed_lists: number;
-  taxonomy_valid: boolean;
-  generic: boolean;
 };
 export type SubcategoryCoverage = {
   category: string;
@@ -287,42 +260,6 @@ export type ContextDevUsageHistory = {
   } | null;
   problem: string | null;
   runs: ContextDevRunCost[];
-};
-export type ContextDevMonitor = {
-  directory_id: string;
-  name: string;
-  url: string;
-  score: number;
-  yield_per_credit: number | null;
-  changes_per_week: number | null;
-  recommended: boolean;
-  enabled: boolean;
-  override_enabled: boolean | null;
-  monitor_id: string | null;
-  frequency_hours: number | null;
-  checked_at: string | null;
-  last_change_at: string | null;
-  change_count: number;
-  pending_pages: number;
-  pending_summary: string | null;
-  status: string | null;
-  last_error: string | null;
-  monthly_credits: number;
-};
-export type ContextDevMonitors = {
-  monitors: ContextDevMonitor[];
-  limit: number | null;
-  used: number | null;
-  monthly_credits: number;
-  problem: string | null;
-};
-export type ExploreEstimate = { sites: number; max_credits: number };
-export type ChannelYield = {
-  channel: string;
-  discovery_credits: number;
-  reading_credits: number;
-  seeds: number;
-  new_emails: number;
 };
 export type DiscoveryReport = {
   found: number;
@@ -466,47 +403,6 @@ export type AiRun = {
   provider: string;
   parent_run_id: string | null;
 };
-export type AiFieldChange = {
-  id: string;
-  run_id: string;
-  contact_id: string;
-  review_id: string | null;
-  email: string;
-  field_name: string;
-  old_value: string | null;
-  new_value: string | null;
-  change_kind: "aggiunto" | "modificato" | "in_revisione" | "saltato";
-  status: "applied" | "pending_review" | "rejected" | "skipped";
-  confidence: number;
-  evidence: string[];
-  created_at: string;
-  resolved_at: string | null;
-  rolled_back?: boolean;
-};
-export type AiRollbackReport = {
-  reverted: number;
-  contacts_reverted: number;
-  runs_rolled_back: number;
-};
-export type AiBatchLog = {
-  id: string;
-  run_id: string;
-  taxonomy_version: string | null;
-  provider: string;
-  model: string;
-  status: "dispatched" | "completed" | "failed";
-  contact_count: number;
-  dispatched_at: string;
-  completed_at: string | null;
-  system_prompt: string;
-  user_prompt: string;
-  raw_response: string | null;
-  error: string | null;
-  attempt: number;
-  origin_batch_id: string | null;
-  usage: Record<string, unknown>;
-  input_bytes: number;
-};
 export type OpenCodeModelInfo = {
   id: string;
   variants: string[];
@@ -530,65 +426,6 @@ export type SubqStatus = {
 export type ApiKeyView = {
   configured: boolean;
   from_env: boolean;
-};
-export type DeterministicRuleSummary = {
-  id: string;
-  kind: string;
-  evidence_type: string;
-  specificity_level: string;
-  priority: number;
-  output: string;
-  overridden_rules: string[];
-  match_count: number;
-  overridden_count: number;
-  conflict_count: number;
-};
-export type DeterministicCatalog = {
-  id: string;
-  semantic_version: string;
-  status: "pending" | "active" | "retired";
-  match_count: number;
-  conflict_count: number;
-  unresolved_semantic_keys: string[];
-  examples: string[];
-  rules: DeterministicRuleSummary[];
-  active_run: boolean;
-  recheck_count: number;
-};
-export type AiRunFailure = {
-  contact_id: string;
-  email: string;
-  error: string;
-  failure_kind: string;
-  attempt_count: number;
-};
-export type BenchmarkReport = {
-  cases: number;
-  category_precision: number;
-  category_coverage: number;
-  subcategory_precision: number;
-  subcategory_coverage: number;
-  automatic_fill_errors: number;
-  proposal_coverage: number;
-  useful_review_rate: number;
-  conflict_quality: number;
-  taxonomy_gap_quality: number;
-  insufficient_rate: number;
-  escalation_rate?: number;
-  latency_ms: number;
-  prompt_context_chars: number;
-};
-export type BenchmarkRun = {
-  id: string;
-  provider: string;
-  model: string;
-  taxonomy_version: string;
-  status: "running" | "pausing" | "paused" | "completed" | "failed" | "cancelled";
-  report: BenchmarkReport | null;
-  started_at: string;
-  finished_at: string | null;
-  total: number;
-  processed: number;
 };
 export type Review = {
   id: string;
@@ -625,56 +462,6 @@ export type BlacklistEntry = {
 };
 export type BlacklistList = {
   entries: BlacklistEntry[];
-  total: number;
-  limit: number;
-  offset: number;
-  has_previous: boolean;
-  has_next: boolean;
-};
-export type CandidateFilters = {
-  query: string;
-  status: string;
-  disposition: string;
-};
-export type Candidate = {
-  id: string;
-  source_row_id: string | null;
-  raw_email: string | null;
-  canonical_email: string | null;
-  comparison_key: string | null;
-  normalization_method: string | null;
-  extraction_method: string | null;
-  contact_id: string | null;
-  status: string;
-  syntax_status: string | null;
-  routing_status: string | null;
-  mailbox_status: string | null;
-  candidate_status: string;
-  disposition: string;
-  disposition_reason: string | null;
-  source_file: string;
-  source_row: number | null;
-  source_sheet: string | null;
-  quality_score: number | null;
-  score_factors: Record<string, unknown> | string[] | null;
-  category: string | null;
-  subcategory: string | null;
-  source_url: string | null;
-  organization_name: string | null;
-  denomination: string | null;
-  person_name: string | null;
-  role: string | null;
-  department: string | null;
-  address: string | null;
-  postal_code: string | null;
-  official_code: string | null;
-  outreach_eligible: boolean;
-  occurrence_index: number | null;
-  created_at: string | null;
-  last_seen_at: string | null;
-};
-export type CandidateList = {
-  candidates: Candidate[];
   total: number;
   limit: number;
   offset: number;

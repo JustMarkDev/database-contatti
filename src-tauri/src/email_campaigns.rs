@@ -2,6 +2,7 @@ use crate::ai_opencode::OpenCodeProvider;
 use crate::ai_provider::{
     InferenceRequest, ProviderError, ProviderErrorKind, complete_with_retry_detailed,
 };
+use crate::email_documents::decode_entities;
 use crate::email_recipients::{RecipientCounts, RecipientList};
 use crate::{FieldFilter, ListFilters, open_db};
 use rusqlite::{Connection, params};
@@ -429,13 +430,6 @@ pub(crate) fn csv_chunks(emails: &[String], rows: usize) -> Vec<String> {
         .collect()
 }
 
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 pub(crate) fn body_html(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n");
     normalized
@@ -445,7 +439,7 @@ pub(crate) fn body_html(text: &str) -> String {
         .map(|paragraph| {
             let lines: Vec<String> = paragraph
                 .lines()
-                .map(|line| escape_html(line.trim()))
+                .map(|line| crate::document_layout::escape(line.trim()))
                 .collect();
             format!("<p>{}</p>", lines.join("<br>"))
         })
@@ -527,18 +521,56 @@ fn css_color(value: &str) -> Option<String> {
         if !digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
             return None;
         }
-        return match digits.len() {
-            3 | 4 => Some(format!(
-                "#{}",
-                digits
-                    .chars()
-                    .take(3)
-                    .flat_map(|digit| [digit, digit])
-                    .collect::<String>()
-            )),
-            6 | 8 => Some(format!("#{}", &digits[..6])),
+        let channels: Option<([u8; 3], f64)> = match digits.len() {
+            3 | 4 => {
+                let mut parts = Vec::new();
+                let mut expanded = String::new();
+                for digit in digits.chars() {
+                    expanded.push(digit);
+                    expanded.push(digit);
+                }
+                let alpha = if digits.len() == 4 {
+                    u8::from_str_radix(&expanded[6..8], 16)
+                        .ok()
+                        .map(|a| a as f64 / 255.0)?
+                } else {
+                    1.0
+                };
+                for index in [0, 2, 4] {
+                    parts.push(u8::from_str_radix(&expanded[index..index + 2], 16).ok()?);
+                }
+                Some(([parts[0], parts[1], parts[2]], alpha))
+            }
+            6 | 8 => {
+                let alpha = if digits.len() == 8 {
+                    u8::from_str_radix(&digits[6..8], 16)
+                        .ok()
+                        .map(|a| a as f64 / 255.0)?
+                } else {
+                    1.0
+                };
+                Some((
+                    [
+                        u8::from_str_radix(&digits[0..2], 16).ok()?,
+                        u8::from_str_radix(&digits[2..4], 16).ok()?,
+                        u8::from_str_radix(&digits[4..6], 16).ok()?,
+                    ],
+                    alpha,
+                ))
+            }
             _ => None,
         };
+        let (parts, alpha) = channels?;
+        if alpha == 0.0 {
+            return None;
+        }
+        let mut color = String::from("#");
+        for part in parts {
+            let channel = part as f64;
+            let shown = (channel * alpha + 255.0 * (1.0 - alpha)).round() as u8;
+            color.push_str(&format!("{shown:02x}"));
+        }
+        return Some(color);
     }
     if let Some(inner) = value
         .strip_prefix("rgba(")
@@ -1000,9 +1032,7 @@ fn base_url() -> String {
 }
 
 fn stored_key(db: &Connection) -> Result<Option<String>, String> {
-    Ok(crate::ai_registry::load_setting(db, KEY_SETTING)?
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty()))
+    crate::ai_registry::load_trimmed_setting(db, KEY_SETTING)
 }
 
 fn stored_sender(db: &Connection) -> Result<Option<Sender>, String> {
@@ -1357,11 +1387,7 @@ pub(crate) async fn save_email_profile(
     let handle = app.clone();
     crate::database::blocking(move || {
         let db = open_db(&handle)?;
-        crate::ai_registry::save_setting(
-            &db,
-            SENDER_SETTING,
-            &serde_json::to_string(&sender).map_err(|error| error.to_string())?,
-        )
+        crate::ai_registry::save_json_setting(&db, SENDER_SETTING, &sender)
     })
     .await?;
     load_setup(&app).await
@@ -1449,22 +1475,27 @@ fn parse_audience_group(
     }
 }
 
+fn parse_groups(groups: &[Value], taxonomy: &crate::lead_ai::Taxonomy) -> Vec<AudienceGroup> {
+    let (categories, subcategories) = taxonomy_lists(taxonomy);
+    let mut parsed: Vec<AudienceGroup> = groups
+        .iter()
+        .filter(|group| group.is_object())
+        .map(|group| parse_audience_group(group, &categories, &subcategories))
+        .collect();
+    if parsed.is_empty() {
+        parsed.push(AudienceGroup::default());
+    }
+    parsed
+}
+
 fn parse_audience_groups(
     answer: &Value,
     taxonomy: &crate::lead_ai::Taxonomy,
 ) -> Vec<AudienceGroup> {
-    let (categories, subcategories) = taxonomy_lists(taxonomy);
     if let Some(groups) = answer["groups"].as_array() {
-        let mut parsed: Vec<AudienceGroup> = groups
-            .iter()
-            .filter(|group| group.is_object())
-            .map(|group| parse_audience_group(group, &categories, &subcategories))
-            .collect();
-        if parsed.is_empty() {
-            parsed.push(AudienceGroup::default());
-        }
-        return parsed;
+        return parse_groups(groups, taxonomy);
     }
+    let (categories, subcategories) = taxonomy_lists(taxonomy);
     vec![parse_audience_group(answer, &categories, &subcategories)]
 }
 
@@ -1603,10 +1634,7 @@ fn audience_change_prompt(
     summary: &str,
     instruction: &str,
 ) -> Result<String, String> {
-    let listing: String = taxonomy
-        .iter()
-        .map(|(category, subcategories)| format!("- {category}: {}\n", subcategories.join(", ")))
-        .collect();
+    let listing = taxonomy_listing(taxonomy);
     let filters = serde_json::to_string(&CampaignAudience {
         groups: current.groups.clone(),
         ..CampaignAudience::default()
@@ -1711,17 +1739,8 @@ pub(crate) fn parse_audience_change(
     let Some(groups) = answer["groups"].as_array() else {
         return current.clone();
     };
-    let (categories, subcategories) = taxonomy_lists(taxonomy);
-    let mut parsed: Vec<AudienceGroup> = groups
-        .iter()
-        .filter(|group| group.is_object())
-        .map(|group| parse_audience_group(group, &categories, &subcategories))
-        .collect();
-    if parsed.is_empty() {
-        parsed.push(AudienceGroup::default());
-    }
     CampaignAudience {
-        groups: parsed,
+        groups: parse_groups(groups, taxonomy),
         list: current.list.clone(),
         combine: current.list.is_some(),
     }
@@ -1845,7 +1864,7 @@ fn html_words(html: &str) -> String {
     static TAGS: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"<[^>]+>").expect("regex"));
     let text = TAGS.replace_all(html, " ");
-    unescape_attr(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+    decode_entities(&text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn readable_text(html: &str) -> String {
@@ -1901,11 +1920,15 @@ const PLAN_GROUPS: &str = "\"groups\": [{\"category\": {\"include\": [], \"exclu
     \"exclude\": []}, \"macroarea\": {\"include\": [], \"exclude\": []}, \"regione\": {\"include\": [], \"exclude\": []}, \
     \"includeUnknownArea\": false, \"excludeUnknownArea\": false}], ";
 
-fn filter_guide(taxonomy: &crate::lead_ai::Taxonomy) -> String {
-    let listing: String = taxonomy
+fn taxonomy_listing(taxonomy: &crate::lead_ai::Taxonomy) -> String {
+    taxonomy
         .iter()
         .map(|(category, subcategories)| format!("- {category}: {}\n", subcategories.join(", ")))
-        .collect();
+        .collect()
+}
+
+fn filter_guide(taxonomy: &crate::lead_ai::Taxonomy) -> String {
+    let listing = taxonomy_listing(taxonomy);
     format!(
         "Categorie e sottocategorie del database:\n{listing}\n\
          Tipi di contatto: {kinds}\nMacroaree: {macro}\nRegioni: {regions}\n\n{KIND_GUIDE} \
@@ -3157,15 +3180,6 @@ pub(crate) fn decode_data_image(src: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-pub(crate) fn unescape_attr(value: &str) -> String {
-    value
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
 async fn download_image(url: &str) -> Result<Vec<u8>, String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("Indirizzo dell'immagine non valido.".to_owned());
@@ -3212,7 +3226,7 @@ async fn image_source_bytes(src: &str) -> Result<(Vec<u8>, &'static str), String
 #[tauri::command]
 pub(crate) async fn fetch_email_image(url: String) -> Result<String, String> {
     use base64::Engine;
-    let (bytes, content_type) = image_source_bytes(&unescape_attr(url.trim())).await?;
+    let (bytes, content_type) = image_source_bytes(&decode_entities(url.trim())).await?;
     Ok(format!(
         "data:{content_type};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(&bytes)
@@ -3309,7 +3323,7 @@ pub(crate) async fn import_email_images(
     let mut images = Vec::new();
     let mut refused = None;
     for (index, src) in sources.iter().enumerate() {
-        let Ok((bytes, content_type)) = image_source_bytes(&unescape_attr(src)).await else {
+        let Ok((bytes, content_type)) = image_source_bytes(&decode_entities(src)).await else {
             continue;
         };
         let name = format!("immagine-{}.{}", index + 1, image_extension(content_type));
@@ -3454,20 +3468,14 @@ pub(crate) fn resolve_cid_images(html: &str, images: &[(String, String)]) -> Str
     images
         .iter()
         .fold(html.to_owned(), |html, (content_id, data_url)| {
-            let double = format!("cid:{content_id}\"");
-            let single = format!("cid:{content_id}'");
             let pattern = format!(
                 r#"cid:{}(?:@[^"'\s>]*)?(["'\s>])"#,
                 regex::escape(content_id)
             );
-            match regex::Regex::new(&pattern) {
-                Ok(regex) => regex
-                    .replace_all(&html, format!("{data_url}$1").as_str())
-                    .into_owned(),
-                Err(_) => html
-                    .replace(&double, &format!("{data_url}\""))
-                    .replace(&single, &format!("{data_url}'")),
-            }
+            let regex = regex::Regex::new(&pattern).expect("regex");
+            regex
+                .replace_all(&html, format!("{data_url}$1").as_str())
+                .into_owned()
         })
 }
 
@@ -3839,6 +3847,39 @@ fn client_request(html: &str, clients: &[&str], theme: &str, device: Option<&str
     body
 }
 
+async fn mail_preview_bundle(
+    nightmail: &Nightmail,
+    campaign_id: &str,
+    clients: &[&str],
+    theme: &str,
+    device: Option<&str>,
+) -> Result<(Value, Value, Vec<(String, String)>), String> {
+    let preview_path = format!("/v1/campaigns/{campaign_id}/preview");
+    let campaign_path = format!("/v1/campaigns/{campaign_id}");
+    let (preview, campaign) =
+        tokio::join!(nightmail.get(&preview_path), nightmail.get(&campaign_path));
+    let preview = preview?;
+    let campaign = campaign?;
+    let rendered_body = client_request(
+        &mark_cid_images(preview["html"].as_str().unwrap_or_default()),
+        clients,
+        theme,
+        device,
+    );
+    let linted_body = client_request(
+        campaign["draft"]["html"].as_str().unwrap_or("<p></p>"),
+        clients,
+        theme,
+        device,
+    );
+    let (rendered, linted) = tokio::join!(
+        nightmail.post("/v1/emails/preview", &rendered_body),
+        nightmail.post("/v1/emails/preview", &linted_body),
+    );
+    let images = inline_images(nightmail, &loaded_draft(&campaign).attachments).await;
+    Ok((rendered?, linted.unwrap_or(Value::Null), images))
+}
+
 pub(crate) async fn mail_client_preview(
     nightmail: &Nightmail,
     campaign_id: &str,
@@ -3855,36 +3896,9 @@ pub(crate) async fn mail_client_preview(
     if !["light", "dark"].contains(&theme) {
         return Err("Tema non riconosciuto.".to_owned());
     }
-    let preview_path = format!("/v1/campaigns/{campaign_id}/preview");
-    let campaign_path = format!("/v1/campaigns/{campaign_id}");
-    let (preview, campaign) =
-        tokio::join!(nightmail.get(&preview_path), nightmail.get(&campaign_path));
-    let preview = preview?;
-    let campaign = campaign?;
-    let rendered_body = client_request(
-        &mark_cid_images(preview["html"].as_str().unwrap_or_default()),
-        &[client],
-        theme,
-        Some(device),
-    );
-    let linted_body = client_request(
-        campaign["draft"]["html"].as_str().unwrap_or("<p></p>"),
-        &[client],
-        theme,
-        Some(device),
-    );
-    let (rendered, linted) = tokio::join!(
-        nightmail.post("/v1/emails/preview", &rendered_body),
-        nightmail.post("/v1/emails/preview", &linted_body),
-    );
-    let images = inline_images(nightmail, &loaded_draft(&campaign).attachments).await;
-    let mut preview = client_preview(
-        &rendered?,
-        &linted.unwrap_or(Value::Null),
-        client,
-        device,
-        theme,
-    );
+    let (rendered, linted, images) =
+        mail_preview_bundle(nightmail, campaign_id, &[client], theme, Some(device)).await?;
+    let mut preview = client_preview(&rendered, &linted, client, device, theme);
     preview.html = restore_cid_images(&preview.html, &images);
     Ok(preview)
 }
@@ -3906,33 +3920,10 @@ pub(crate) async fn mail_client_previews(
     campaign_id: &str,
     dark: bool,
 ) -> Result<Vec<ClientPreview>, String> {
-    let preview_path = format!("/v1/campaigns/{campaign_id}/preview");
-    let campaign_path = format!("/v1/campaigns/{campaign_id}");
-    let (preview, campaign) =
-        tokio::join!(nightmail.get(&preview_path), nightmail.get(&campaign_path));
-    let preview = preview?;
-    let campaign = campaign?;
     let clients: Vec<&str> = MAIL_CLIENTS.iter().map(|(client, _, _)| *client).collect();
     let theme = if dark { "dark" } else { "light" };
-    let rendered_body = client_request(
-        &mark_cid_images(preview["html"].as_str().unwrap_or_default()),
-        &clients,
-        theme,
-        None,
-    );
-    let linted_body = client_request(
-        campaign["draft"]["html"].as_str().unwrap_or("<p></p>"),
-        &clients,
-        theme,
-        None,
-    );
-    let (rendered, linted) = tokio::join!(
-        nightmail.post("/v1/emails/preview", &rendered_body),
-        nightmail.post("/v1/emails/preview", &linted_body),
-    );
-    let images = inline_images(nightmail, &loaded_draft(&campaign).attachments).await;
-    let rendered = rendered?;
-    let linted = linted.unwrap_or(Value::Null);
+    let (rendered, linted, images) =
+        mail_preview_bundle(nightmail, campaign_id, &clients, theme, None).await?;
     Ok(MAIL_CLIENTS
         .iter()
         .map(|(client, _, _)| {
@@ -5806,7 +5797,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            unescape_attr(&sources[0]),
+            decode_entities(&sources[0]),
             "https://lh7.googleusercontent.com/a?b=1&c=2"
         );
         let swapped = BTreeMap::from([

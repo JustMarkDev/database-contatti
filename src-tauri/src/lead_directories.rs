@@ -19,15 +19,6 @@ pub(crate) struct LeadDirectory {
     pub(crate) dataset: Option<crate::public_datasets::Dataset>,
 }
 
-impl LeadDirectory {
-    pub(crate) fn covered_pairs(&self) -> Vec<(&'static str, &'static str)> {
-        match self.dataset {
-            Some(dataset) => dataset.covered_pairs().to_vec(),
-            None => vec![(self.category, self.subcategory)],
-        }
-    }
-}
-
 const fn directory(
     id: &'static str,
     name: &'static str,

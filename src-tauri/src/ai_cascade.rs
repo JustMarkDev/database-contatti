@@ -17,8 +17,6 @@ use std::collections::HashMap;
 
 const SUBQ_BATCH_CONCURRENCY: usize = 8;
 const GENERATIVE_BATCH_SIZE: usize = 4;
-#[allow(dead_code)]
-const GENERATIVE_PARALLEL: usize = 2;
 pub(crate) const CATEGORY_RULES: &str = "An association, committee, volunteer group, blood-donor group, Misericordia, sports club or cultural association is `associazioni` even when its activity is health, cultural, sporting or religious. `Società Storica` and `Deputazione` are `cultura`; a foundation or institution whose purpose is culture is `cultura`; a club or association of people is `associazioni`. `Accademia di Belle Arti` and conservatorio are `istruzione`. Unitalsi and Caritas are `entireligiosi`, not `associazioni`. A foundation is `associazioni` unless it is explicitly a cultural foundation (museum, theatre, library); `Fondazione Comunitaria` is not cultural. Choose `cultura` only for museums, theatres, libraries, cinemas, cultural centres and cultural foundations. Choose `sanita` only for hospitals, ASL/ASST, clinics and health bodies. Choose `entireligiosi` for parishes, churches, dioceses, religious orders, Unitalsi and Caritas. Salesiani, Frati Minori, Domenicani and Agostiniani are `entireligiosi`, even when they run schools. Unione dei Comuni and Comunità Montana are `pubblicaamministrazione`. Choose `istruzione` for schools, universities, training bodies and school offices (including Ufficio scolastico territoriale), not for generic associations.";
 pub(crate) const SUBCATEGORY_RULES: &str = "Use `Circolo ricreativo / ARCI` only for casa del popolo, circolo ARCI, centro sociale and circolo ricreativo; an association with `Culturale` in its name is `Culturale`, never `Circolo ricreativo / ARCI`; `ARCI` alone is `Circolo ricreativo / ARCI`. Use `Università / alta formazione` for accademie di belle arti, conservatori and università; use `Altro ente formativo` only for generic training bodies. `Scuola media` is `Secondaria di primo grado`; `liceo`, `istituto tecnico` and `istituto professionale` are `Secondaria di secondo grado`. Use `Parrocchia` for a parish church or parish territory; use `Chiesa` for a non-parochial church or monastery; `Altro ente religioso` only when no specific religious order or church type fits. Use `AVIS`, `Unitalsi` and `Caritas` when the name contains those organizations. `Unione dei Comuni` and `Autorità Portuale` are `Consorzio / Ente pubblico`.";
 
@@ -52,7 +50,6 @@ enum SnapOutcome {
     Ready(Box<SnapPass>),
     Escalate {
         item: BatchContactItem,
-        trace: Value,
         rtt_ms: Option<f64>,
     },
     Fatal(ProviderError),
@@ -86,21 +83,6 @@ fn merge_usage_into(total: &mut Map<String, Value>, response: &Value) {
     total.insert("input_tokens".to_owned(), json!(prev_in + input));
     total.insert("output_tokens".to_owned(), json!(prev_out + output));
     total.insert("calls".to_owned(), json!(prev_calls + 1));
-}
-
-fn escalate_trace(item: &BatchContactItem, rtt_ms: Option<f64>, extra: Value) -> Value {
-    let mut trace = json!({
-        "contact_id": item.id,
-        "provider": crate::ai_subq::SUBQ_PROVIDER_ID,
-        "action": "escalate",
-        "rtt_ms": rtt_ms,
-    });
-    if let (Some(object), Some(extra_object)) = (trace.as_object_mut(), extra.as_object()) {
-        for (key, value) in extra_object {
-            object.insert(key.clone(), value.clone());
-        }
-    }
-    trace
 }
 
 fn judgment_trace(item_id: &str, pass: &SnapPass) -> Value {
@@ -256,7 +238,7 @@ async fn run_snap_contact_batch(
             parsed
                 .as_ref()
                 .ok()
-                .and_then(|judgment| category_needs_gap_followup(judgment, policy).then_some(index))
+                .and_then(|judgment| category_needs_gap_followup(judgment).then_some(index))
         })
         .collect::<Vec<_>>();
 
@@ -384,7 +366,6 @@ async fn run_snap_contact_batch(
                     judgment.subcategory = crate::ai_subq::ChoiceAnswer {
                         choice: "none_fit".to_owned(),
                         confidence: 0.0,
-                        probabilities: HashMap::new(),
                     };
                     action = CascadeAction::Apply;
                 }
@@ -394,20 +375,6 @@ async fn run_snap_contact_batch(
                 if matches!(action, CascadeAction::Escalate) {
                     SnapOutcome::Escalate {
                         rtt_ms: Some(rtt_ms),
-                        trace: escalate_trace(
-                            &item,
-                            Some(rtt_ms),
-                            json!({
-                                "disposition": judgment.disposition.choice,
-                                "disposition_confidence": judgment.disposition.confidence,
-                                "category": judgment.category.choice,
-                                "category_confidence": judgment.category.confidence,
-                                "subcategory": judgment.subcategory.choice,
-                                "subcategory_confidence": judgment.subcategory.confidence,
-                                "needs_taxonomy_gap": judgment.needs_taxonomy_gap.noul,
-                                "high_value": valuable,
-                            }),
-                        ),
                         item,
                     }
                 } else {
@@ -420,9 +387,8 @@ async fn run_snap_contact_batch(
                     }))
                 }
             }
-            Err(message) => SnapOutcome::Escalate {
+            Err(_) => SnapOutcome::Escalate {
                 rtt_ms: Some(rtt_ms),
-                trace: escalate_trace(&item, Some(rtt_ms), json!({ "error": message })),
                 item,
             },
         })
@@ -507,11 +473,7 @@ pub(crate) async fn call_cascade_batch_unified(
         for outcome in outcomes {
             match outcome {
                 SnapOutcome::Ready(pass) => passes.push(Ok(*pass)),
-                SnapOutcome::Escalate {
-                    item,
-                    trace,
-                    rtt_ms,
-                } => passes.push(Err((item, trace, rtt_ms))),
+                SnapOutcome::Escalate { item, rtt_ms } => passes.push(Err((item, rtt_ms))),
                 SnapOutcome::Fatal(error) => return Err(error),
             }
         }
@@ -526,7 +488,7 @@ pub(crate) async fn call_cascade_batch_unified(
                 rtts.push(pass.rtt_ms);
                 ready.push(pass);
             }
-            Err((item, _trace, rtt_ms)) => {
+            Err((item, rtt_ms)) => {
                 if let Some(ms) = rtt_ms {
                     rtts.push(ms);
                 }

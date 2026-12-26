@@ -1,15 +1,13 @@
 use crate::ai_runs::DeterministicResult;
-use crate::open_db;
-use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use rusqlite::{Connection, params};
+use serde::Deserialize;
+use std::collections::{BTreeSet, HashMap};
 
 pub const BUILTIN_CATALOG_JSON: &str = include_str!("../resources/deterministic-rules-v1.json");
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RuleCatalog {
     pub id: String,
-    pub semantic_version: String,
     pub rules: Vec<ExactRule>,
 }
 
@@ -32,7 +30,6 @@ pub(crate) struct CatalogMatch {
     pub result: DeterministicResult,
     pub rule_id: String,
     pub rule_version: i64,
-    pub overridden_rule_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,60 +37,6 @@ pub(crate) struct DeterministicEvidence<'a> {
     pub email: &'a str,
     pub denomination: Option<&'a str>,
     pub source_url: Option<&'a str>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct DeterministicRuleSummary {
-    pub id: String,
-    pub kind: String,
-    pub evidence_type: String,
-    pub specificity_level: String,
-    pub priority: i64,
-    pub output: String,
-    pub overridden_rules: Vec<String>,
-    pub match_count: usize,
-    pub overridden_count: usize,
-    pub conflict_count: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub struct DeterministicCatalogSummary {
-    pub id: String,
-    pub semantic_version: String,
-    pub status: String,
-    pub match_count: usize,
-    pub conflict_count: usize,
-    pub unresolved_semantic_keys: Vec<String>,
-    pub examples: Vec<String>,
-    pub rules: Vec<DeterministicRuleSummary>,
-    pub active_run: bool,
-    pub recheck_count: usize,
-}
-
-fn evidence_type(kind: &str) -> &'static str {
-    match kind {
-        "school_mechanographic" => "identificativo ufficiale",
-        "municipality_unit" => "unità nominata",
-        "domain_exact" => "dominio esatto",
-        "domain_suffix" => "dominio istituzionale",
-        "domain_prefix" => "prefisso di dominio",
-        "token_evidence" => "token esatto",
-        "municipality_domain" => "dominio comunale",
-        _ => "evidenza esatta",
-    }
-}
-
-fn specificity_level(kind: &str) -> &'static str {
-    match kind {
-        "school_mechanographic" => "official_identifier",
-        "municipality_unit" => "named_unit",
-        "domain_exact" => "exact_domain",
-        "domain_suffix" => "institutional_domain",
-        "domain_prefix" => "domain_prefix",
-        "token_evidence" => "exact_token",
-        "municipality_domain" => "generic_parent_domain",
-        _ => "unknown",
-    }
 }
 
 fn normalized(value: &str) -> String {
@@ -432,6 +375,7 @@ fn canonical_label(value: &str) -> Option<&'static str> {
     })
 }
 
+#[cfg(test)]
 fn taxonomy_key(value: &str) -> String {
     match value {
         "Forze dell'ordine" | "forze_dell_ordine" | "forzedellordine" | "law_enforcement" => {
@@ -441,6 +385,7 @@ fn taxonomy_key(value: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn rule_matches_taxonomy(rule: &ExactRule, taxonomy: &[(String, Vec<String>)]) -> bool {
     let category_key = taxonomy_key(&rule.category);
     let subcategory_key = rule.subcategory.as_deref().map(taxonomy_key);
@@ -529,7 +474,7 @@ impl RuleCatalog {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn evaluate(
     catalog: &RuleCatalog,
     evidence: DeterministicEvidence<'_>,
@@ -662,10 +607,6 @@ pub(crate) fn evaluate_compiled(
     let Some(highest) = matches.iter().map(|(rule, _)| rule.priority).max() else {
         return Ok(None);
     };
-    let all_match_ids = matches
-        .iter()
-        .map(|(rule, _)| rule.id.clone())
-        .collect::<Vec<_>>();
     let winners = matches
         .into_iter()
         .filter(|(rule, _)| rule.priority == highest)
@@ -680,19 +621,11 @@ pub(crate) fn evaluate_compiled(
             .map(|(rule, _)| rule.id.clone())
             .collect());
     }
-    let winner_ids = winners
-        .iter()
-        .map(|(rule, _)| rule.id.clone())
-        .collect::<BTreeSet<_>>();
     let (rule, result) = winners.into_iter().next().expect("non-empty winners");
     Ok(Some(CatalogMatch {
         result,
         rule_id: rule.id.clone(),
         rule_version: rule.version,
-        overridden_rule_ids: all_match_ids
-            .into_iter()
-            .filter(|id| !winner_ids.contains(id))
-            .collect(),
     }))
 }
 
@@ -705,254 +638,6 @@ pub(crate) fn catalog_by_id(db: &Connection, id: &str) -> Result<RuleCatalog, St
         )
         .map_err(|error| error.to_string())?;
     serde_json::from_str(&raw).map_err(|error| error.to_string())
-}
-
-fn preview(
-    db: &Connection,
-    catalog: &RuleCatalog,
-    status: String,
-) -> Result<DeterministicCatalogSummary, String> {
-    let compiled = catalog.compile();
-    let mut statement = db
-        .prepare("SELECT email,denomination,source_url FROM contacts ORDER BY id")
-        .map_err(|error| error.to_string())?;
-    let contacts = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })
-        .map_err(|error| error.to_string())?;
-    let mut match_count = 0;
-    let mut conflict_count = 0;
-    let mut rule_matches = BTreeMap::<String, usize>::new();
-    let mut rule_overrides = BTreeMap::<String, usize>::new();
-    let mut overridden_rules = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut rule_conflicts = BTreeMap::<String, usize>::new();
-    let mut examples = Vec::new();
-    for row in contacts {
-        let (email, denomination, source_url) = row.map_err(|error| error.to_string())?;
-        match evaluate_compiled(
-            &compiled,
-            DeterministicEvidence {
-                email: &email,
-                denomination: denomination.as_deref(),
-                source_url: source_url.as_deref(),
-            },
-        ) {
-            Ok(Some(result)) => {
-                match_count += 1;
-                *rule_matches.entry(result.rule_id.clone()).or_default() += 1;
-                for rule_id in &result.overridden_rule_ids {
-                    *rule_overrides.entry(rule_id.clone()).or_default() += 1;
-                    overridden_rules
-                        .entry(result.rule_id.clone())
-                        .or_default()
-                        .insert(rule_id.clone());
-                }
-                if examples.len() < 12 {
-                    examples.push(format!(
-                        "{} → {}{} · {}",
-                        email,
-                        result.result.category,
-                        result
-                            .result
-                            .subcategory
-                            .as_ref()
-                            .map(|value| format!(" / {value}"))
-                            .unwrap_or_default(),
-                        result.rule_id
-                    ));
-                }
-            }
-            Err(rule_ids) => {
-                conflict_count += 1;
-                for rule_id in rule_ids {
-                    *rule_conflicts.entry(rule_id).or_default() += 1;
-                }
-            }
-            Ok(None) => {}
-        }
-    }
-    let taxonomy = crate::taxonomy::load_active_taxonomy(db)?;
-    let mut unresolved = BTreeSet::new();
-    for rule in &catalog.rules {
-        if !rule_matches_taxonomy(rule, &taxonomy.categories) {
-            unresolved.insert(format!(
-                "{}{}",
-                rule.category,
-                rule.subcategory
-                    .as_ref()
-                    .map(|value| format!(" / {value}"))
-                    .unwrap_or_default()
-            ));
-        }
-    }
-    let active_run = db
-        .query_row("SELECT EXISTS(SELECT 1 FROM ai_classification_runs WHERE status IN ('running','pausing'))", [], |row| row.get::<_, i64>(0))
-        .map_err(|error| error.to_string())? != 0;
-    let recheck_count = db
-        .query_row(
-            "SELECT COUNT(*) FROM deterministic_recheck_queue WHERE catalog_id=?1",
-            params![catalog.id],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|error| error.to_string())? as usize;
-    let rules = catalog
-        .rules
-        .iter()
-        .map(|rule| DeterministicRuleSummary {
-            id: rule.id.clone(),
-            kind: rule.kind.clone(),
-            evidence_type: evidence_type(&rule.kind).to_owned(),
-            specificity_level: specificity_level(&rule.kind).to_owned(),
-            priority: rule.priority,
-            output: format!(
-                "{}{}",
-                canonical_label(&rule.category).unwrap_or(rule.category.as_str()),
-                rule.subcategory
-                    .as_deref()
-                    .map(|value| format!(" / {}", canonical_label(value).unwrap_or(value)))
-                    .unwrap_or_default()
-            ),
-            overridden_rules: overridden_rules
-                .remove(&rule.id)
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
-            match_count: rule_matches.get(&rule.id).copied().unwrap_or_default(),
-            overridden_count: rule_overrides.get(&rule.id).copied().unwrap_or_default(),
-            conflict_count: rule_conflicts.get(&rule.id).copied().unwrap_or_default(),
-        })
-        .collect();
-    Ok(DeterministicCatalogSummary {
-        id: catalog.id.clone(),
-        semantic_version: catalog.semantic_version.clone(),
-        status,
-        match_count,
-        conflict_count,
-        unresolved_semantic_keys: unresolved.into_iter().collect(),
-        examples,
-        rules,
-        active_run,
-        recheck_count,
-    })
-}
-
-#[tauri::command]
-pub async fn list_deterministic_catalogs(
-    app: tauri::AppHandle,
-) -> Result<Vec<DeterministicCatalogSummary>, String> {
-    crate::database::blocking(move || {
-        let db = open_db(&app)?;
-        let mut statement = db
-            .prepare(
-                "SELECT rules_json,status FROM deterministic_rule_catalogs ORDER BY created_at DESC",
-            )
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|error| error.to_string())?;
-        rows.map(|row| {
-            let (raw, status) = row.map_err(|error| error.to_string())?;
-            let catalog = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-            preview(&db, &catalog, status)
-        })
-        .collect()
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn activate_deterministic_catalog(
-    app: tauri::AppHandle,
-    catalog_id: String,
-) -> Result<DeterministicCatalogSummary, String> {
-    crate::database::blocking(move || {
-        let mut db = open_db(&app)?;
-        let active_run: i64 = db.query_row("SELECT EXISTS(SELECT 1 FROM ai_classification_runs WHERE status IN ('running','pausing'))", [], |row| row.get(0)).map_err(|error| error.to_string())?;
-        if active_run != 0 {
-            return Err(
-                "Impossibile attivare regole deterministiche durante un'esecuzione attiva".to_owned(),
-            );
-        }
-        let raw: String = db
-            .query_row(
-                "SELECT rules_json FROM deterministic_rule_catalogs WHERE id=?1",
-                params![catalog_id],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        let catalog: RuleCatalog = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-        let previous: Option<RuleCatalog> = db
-            .query_row(
-                "SELECT rules_json FROM deterministic_rule_catalogs WHERE status='active'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?
-            .map(|value| serde_json::from_str(&value).map_err(|error| error.to_string()))
-            .transpose()?;
-        let report = preview(&db, &catalog, "active".to_owned())?;
-        if !report.unresolved_semantic_keys.is_empty() {
-            return Err(format!(
-                "Chiavi tassonomiche non risolte: {}",
-                report.unresolved_semantic_keys.join(", ")
-            ));
-        }
-        if report.conflict_count > 0 {
-            return Err(format!(
-                "Conflitti deterministici non risolti: {}",
-                report.conflict_count
-            ));
-        }
-        let tx = db.transaction().map_err(|error| error.to_string())?;
-        tx.execute(
-            "UPDATE deterministic_rule_catalogs SET status='retired' WHERE status='active'",
-            [],
-        )
-        .map_err(|error| error.to_string())?;
-        tx.execute(
-            "UPDATE deterministic_rule_catalogs SET status='active',activated_at=?1 WHERE id=?2",
-            params![chrono::Utc::now().to_rfc3339(), catalog_id],
-        )
-        .map_err(|error| error.to_string())?;
-
-        if let Some(previous) = previous {
-            let changed = previous
-                .rules
-                .iter()
-                .filter(|old| {
-                    catalog
-                        .rules
-                        .iter()
-                        .find(|new| new.id == old.id)
-                        .is_none_or(|new| new.version != old.version)
-                })
-                .map(|rule| rule.id.clone())
-                .collect::<Vec<_>>();
-            for rule_id in changed {
-                tx.execute(
-                    "INSERT OR REPLACE INTO deterministic_recheck_queue(contact_id,catalog_id,reason,created_at)
-                 SELECT contact_id,?1,?2,?3 FROM deterministic_rule_attributions WHERE rule_id=?2",
-                    params![catalog_id, rule_id, chrono::Utc::now().to_rfc3339()],
-                ).map_err(|error| error.to_string())?;
-                tx.execute(
-                    "UPDATE contacts SET classification_hash=NULL,taxonomy_version_id=NULL
-                 WHERE classification_hash LIKE 'deterministic:%' AND id IN (SELECT contact_id FROM deterministic_rule_attributions WHERE rule_id=?1)",
-                    params![rule_id],
-                ).map_err(|error| error.to_string())?;
-            }
-        }
-        tx.commit().map_err(|error| error.to_string())?;
-        Ok(report)
-    })
-    .await
 }
 
 #[cfg(test)]

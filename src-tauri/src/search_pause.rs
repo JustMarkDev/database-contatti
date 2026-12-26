@@ -76,14 +76,12 @@ pub(crate) fn pause(
         resume_at: resume_time(waits_for, quota_reset, now),
         paused_at: now,
     };
-    let value = serde_json::to_string(&paused).map_err(|error| error.to_string())?;
-    crate::ai_registry::save_setting(db, KEY, &value)?;
+    crate::ai_registry::save_json_setting(db, KEY, &paused)?;
     Ok(Some(paused))
 }
 
 pub(crate) fn load(db: &Connection) -> Result<Option<PausedSearch>, String> {
-    Ok(crate::ai_registry::load_setting(db, KEY)?
-        .and_then(|value| serde_json::from_str(&value).ok()))
+    crate::ai_registry::load_json_setting(db, KEY)
 }
 
 pub(crate) fn clear(db: &Connection) -> Result<(), String> {

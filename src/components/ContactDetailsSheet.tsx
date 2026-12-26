@@ -1,9 +1,7 @@
 import type { ReactNode } from "react";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "./ui/sheet";
 import type { Contact } from "../types";
-import { formatContactKind } from "../features/contactFormat";
-
-const yesNo = (value: boolean) => (value ? "Sì" : "No");
+import { formatContactKind, yesNo } from "../features/contactFormat";
 
 function sections(c: Contact): DetailSection[] {
   return [

@@ -37,8 +37,7 @@
     "active": true,
     "targets": "all",
     "resources": [
-      "resources/gazetteer/*",
-      "resources/pi-classifier-extension.ts"
+      "resources/gazetteer/*"
     ],
     "icon": [
       "icons/32x32.png",

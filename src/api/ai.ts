@@ -1,6 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  AiFieldChange,
   AiReport,
   AiRun,
   AiStartRequest,
@@ -16,12 +15,6 @@ export const getSubqApiKey = () => invoke<ApiKeyView>("get_subq_api_key");
 export const setSubqApiKey = (apiKey: string) => invoke<ApiKeyView>("set_subq_api_key", { apiKey });
 export const listAiRuns = () => invoke<AiRun[]>("list_ai_runs", { limit: 20 });
 export const getResumableAiRun = () => invoke<AiRun | null>("get_resumable_ai_run");
-export const listAiFieldChanges = (runId: string, offset: number, limit: number) =>
-  invoke<{ changes: AiFieldChange[]; total: number }>("list_ai_field_changes", {
-    runId,
-    limit,
-    offset,
-  });
 export const startAiClassification = (request: AiStartRequest) =>
   invoke<AiReport>("start_ai_classification", { request });
 export const pauseAiClassification = (runId: string) =>
@@ -33,10 +26,6 @@ export const cancelAiClassification = (runId: string) =>
 export const listPendingReviews = () =>
   invoke<ReviewList>("list_classification_reviews", { status: "pending" });
 export const approveReview = (reviewId: string) =>
-  invoke("approve_classification_review", {
-    reviewId,
-    category: null,
-    subcategory: null,
-  });
+  invoke("approve_classification_review", { reviewId });
 export const rejectReview = (reviewId: string) =>
   invoke("reject_classification_review", { reviewId });

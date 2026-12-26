@@ -63,81 +63,6 @@ pub(crate) fn load_ai_candidate(
     .map_err(|err| err.to_string())
 }
 
-#[cfg(test)]
-pub(crate) fn clean_ai_option(value: Option<String>) -> Option<String> {
-    value.map(|value| value.trim().to_owned()).filter(|value| {
-        !value.is_empty()
-            && !value.eq_ignore_ascii_case("null")
-            && !value.eq_ignore_ascii_case("sconosciuto")
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn normalize_ai_field(field: &str, value: String) -> String {
-    if field == "provincia"
-        && let Some(name) = expand_province(&value)
-    {
-        return name.to_owned();
-    }
-    if matches!(field, "comune" | "provincia" | "regione") {
-        to_title_case(&value)
-    } else {
-        value
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn to_title_case(value: &str) -> String {
-    to_italian_title_case(value)
-}
-
-#[cfg(test)]
-pub(crate) fn to_italian_title_case(value: &str) -> String {
-    let value = value.trim().replace(['’', '‘', '´', '`'], "'");
-    if value.is_empty() {
-        return String::new();
-    }
-    let words: Vec<&str> = value.split_whitespace().collect();
-    let mut result_words = Vec::new();
-
-    for word in words.iter() {
-        let word_lower = word.to_lowercase();
-
-        if let Some((prefix, suffix)) = word_lower.split_once('\'') {
-            let clean_prefix = if matches!(
-                prefix,
-                "d" | "dell" | "dall" | "nell" | "all" | "coll" | "sull" | "un"
-            ) {
-                prefix.to_lowercase()
-            } else {
-                capitalize_token(prefix)
-            };
-            let clean_suffix = capitalize_token(suffix);
-            result_words.push(format!("{clean_prefix}'{clean_suffix}"));
-            continue;
-        }
-
-        if word_lower.contains('-') {
-            let hyphen_parts: Vec<String> = word_lower.split('-').map(capitalize_token).collect();
-            result_words.push(hyphen_parts.join("-"));
-            continue;
-        }
-
-        result_words.push(capitalize_token(&word_lower));
-    }
-
-    result_words.join(" ")
-}
-
-#[cfg(test)]
-fn capitalize_token(token: &str) -> String {
-    let mut chars = token.chars();
-    match chars.next() {
-        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-        None => String::new(),
-    }
-}
-
 pub(crate) fn is_cadastral_code(value: &str) -> bool {
     let trimmed = value.trim();
     let chars: Vec<char> = trimmed.chars().collect();
@@ -234,10 +159,17 @@ pub(crate) fn normalize_extracted_comune(value: &str) -> Option<String> {
     }
 
     if norm_key.len() >= 14 {
+        let mut matched: Option<&'static str> = None;
         for (k, canonical) in &crate::gazetteer::GAZETTEER_INDEX.municipalities {
             if k.starts_with(&norm_key) && k.len() > norm_key.len() {
-                return Some((*canonical).to_owned());
+                match matched {
+                    Some(existing) if existing != *canonical => return None,
+                    _ => matched = Some(*canonical),
+                }
             }
+        }
+        if let Some(canonical) = matched {
+            return Some(canonical.to_owned());
         }
     }
 

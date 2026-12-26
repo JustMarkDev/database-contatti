@@ -426,7 +426,7 @@ pub(crate) fn model_run_arg(model: &str, effort: Option<&str>) -> String {
 
 pub(crate) const KNOWN_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-pub(crate) fn is_effort_allowed(_variants: &[String], effort: &str) -> bool {
+pub(crate) fn is_effort_allowed(effort: &str) -> bool {
     KNOWN_EFFORTS.contains(&effort)
 }
 
@@ -477,15 +477,12 @@ impl OpenCodeProvider {
             return Err(format!("Modello OpenCode non disponibile: {model_cli}"));
         }
         let effort = effort.map(str::trim).filter(|value| !value.is_empty());
-        if let Some(effort) = effort {
-            let allowed = selected
-                .map(|entry| entry.variants.as_slice())
-                .unwrap_or(&[]);
-            if !is_effort_allowed(allowed, effort) {
-                return Err(format!(
-                    "Effort OpenCode non supportato per {model_cli}: {effort}"
-                ));
-            }
+        if let Some(effort) = effort
+            && !is_effort_allowed(effort)
+        {
+            return Err(format!(
+                "Effort OpenCode non supportato per {model_cli}: {effort}"
+            ));
         }
         Ok(Self {
             binary,
@@ -852,11 +849,9 @@ mod tests {
 
     #[test]
     fn effort_gate_accepts_known_levels_even_when_the_cli_lists_one_default() {
-        assert!(is_effort_allowed(&[], "high"));
-        let variants = vec!["xhigh".to_owned()];
-        assert!(is_effort_allowed(&variants, "high"));
-        assert!(is_effort_allowed(&variants, "max"));
-        assert!(!is_effort_allowed(&variants, "minimal"));
+        assert!(is_effort_allowed("high"));
+        assert!(is_effort_allowed("max"));
+        assert!(!is_effort_allowed("minimal"));
     }
 
     #[test]

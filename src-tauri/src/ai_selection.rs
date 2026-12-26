@@ -168,10 +168,6 @@ impl ProviderSelection {
         }
     }
 
-    pub fn generative_retry_effort(&self) -> Option<&str> {
-        self.generative_effort()
-    }
-
     pub fn run_model_label(&self) -> String {
         if self.provider == PROVIDER_CASCADE {
             format!(
@@ -225,7 +221,7 @@ mod tests {
         assert_eq!(selection.generative_provider_id(), PROVIDER_OPENCODE);
         assert_eq!(selection.escalation_model, None);
         assert_eq!(selection.escalation_effort, None);
-        assert_eq!(selection.generative_retry_effort(), None);
+        assert_eq!(selection.generative_effort(), None);
         assert_eq!(selection.generative_model(), "");
         let chosen = ProviderSelection {
             provider: PROVIDER_CASCADE.to_owned(),
@@ -240,7 +236,7 @@ mod tests {
             "opencode/deepseek-v4.1-flash-free"
         );
         assert_eq!(chosen.generative_effort(), Some("low"));
-        assert_eq!(chosen.generative_retry_effort(), Some("low"));
+        assert_eq!(chosen.generative_effort(), Some("low"));
         assert_eq!(
             chosen.run_model_label(),
             "cascade/subq-snap-1.3+opencode/deepseek-v4.1-flash-free"

@@ -44,9 +44,6 @@ pulldown-cmark = { version = "0.13.6", default-features = false, features = ["ht
 [target.'cfg(windows)'.dependencies]
 tauri-plugin-updater = "2"
 
-[features]
-fuzzing = []
-
 [dev-dependencies]
 rusqlite = { version = "0.44", features = ["backup", "bundled", "trace"] }
 proptest = "1"

@@ -176,8 +176,6 @@ fn apply_approved_taxonomy_to_contact(
 pub(crate) fn approve_classification_review_conn(
     db: &mut Connection,
     review_id: &str,
-    _category: Option<String>,
-    _subcategory: Option<String>,
 ) -> Result<(), String> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -199,6 +197,12 @@ pub(crate) fn approve_classification_review_conn(
     let now = chrono::Utc::now().to_rfc3339();
     match approval {
         crate::taxonomy::CandidateApproval::Stale => {
+            tx.execute(
+                "UPDATE classification_reviews SET status='rejected',resolved_at=?1
+                 WHERE coalesce(taxonomy_change_candidate_id,id)=?2 AND status='pending'",
+                params![now, candidate_id],
+            )
+            .map_err(|error| error.to_string())?;
             tx.execute(
                 "UPDATE contacts SET needs_review=0
                  WHERE id IN (SELECT contact_id FROM taxonomy_change_candidate_contacts WHERE candidate_id=?1)",
@@ -293,12 +297,10 @@ pub(crate) fn approve_classification_review_conn(
 pub(crate) async fn approve_classification_review(
     app: tauri::AppHandle,
     review_id: String,
-    category: Option<String>,
-    subcategory: Option<String>,
 ) -> Result<(), String> {
     crate::database::blocking(move || {
         let mut db = open_db(&app)?;
-        approve_classification_review_conn(&mut db, &review_id, category, subcategory)
+        approve_classification_review_conn(&mut db, &review_id)
     })
     .await
 }
@@ -352,29 +354,32 @@ pub(crate) fn reject_classification_review_conn(
         params![now, candidate_id],
     )
     .map_err(|e| e.to_string())?;
-    let active_version_id: i64 = tx
-        .query_row(
-            "SELECT id FROM taxonomy_versions WHERE status='active'",
-            [],
-            |row| row.get(0),
+    let rejected_candidate = tx
+        .execute(
+            "UPDATE taxonomy_change_candidates SET status='rejected',decided_at=?1
+             WHERE id=?2 AND status='pending'",
+            params![now, candidate_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if rejected_candidate > 0 {
+        let active_version_id: i64 = tx
+            .query_row(
+                "SELECT id FROM taxonomy_versions WHERE status='active'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE contacts SET
+                needs_review=0,
+                taxonomy_version_id=?1,
+                classification_state='classified',
+                classification_state_reason='Gap tassonomico rifiutato: mantenuta la classificazione generica'
+             WHERE id IN (SELECT contact_id FROM taxonomy_change_candidate_contacts WHERE candidate_id=?2)",
+            params![active_version_id, candidate_id],
         )
         .map_err(|error| error.to_string())?;
-    tx.execute(
-        "UPDATE contacts SET
-            needs_review=0,
-            taxonomy_version_id=?1,
-            classification_state='classified',
-            classification_state_reason='Gap tassonomico rifiutato: mantenuta la classificazione generica'
-         WHERE id IN (SELECT contact_id FROM taxonomy_change_candidate_contacts WHERE candidate_id=?2)",
-        params![active_version_id, candidate_id],
-    )
-    .map_err(|error| error.to_string())?;
-    tx.execute(
-        "UPDATE taxonomy_change_candidates SET status='rejected',decided_at=?1
-         WHERE id=?2 AND status='pending'",
-        params![now, candidate_id],
-    )
-    .map_err(|error| error.to_string())?;
+    }
 
     tx.commit().map_err(|e| e.to_string())
 }

@@ -1,21 +1,17 @@
 #[cfg(test)]
-use crate::AiContactSuggestion;
+use crate::AiRollbackReport;
 #[cfg(test)]
 use crate::TAXONOMY;
 use crate::ai_batch::{BatchContactItem, call_provider_batch_unified};
-#[cfg(test)]
-use crate::ai_enrichment::{clean_ai_option, normalize_ai_field};
 use crate::ai_provider::{
     InferenceProvider, ProviderError, ProviderErrorKind, provider_limit_backoff,
 };
-#[cfg(test)]
-use crate::parsing::{PROVINCE_REGIONS, REGIONS};
 use crate::taxonomy::load_active_taxonomy;
 use crate::{
     APP_SESSION_ID, AiClassificationRequest, AiEnrichmentReport, AiFieldChange, AiFieldChangeList,
-    AiProgress, AiRollbackReport, AiRunStatus, ClassificationReview, ClassificationReviewList,
-    ContactRecord, TaxonomyCandidate, TaxonomyResult, claim_ai_run, has_table, load_ai_candidate,
-    new_contact_id, open_db, renew_ai_lease, simple_hash,
+    AiProgress, AiRunStatus, ClassificationReview, ClassificationReviewList, ContactRecord,
+    TaxonomyCandidate, TaxonomyResult, claim_ai_run, has_table, load_ai_candidate, new_contact_id,
+    open_db, renew_ai_lease, simple_hash,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{sync::Arc, time::Duration};
@@ -394,7 +390,7 @@ mod taxonomy_result_tests {
                 |row| row.get(0),
             )
             .unwrap();
-        super::approve_classification_review_conn(&mut db, &review_id, None, None).unwrap();
+        super::approve_classification_review_conn(&mut db, &review_id).unwrap();
         let active: String = db
             .query_row(
                 "SELECT semantic_version FROM taxonomy_versions WHERE status='active'",
@@ -578,27 +574,16 @@ mod taxonomy_result_tests {
 
     #[test]
     fn classification_hash_is_shared_across_fill_and_audit_runs() {
-        let contact = sample_contact("c1", "test@example.com", "Associazioni");
         let input = r#"[{"source_id":"S1","source_path":"Associazioni/test.xlsx","fields":{"Nome":"Pro Loco"}}]"#;
-        let fill_hash =
-            classification_hash(&contact, "qwen2.5:7b", false, 4096, "fill", "1.0", input);
-        let audit_hash =
-            classification_hash(&contact, "qwen2.5:7b", false, 4096, "audit", "1.0", input);
+        let fill_hash = classification_hash("fill", "1.0", input);
+        let audit_hash = classification_hash("audit", "1.0", input);
         assert_eq!(
             fill_hash, audit_hash,
             "Fill and Audit must produce identical classification hashes on the same input"
         );
         assert!(fill_hash.starts_with("ai:"));
 
-        let geo_hash = classification_hash(
-            &contact,
-            "qwen2.5:7b",
-            false,
-            4096,
-            "geography",
-            "1.0",
-            input,
-        );
+        let geo_hash = classification_hash("geography", "1.0", input);
         assert_ne!(
             fill_hash, geo_hash,
             "Geography must have its own policy hash"
