@@ -73,13 +73,13 @@
     "jsdom": "^31.3.0",
     "oxc-transform-react": "0.164.0",
     "oxfmt": "0.83.0",
-    "playwright": "1.66.0",
+    "playwright": "1.66.1",
     "tailwindcss": "^4.3.5",
     "tla": "0.0.22",
     "tw-animate-css": "^1.5.0",
-    "typescript": "~7.0.2",
+    "typescript": "~7.1.2",
     "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4000",
-    "vite-plus": "1.11.0",
+    "vite-plus": "1.11.1",
     "vitest-browser-react": "2.3.0"
   },
   "overrides": {
