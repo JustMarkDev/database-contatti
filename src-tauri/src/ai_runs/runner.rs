@@ -494,6 +494,16 @@ async fn process_ai_run_provider_batched(
                                     &unified.geography,
                                     run_id,
                                 )?;
+                                if geo_outcome == "updated" {
+                                    refresh_classification_hash_after_geography(
+                                        &tx,
+                                        &item.contact,
+                                        model,
+                                        request,
+                                        &item.catalog_version,
+                                        run_id,
+                                    )?;
+                                }
                                 let overall_outcome =
                                     if tax_outcome == "updated" || geo_outcome == "updated" {
                                         "updated"
@@ -986,6 +996,16 @@ async fn process_ai_run_provider_batched(
                                     &unified.geography,
                                     run_id,
                                 )?;
+                                if geo_outcome == "updated" {
+                                    refresh_classification_hash_after_geography(
+                                        &tx,
+                                        &item.contact,
+                                        model,
+                                        request,
+                                        &item.catalog_version,
+                                        run_id,
+                                    )?;
+                                }
                                 let overall_outcome =
                                     if tax_outcome == "updated" || geo_outcome == "updated" {
                                         "updated"

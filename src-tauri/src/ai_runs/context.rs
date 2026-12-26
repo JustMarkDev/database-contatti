@@ -342,23 +342,27 @@ pub fn classification_source_context(db: &Connection, contact_id: &str) -> Resul
     let mut records = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    let canonical_query = db.query_row(
-        "SELECT email, denomination, address, postal_code, comune, provincia, regione, origin_url, is_pec FROM contacts WHERE id = ?1",
-        params![contact_id],
-        |r| Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            r.get::<_, Option<String>>(7)?,
-            r.get::<_, Option<i64>>(8)?.unwrap_or(0),
-        )),
-    );
+    let canonical_query = db
+        .query_row(
+            "SELECT email, denomination, address, postal_code, comune, provincia, regione, source_url, is_pec FROM contacts WHERE id = ?1",
+            params![contact_id],
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+            )),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
 
-    if let Ok((email, denom, addr, cap, comune, prov, reg, origin_url, is_pec)) = canonical_query {
+    if let Some((email, denom, addr, cap, comune, prov, reg, source_url, is_pec)) = canonical_query
+    {
         let mut canon_fields = serde_json::Map::new();
         if !email.trim().is_empty() {
             let email_key = if is_pec == 1 { "PEC" } else { "Email" };
@@ -403,7 +407,7 @@ pub fn classification_source_context(db: &Connection, contact_id: &str) -> Resul
                 serde_json::Value::String(normalize_field_value("Regione", &reg)),
             );
         }
-        if let Some(url) = origin_url.as_ref().filter(|s| !s.trim().is_empty()) {
+        if let Some(url) = source_url.as_ref().filter(|s| !s.trim().is_empty()) {
             canon_fields.insert(
                 "Sito Web".to_string(),
                 serde_json::Value::String(url.trim().to_string()),
@@ -416,7 +420,7 @@ pub fn classification_source_context(db: &Connection, contact_id: &str) -> Resul
                 "source_id": "canonical_record",
                 "source_path": "Database/canonical_contact",
                 "fields": canon_fields,
-                "source_url": origin_url.filter(|v| !v.trim().is_empty()),
+                "source_url": source_url.filter(|v| !v.trim().is_empty()),
             }));
         }
     }
@@ -480,6 +484,26 @@ pub fn classification_source_context(db: &Connection, contact_id: &str) -> Resul
         }
     }
     serde_json::to_string(&records).map_err(|e| e.to_string())
+}
+
+pub(crate) fn classification_input_hash(
+    db: &Connection,
+    contact: &ContactRecord,
+    model: &str,
+    request: &AiClassificationRequest,
+    catalog_version: &str,
+) -> Result<String, String> {
+    let source_context = classification_source_context(db, &contact.id)?;
+    let context_size = adaptive_context_size(request.context_size, &source_context);
+    Ok(classification_hash(
+        contact,
+        model,
+        request.thinking,
+        context_size,
+        &request.mode,
+        catalog_version,
+        &source_context,
+    ))
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
