@@ -4,7 +4,6 @@ import Prism from "prismjs";
 import "prismjs/components/prism-markup";
 import { formatEmailHtml } from "../api/email";
 import { Button } from "./ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 
 const Editor =
   (EditorModule as unknown as { default?: typeof EditorModule }).default ?? EditorModule;
@@ -20,6 +19,7 @@ export function EmailHtmlEditor({
 }) {
   const [value, setValue] = useState(html);
   const [formatting, setFormatting] = useState(false);
+  const [failed, setFailed] = useState(false);
   const change = useRef(onChange);
   change.current = onChange;
   const initial = useRef(html);
@@ -55,6 +55,7 @@ export function EmailHtmlEditor({
   async function formatNow() {
     const snapshot = latest.current;
     setFormatting(true);
+    setFailed(false);
     try {
       const formatted = await formatEmailHtml(snapshot);
       if (formatted !== snapshot && latest.current === snapshot) {
@@ -63,7 +64,7 @@ export function EmailHtmlEditor({
         change.current(formatted);
       }
     } catch {
-      return;
+      setFailed(true);
     } finally {
       setFormatting(false);
     }
@@ -72,22 +73,12 @@ export function EmailHtmlEditor({
   return (
     <div className="email-code-view">
       <div className="email-code-head">
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={formatting}
-                onClick={() => void formatNow()}
-              >
-                {formatting ? "Formatto…" : "Formatta"}
-              </Button>
-            }
-          />
-          <TooltipContent>Formatta con oxfmt</TooltipContent>
-        </Tooltip>
-        <span className="settings-note">HTML</span>
+        <Button variant="outline" size="sm" disabled={formatting} onClick={() => void formatNow()}>
+          {formatting ? "Formatto…" : "Formatta"}
+        </Button>
+        <span className="settings-note">
+          {failed ? "HTML non valido: non riesco a formattarlo." : "HTML"}
+        </span>
       </div>
       <div className="email-code-editor">
         <Editor

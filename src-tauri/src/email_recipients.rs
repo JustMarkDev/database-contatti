@@ -64,6 +64,10 @@ fn recent() -> String {
     )
 }
 
+fn allowed(include_pec: bool) -> &'static str {
+    if include_pec { "1=1" } else { "items.is_pec=0" }
+}
+
 fn count(db: &Connection, list: &RecipientList, condition: &str) -> Result<usize, String> {
     db.query_row(
         &format!(
@@ -79,6 +83,7 @@ fn count(db: &Connection, list: &RecipientList, condition: &str) -> Result<usize
 pub(crate) fn recipient_counts(
     db: &Connection,
     list: &RecipientList,
+    include_pec: bool,
 ) -> Result<RecipientCounts, String> {
     ensure_tables(db)?;
     crate::email_campaigns::ensure_send_log(db)?;
@@ -98,7 +103,11 @@ pub(crate) fn recipient_counts(
         recent: count(
             db,
             list,
-            &format!("items.is_pec=0 AND NOT {BLOCKED} AND {}", recent()),
+            &format!(
+                "{} AND NOT {BLOCKED} AND {}",
+                allowed(include_pec),
+                recent()
+            ),
         )?,
         in_database,
     })
@@ -127,6 +136,7 @@ fn ensure_known(db: &Connection, list: &RecipientList) -> Result<(), String> {
 pub(crate) fn recipient_emails(
     db: &Connection,
     list: &RecipientList,
+    include_pec: bool,
 ) -> Result<Vec<String>, String> {
     ensure_known(db, list)?;
     crate::email_campaigns::ensure_send_log(db)?;
@@ -139,8 +149,9 @@ pub(crate) fn recipient_emails(
     let mut statement = db
         .prepare(&format!(
             "SELECT items.email FROM email_recipient_list_items AS items \
-             WHERE items.list_id=?1 AND items.is_pec=0 AND NOT {BLOCKED}{skip} \
-             ORDER BY {recent}, items.position"
+             WHERE items.list_id=?1 AND {} AND NOT {BLOCKED}{skip} \
+             ORDER BY {recent}, items.position",
+            allowed(include_pec)
         ))
         .map_err(|error| error.to_string())?;
     statement
@@ -362,11 +373,11 @@ mod tests {
         let list = load_recipients(&mut db, &[csv.clone(), txt], None).unwrap();
         assert_eq!(list.name, "2 file");
         assert_eq!(
-            recipient_emails(&db, &list).unwrap(),
+            recipient_emails(&db, &list, false).unwrap(),
             vec!["anna@nuovo.it", "bruno@nuovo.it", "carla@nuovo.it"]
         );
         assert_eq!(
-            recipient_counts(&db, &list).unwrap(),
+            recipient_counts(&db, &list, false).unwrap(),
             RecipientCounts {
                 uploaded: 5,
                 blacklisted: 1,
@@ -374,6 +385,11 @@ mod tests {
                 recent: 0,
                 in_database: 0,
             }
+        );
+        assert!(
+            recipient_emails(&db, &list, true)
+                .unwrap()
+                .contains(&"ente@pec.it".to_owned())
         );
         let contacts: i64 = db
             .query_row("SELECT COUNT(*) FROM contacts", [], |row| row.get(0))
@@ -383,7 +399,7 @@ mod tests {
         crate::email_campaigns::record_attached(&db, "c1", &["anna@nuovo.it".to_owned()]).unwrap();
         crate::email_campaigns::mark_launched(&db, "c1").unwrap();
         assert_eq!(
-            recipient_emails(&db, &list).unwrap(),
+            recipient_emails(&db, &list, false).unwrap(),
             vec!["bruno@nuovo.it", "carla@nuovo.it"]
         );
         let everyone = RecipientList {
@@ -391,10 +407,10 @@ mod tests {
             ..list
         };
         assert_eq!(
-            recipient_emails(&db, &everyone).unwrap(),
+            recipient_emails(&db, &everyone, false).unwrap(),
             vec!["bruno@nuovo.it", "carla@nuovo.it", "anna@nuovo.it"]
         );
-        assert_eq!(recipient_counts(&db, &everyone).unwrap().recent, 1);
+        assert_eq!(recipient_counts(&db, &everyone, false).unwrap().recent, 1);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -414,10 +430,10 @@ mod tests {
         assert_eq!(both.name, "uno.txt + due.txt");
         assert!(!both.skip_recent);
         assert_eq!(
-            recipient_emails(&db, &both).unwrap(),
+            recipient_emails(&db, &both, false).unwrap(),
             vec!["anna@nuovo.it", "bruno@nuovo.it", "carla@nuovo.it"]
         );
-        assert_eq!(recipient_emails(&db, &base).unwrap().len(), 2);
+        assert_eq!(recipient_emails(&db, &base, false).unwrap().len(), 2);
         assert!(load_recipients(&mut db, &[second], Some(&both)).is_err());
         std::fs::remove_dir_all(folder).unwrap();
     }
@@ -438,7 +454,7 @@ mod tests {
             skip_recent: true,
         };
         assert!(
-            recipient_emails(&db, &missing)
+            recipient_emails(&db, &missing, false)
                 .unwrap_err()
                 .contains("vecchio.csv")
         );

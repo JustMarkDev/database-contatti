@@ -1,4 +1,4 @@
-use crate::ai_provider::{InferenceProvider, InferenceRequest, ProviderError};
+use crate::ai_provider::{InferenceProvider, InferenceRequest, ProviderError, ProviderErrorKind};
 use futures::future::BoxFuture;
 use serde::Serialize;
 use serde_json::Value;
@@ -284,6 +284,88 @@ pub(crate) struct OpenCodeProvider {
     effort: Option<String>,
     timeout: Duration,
     last_usage: Arc<Mutex<Option<Value>>>,
+    warm: bool,
+}
+
+struct WarmServer {
+    child: std::process::Child,
+    url: String,
+    password: String,
+    launch: (PathBuf, String),
+}
+
+static WARM_SERVER: Mutex<Option<WarmServer>> = Mutex::new(None);
+const SERVER_START: Duration = Duration::from_secs(30);
+
+fn warm_server(binary: &PathBuf, config: &str) -> Option<(String, String)> {
+    let mut slot = WARM_SERVER.lock().ok()?;
+    let launch = (binary.clone(), config.to_owned());
+    if let Some(server) = slot.as_mut()
+        && server.launch == launch
+        && matches!(server.child.try_wait(), Ok(None))
+    {
+        return Some((server.url.clone(), server.password.clone()));
+    }
+    if let Some(server) = slot.take() {
+        close_server(server);
+    }
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    let mut child = opencode_command(binary)
+        .args(["serve", "--stdio", "--port", "0"])
+        .env("OPENCODE_CONFIG_CONTENT", config)
+        .env("OPENCODE_SERVER_PASSWORD", &password)
+        .env("OPENCODE_PASSWORD", &password)
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (url_tx, url_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(url) = server_url(&line) {
+                let _ = url_tx.send(url);
+            }
+        }
+    });
+    let Ok(url) = url_rx.recv_timeout(SERVER_START) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    *slot = Some(WarmServer {
+        child,
+        url: url.clone(),
+        password: password.clone(),
+        launch,
+    });
+    Some((url, password))
+}
+
+fn server_url(line: &str) -> Option<String> {
+    serde_json::from_str::<Value>(line).ok()?["url"]
+        .as_str()
+        .filter(|url| url.starts_with("http://127.0.0.1:"))
+        .map(str::to_owned)
+}
+
+fn close_server(mut server: WarmServer) {
+    drop(server.child.stdin.take());
+    close_in_background(server.child);
+}
+
+fn stop_warm_server() {
+    if let Some(server) = WARM_SERVER.lock().ok().and_then(|mut slot| slot.take()) {
+        close_server(server);
+    }
+}
+
+pub(crate) fn warm_up() {
+    if let Some(binary) = binary_path() {
+        let _ = warm_server(&binary, &sandbox_config(&user_mcp_servers()));
+    }
 }
 
 const SANDBOX_AGENT: &str = "lead-extract";
@@ -490,16 +572,32 @@ impl OpenCodeProvider {
             effort: effort.map(str::to_owned),
             timeout,
             last_usage: Arc::new(Mutex::new(None)),
+            warm: false,
         })
+    }
+
+    pub(crate) fn warm(mut self) -> Self {
+        self.warm = true;
+        self
     }
 
     fn complete_blocking(&self, request: InferenceRequest) -> Result<String, ProviderError> {
         let message = format!("{}\n\n{}", request.system_prompt, request.user_prompt);
         let model_arg = model_run_arg(&self.model, self.effort.as_deref());
+        let config = sandbox_config(&user_mcp_servers());
+        let server = self
+            .warm
+            .then(|| warm_server(&self.binary, &config))
+            .flatten();
         let mut command = opencode_command(&self.binary);
+        command.arg("run");
+        match &server {
+            Some((url, password)) => command
+                .args(["--server", url])
+                .env("OPENCODE_PASSWORD", password),
+            None => command.arg("--standalone"),
+        };
         command.args([
-            "run",
-            "--standalone",
             "-m",
             &model_arg,
             "--format",
@@ -509,10 +607,7 @@ impl OpenCodeProvider {
         ]);
         command
             .args(["--agent", SANDBOX_AGENT])
-            .env(
-                "OPENCODE_CONFIG_CONTENT",
-                sandbox_config(&user_mcp_servers()),
-            )
+            .env("OPENCODE_CONFIG_CONTENT", &config)
             .current_dir(std::env::temp_dir());
         command
             .stdin(Stdio::piped())
@@ -730,6 +825,7 @@ impl InferenceProvider for OpenCodeProvider {
         let effort = self.effort.clone();
         let timeout = self.timeout;
         let last_usage = self.last_usage.clone();
+        let warm = self.warm;
         Box::pin(async move {
             tauri::async_runtime::spawn_blocking(move || {
                 OpenCodeProvider {
@@ -738,8 +834,14 @@ impl InferenceProvider for OpenCodeProvider {
                     effort,
                     timeout,
                     last_usage,
+                    warm,
                 }
                 .complete_blocking(request)
+                .inspect_err(|error| {
+                    if warm && error.kind == ProviderErrorKind::Unavailable {
+                        stop_warm_server();
+                    }
+                })
             })
             .await
             .map_err(|error| {
@@ -972,6 +1074,7 @@ mod tests {
             effort: None,
             timeout: Duration::from_millis(300),
             last_usage: Arc::new(Mutex::new(None)),
+            warm: false,
         };
         let started = std::time::Instant::now();
         let error = provider

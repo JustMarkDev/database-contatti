@@ -36,6 +36,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "externalBin": ["binaries/oxfmt"],
     "resources": [
       "resources/gazetteer/*"
     ],

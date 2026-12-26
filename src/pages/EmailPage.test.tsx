@@ -434,16 +434,13 @@ describe("EmailPage", () => {
     expect(screen.getByText("−30")).toBeVisible();
   });
 
-  it("retouches the email for one reason of the score only", async () => {
+  it("retouches content and rendering with a single button", async () => {
     backend({ findings: [finding, { ...finding, title: "Link sospetto", fixable: false }] });
     render(<EmailPage active onContactsChanged={() => undefined} />);
     await prepare();
     await userEvent.hover(await screen.findByRole("button", { name: /Voto Nightmail/ }));
     await screen.findByText("Link sospetto");
-    expect(screen.queryByRole("button", { name: /Link sospetto/ })).not.toBeInTheDocument();
-    await userEvent.click(
-      screen.getByRole("button", { name: "Migliora con l'IA: Parole da spam" }),
-    );
+    await userEvent.click(screen.getByRole("button", { name: "Migliora contenuto e resa" }));
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(
         "revise_email_campaign",
@@ -455,19 +452,17 @@ describe("EmailPage", () => {
     expect(await screen.findByLabelText("Oggetto")).toHaveValue("Nuovo");
   });
 
-  it("offers the AI only for reasons that depend on the email", () => {
+  it("collects every fixable problem of the score", () => {
     const check: ContentCheck = {
       score: 89,
       grade: "B",
       categories: [
         { id: "content", label: "Contenuto", score: 80, weight: 25 },
-        { id: "reputation", label: "Reputazione", score: 40, weight: 10 },
         { id: "size", label: "Peso", score: 100, weight: 45 },
         { id: "rendering", label: "Resa", score: 80, weight: 20 },
       ],
       findings: [
         finding,
-        { ...finding, title: "In rodaggio", category: "reputation" },
         {
           ...finding,
           title: "Resa diversa",
@@ -478,12 +473,9 @@ describe("EmailPage", () => {
       ],
     };
     const rows = scoreReasons(check);
-    expect(rows.map((row) => row.id)).toEqual(["reputation", "content", "rendering"]);
-    expect(rows[0].problems).toEqual([]);
-    expect(rows[0].reasons).toEqual([{ title: "In rodaggio", problems: [] }]);
-    expect(rows[1].reasons).toEqual([{ title: finding.title, problems: [finding.hint] }]);
-    expect(rows[1].problems).toEqual([]);
-    expect(rows[2].problems).toEqual(["Radius"]);
+    expect(rows.map((row) => row.id)).toEqual(["content", "rendering"]);
+    expect(rows.flatMap((row) => row.problems)).toEqual([finding.hint, "Radius"]);
+    expect(rows[0].reasons).toEqual([finding.title]);
   });
 
   it("keeps a DOCX layout and sends it to an uploaded list", async () => {

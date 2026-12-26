@@ -19,6 +19,6 @@ describe("EmailHtmlEditor", () => {
   it("renders the editor when the module exposes a nested default", async () => {
     render(<EmailHtmlEditor html="<p>Ciao</p>" onChange={() => undefined} />);
     expect(await screen.findByText("<p>Ciao</p>")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Formatta" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Formatta" })).toBeVisible();
   });
 });
