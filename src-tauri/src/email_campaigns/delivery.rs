@@ -925,7 +925,7 @@ fn total_stats(results: &[LotResult]) -> Option<CampaignStats> {
         return None;
     }
     let sum = |pick: fn(&CampaignStats) -> i64| all.iter().map(|stats| pick(stats)).sum::<i64>();
-    let rate = |part: i64, whole: i64| (whole > 0).then(|| part as f64 / whole as f64);
+    let rate = |part: i64, whole: i64| (whole > 0).then_some(part as f64 / whole as f64);
     let (accepted, delivered) = (sum(|s| s.accepted), sum(|s| s.delivered));
     let (bounced, complained) = (sum(|s| s.bounced), sum(|s| s.complained));
     let (opened, clicked) = (sum(|s| s.opened), sum(|s| s.clicked));
