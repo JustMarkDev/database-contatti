@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+pub(crate) mod delivery;
+
 pub(crate) const KEY_SETTING: &str = "nightmail_api_key";
 const SENDER_SETTING: &str = "nightmail_sender";
 const DEFAULT_BASE_URL: &str = "https://nightmail.dev";
@@ -146,6 +148,7 @@ const DELIVERABLE_CONTACTS: &str = "contacts.is_exportable=1 AND \
     contacts.is_disposable=0 AND contacts.is_placeholder=0 AND contacts.is_typo_suspected=0";
 
 pub(crate) const RECENT_DAYS: i64 = 30;
+static PUSHED_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 pub(crate) fn ensure_send_log(db: &Connection) -> Result<(), String> {
     db.execute_batch(
@@ -2701,7 +2704,7 @@ pub(crate) struct CampaignPacingInfo {
     plan_days: Option<usize>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CampaignStats {
     accepted: i64,
@@ -4069,39 +4072,43 @@ pub(crate) async fn attach_email_audience(
     if state.sender.is_none() {
         return Err("Scegli il mittente in Invio Email › Impostazioni.".to_owned());
     }
-    sync_blacklist(&app, &nightmail).await?;
+    editable_campaign(&nightmail, &campaign_id).await?;
+    pull_suppressions(&app, &nightmail).await?;
     let sender = sender_status(&nightmail.get("/v1/sender-score").await?);
     if let Some(problem) = sending_blocked(&sender) {
         return Err(problem);
     }
     let handle = app.clone();
-    let (mut emails, database, personal) = crate::database::blocking(move || {
-        let db = open_db(&handle)?;
+    let id = campaign_id.clone();
+    let count = crate::database::blocking(move || {
+        let mut db = open_db(&handle)?;
         let (uploaded, database) = audience_sources(&db, &audience)?;
         let personal = personal_among(&db, &database)?;
-        Ok((uploaded, database, personal))
+        let recipients: Vec<(String, delivery::Kind)> = uploaded
+            .into_iter()
+            .map(|email| (email, delivery::Kind::Uploaded))
+            .chain(database.into_iter().map(|email| {
+                let kind = if personal.contains(&email) {
+                    delivery::Kind::Person
+                } else {
+                    delivery::Kind::Institution
+                };
+                (email, kind)
+            }))
+            .collect();
+        if recipients.is_empty() {
+            return Err("Nessun contatto corrisponde a questi filtri.".to_owned());
+        }
+        delivery::enqueue(&mut db, &id, &recipients)?;
+        Ok(recipients.len())
     })
     .await?;
-    let uploaded = emails.len();
-    emails.extend(database);
-    let (from_list, from_database) = emails.split_at(uploaded.min(emails.len()));
-    let (from_people, from_database): (Vec<String>, Vec<String>) = from_database
-        .iter()
-        .cloned()
-        .partition(|email| personal.contains(email));
-    let summary = attach_audience(
-        &nightmail,
-        &campaign_id,
-        &[
-            (from_list, UPLOAD_EVIDENCE),
-            (&from_database, CONSENT_EVIDENCE),
-            (&from_people, PERSONAL_EVIDENCE),
-        ],
-    )
-    .await?;
-    let handle = app.clone();
-    let id = campaign_id.clone();
-    crate::database::blocking(move || record_attached(&*open_db(&handle)?, &id, &emails)).await?;
+    let mut summary = campaign_with_audience(&nightmail, &campaign_id).await?;
+    summary.eligible = Some(count as i64);
+    summary.skipped = None;
+    summary.verdict = None;
+    summary.advice = None;
+    summary.plan_days = None;
     Ok(summary)
 }
 
@@ -4152,7 +4159,7 @@ pub(crate) fn mark_launched(db: &Connection, campaign_id: &str) -> Result<(), St
 }
 
 pub(crate) fn forget_attached(db: &Connection, campaign_id: &str) -> Result<(), String> {
-    ensure_send_log(db)?;
+    delivery::forget(db, campaign_id)?;
     db.execute(
         "DELETE FROM email_campaign_sends WHERE campaign_id=?1 AND launched_at IS NULL",
         params![campaign_id],
@@ -4486,32 +4493,6 @@ fn validate_per_day(per_day: i64) -> Result<i64, String> {
     Ok(per_day)
 }
 
-pub(crate) fn pacing_payload(pacing: &CampaignPacingChoice) -> Result<Value, String> {
-    let rate_share = validate_rate_share(pacing.rate_share)?;
-    match pacing.mode.as_str() {
-        "recommended" => Ok(json!({
-            "plan": "recommended",
-            "autoPause": true,
-            "rateShare": rate_share,
-        })),
-        "perDay" => {
-            let per_day = pacing
-                .per_day
-                .ok_or("Scegli quanti messaggi inviare al giorno.".to_owned())?;
-            Ok(json!({
-                "perDay": validate_per_day(per_day)?,
-                "autoPause": true,
-                "rateShare": rate_share,
-            }))
-        }
-        "full" => Ok(json!({
-            "autoPause": true,
-            "rateShare": rate_share,
-        })),
-        _ => Err("Ritmo di invio non riconosciuto.".to_owned()),
-    }
-}
-
 #[tauri::command]
 pub(crate) async fn launch_email_campaign(
     app: tauri::AppHandle,
@@ -4519,29 +4500,17 @@ pub(crate) async fn launch_email_campaign(
     pacing: Option<CampaignPacingChoice>,
 ) -> Result<CampaignSummary, String> {
     let (nightmail, _) = client(&app).await?;
-    let campaign = nightmail
-        .get(&format!("/v1/campaigns/{campaign_id}"))
+    let (campaign, _) = editable_campaign(&nightmail, &campaign_id).await?;
+    let pacing = pacing.unwrap_or(CampaignPacingChoice {
+        mode: "recommended".to_owned(),
+        per_day: None,
+        rate_share: None,
+    });
+    crate::database::blocking(move || delivery::start(&*open_db(&app)?, &campaign_id, &pacing))
         .await?;
-    let revision = campaign["revision"]
-        .as_i64()
-        .ok_or("Revisione della campagna mancante.")?;
-    let pacing = match pacing {
-        Some(pacing) => pacing_payload(&pacing)?,
-        None => json!({ "plan": "recommended", "autoPause": true }),
-    };
-    nightmail
-        .post(
-            &format!("/v1/campaigns/{campaign_id}/send"),
-            &json!({
-                "revision": revision,
-                "pacing": pacing,
-            }),
-        )
-        .await?;
-    let handle = app.clone();
-    let id = campaign_id.clone();
-    crate::database::blocking(move || mark_launched(&*open_db(&handle)?, &id)).await?;
-    campaign_with_audience(&nightmail, &campaign_id).await
+    let mut summary = campaign_summary(&campaign);
+    summary.state = "preparing".to_owned();
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -4567,6 +4536,15 @@ pub(crate) async fn set_email_campaign_pacing(
         return Err("Scegli un nuovo ritmo di invio.".to_owned());
     }
     let (nightmail, _) = client(&app).await?;
+    let handle = app.clone();
+    let id = campaign_id.clone();
+    let guided = crate::database::blocking(move || {
+        delivery::set_pace(&*open_db(&handle)?, &id, update.per_day, update.rate_share)
+    })
+    .await?;
+    if guided {
+        return campaign_with_audience(&nightmail, &campaign_id).await;
+    }
     nightmail
         .post(
             &format!("/v1/campaigns/{campaign_id}/pacing"),
@@ -4587,10 +4565,44 @@ pub(crate) async fn control_email_campaign(
         _ => return Err("Azione non valida.".to_owned()),
     };
     let (nightmail, _) = client(&app).await?;
-    nightmail
-        .post(&format!("/v1/campaigns/{campaign_id}/{action}"), &json!({}))
-        .await?;
+    if !delivery::control(&app, &nightmail, &campaign_id, &action).await? {
+        nightmail
+            .post(&format!("/v1/campaigns/{campaign_id}/{action}"), &json!({}))
+            .await?;
+    }
     campaign_with_audience(&nightmail, &campaign_id).await
+}
+
+async fn recent_campaigns(
+    nightmail: &Nightmail,
+    groups: &[delivery::Group],
+) -> Result<Vec<CampaignSummary>, String> {
+    let mut found: Vec<CampaignSummary> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..5 {
+        let mut path = format!("/v1/campaigns?limit={SYNC_PAGE_LIMIT}");
+        if let Some(cursor) = &cursor {
+            path.push_str(&format!("&cursor={}", urlencode(cursor)));
+        }
+        let page = nightmail.get(&path).await?;
+        found.extend(
+            page["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|campaign| campaign["archivedAt"].is_null())
+                .map(campaign_summary),
+        );
+        cursor = page["nextCursor"].as_str().map(str::to_owned);
+        let own = found
+            .iter()
+            .filter(|summary| !groups.iter().any(|group| group.owns(&summary.id)))
+            .count();
+        if cursor.is_none() || own >= 50 {
+            break;
+        }
+    }
+    Ok(found)
 }
 
 #[tauri::command]
@@ -4598,18 +4610,15 @@ pub(crate) async fn list_email_campaigns(
     app: tauri::AppHandle,
 ) -> Result<Vec<CampaignSummary>, String> {
     let (nightmail, _) = client(&app).await?;
-    let campaigns = nightmail.get("/v1/campaigns?limit=50").await?;
-    let mut summaries: Vec<CampaignSummary> = campaigns["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|campaign| campaign["archivedAt"].is_null())
-        .map(campaign_summary)
-        .collect();
+    let handle = app.clone();
+    let groups = crate::database::blocking(move || delivery::groups(&*open_db(&handle)?)).await?;
+    let mut summaries = recent_campaigns(&nightmail, &groups).await?;
     let stats = futures::future::join_all(
         summaries
             .iter()
-            .filter(|summary| summary.state != "draft")
+            .filter(|summary| {
+                summary.state != "draft" && delivery::needs_stats(&groups, &summary.id)
+            })
             .map(|summary| {
                 let path = format!("/v1/campaigns/{}/stats", summary.id);
                 let nightmail = nightmail.clone();
@@ -4623,7 +4632,14 @@ pub(crate) async fn list_email_campaigns(
             summary.stats = Some(campaign_stats(&value));
         }
     }
-    for summary in summaries.iter().filter(|s| s.state == "canceled") {
+    let (mut summaries, results) = delivery::merge(summaries, &groups);
+    let handle = app.clone();
+    crate::database::blocking(move || delivery::save_results(&*open_db(&handle)?, &results))
+        .await?;
+    for summary in summaries
+        .iter()
+        .filter(|s| s.state == "canceled" && !groups.iter().any(|group| group.owns(&s.id)))
+    {
         let _ = release_canceled(&app, &nightmail, summary).await;
     }
     let handle = app.clone();
@@ -4631,6 +4647,9 @@ pub(crate) async fn list_email_campaigns(
         crate::database::blocking(move || guarded_campaigns(&*open_db(&handle)?)).await?;
     let before = guarded.len();
     for summary in summaries.iter_mut() {
+        if groups.iter().any(|group| group.owns(&summary.id)) {
+            continue;
+        }
         let Some(reason) = summary.stats.as_ref().and_then(guard_reason) else {
             continue;
         };
@@ -4807,13 +4826,47 @@ pub(crate) async fn list_email_campaign_recipients(
     cursor: Option<String>,
 ) -> Result<CampaignRecipientPage, String> {
     let (nightmail, _) = client(&app).await?;
-    recipient_page(
-        &nightmail,
-        &campaign_id,
-        status.as_deref(),
-        cursor.as_deref(),
-    )
-    .await
+    let id = campaign_id.clone();
+    let mut campaigns =
+        crate::database::blocking(move || delivery::lot_ids(&*open_db(&app)?, &id)).await?;
+    if campaigns.is_empty() {
+        campaigns.push(campaign_id);
+    }
+    recipients_across(&nightmail, &campaigns, status.as_deref(), cursor.as_deref()).await
+}
+
+async fn recipients_across(
+    nightmail: &Nightmail,
+    campaigns: &[String],
+    status: Option<&str>,
+    cursor: Option<&str>,
+) -> Result<CampaignRecipientPage, String> {
+    let (mut index, mut inner) = match cursor.and_then(|cursor| cursor.split_once('|')) {
+        Some((index, inner)) => (
+            index.parse().unwrap_or(0),
+            Some(inner.to_owned()).filter(|inner| !inner.is_empty()),
+        ),
+        None => (0_usize, None),
+    };
+    loop {
+        let Some(campaign) = campaigns.get(index) else {
+            return Ok(CampaignRecipientPage {
+                recipients: Vec::new(),
+                next_cursor: None,
+            });
+        };
+        let mut page = recipient_page(nightmail, campaign, status, inner.as_deref()).await?;
+        page.next_cursor = match page.next_cursor {
+            Some(next) => Some(format!("{index}|{next}")),
+            None if index + 1 < campaigns.len() => Some(format!("{}|", index + 1)),
+            None => None,
+        };
+        if !page.recipients.is_empty() || page.next_cursor.is_none() {
+            return Ok(page);
+        }
+        index += 1;
+        inner = None;
+    }
 }
 
 pub(crate) const GUARD_MIN_ACCEPTED: i64 = 50;
@@ -4887,6 +4940,7 @@ pub(crate) struct SuppressionSync {
 pub(crate) fn record_suppressions(
     db: &mut Connection,
     emails: &[(String, String)],
+    source: &str,
 ) -> Result<usize, String> {
     let tx = db.transaction().map_err(|error| error.to_string())?;
     let now = chrono::Utc::now().to_rfc3339();
@@ -4902,11 +4956,11 @@ pub(crate) fn record_suppressions(
         added += tx
             .execute(
                 "INSERT OR IGNORE INTO blacklist(normalized_email,source_file,imported_at,note)
-                 VALUES (?1,'nightmail',?2,?3)",
-                params![key, now, reason],
+                 VALUES (?1,?4,?2,?3)",
+                params![key, now, reason, source],
             )
             .map_err(|error| error.to_string())?;
-        crate::blacklist::suppress_blacklisted_email(&tx, &key, "nightmail", &now)?;
+        crate::blacklist::suppress_blacklisted_email(&tx, &key, source, &now)?;
     }
     tx.commit().map_err(|error| error.to_string())?;
     Ok(added)
@@ -5027,9 +5081,12 @@ pub(crate) async fn sync_blacklist(
     app: &tauri::AppHandle,
     nightmail: &Nightmail,
 ) -> Result<SuppressionSync, String> {
-    let pushed = push_blacklist(app, nightmail).await?;
     let mut sync = pull_suppressions(app, nightmail).await?;
-    sync.pushed = pushed;
+    let now = chrono::Utc::now().timestamp();
+    if now - PUSHED_AT.load(std::sync::atomic::Ordering::Relaxed) > 60 * 60 {
+        sync.pushed = push_blacklist(app, nightmail).await?;
+        PUSHED_AT.store(now, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(sync)
 }
 
@@ -5058,7 +5115,7 @@ async fn pull_suppressions(
     let handle = app.clone();
     let added = crate::database::blocking(move || {
         let mut db = open_db(&handle)?;
-        record_suppressions(&mut db, &emails)
+        record_suppressions(&mut db, &emails, "nightmail")
     })
     .await?;
     Ok(SuppressionSync {
@@ -5642,8 +5699,8 @@ mod tests {
         assert!(!shown.contains("getContentGuide"), "{shown}");
     }
 
-    async fn paged_server(
-        answers: [&'static str; 2],
+    pub(super) async fn paged_server<const N: usize>(
+        answers: [&'static str; N],
     ) -> (Nightmail, tokio::task::JoinHandle<Vec<String>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6615,64 +6672,6 @@ mod tests {
     }
 
     #[test]
-    fn pacing_modes_build_valid_payloads() {
-        let recommended = CampaignPacingChoice {
-            mode: "recommended".to_owned(),
-            per_day: None,
-            rate_share: None,
-        };
-        let payload = pacing_payload(&recommended).expect("recommended");
-        assert_eq!(payload["plan"], "recommended");
-        assert_eq!(payload["autoPause"], true);
-        assert_eq!(payload["rateShare"], 0.5);
-
-        let per_day = CampaignPacingChoice {
-            mode: "perDay".to_owned(),
-            per_day: Some(500),
-            rate_share: Some(0.25),
-        };
-        let payload = pacing_payload(&per_day).expect("per day");
-        assert_eq!(payload["perDay"], 500);
-        assert_eq!(payload["rateShare"], 0.25);
-        assert!(payload.get("plan").is_none());
-
-        let full = CampaignPacingChoice {
-            mode: "full".to_owned(),
-            per_day: None,
-            rate_share: Some(1.0),
-        };
-        let payload = pacing_payload(&full).expect("full");
-        assert!(payload.get("plan").is_none());
-        assert!(payload.get("perDay").is_none());
-        assert_eq!(payload["rateShare"], 1.0);
-
-        assert!(
-            pacing_payload(&CampaignPacingChoice {
-                mode: "perDay".to_owned(),
-                per_day: Some(50),
-                rate_share: None,
-            })
-            .is_err()
-        );
-        assert!(
-            pacing_payload(&CampaignPacingChoice {
-                mode: "recommended".to_owned(),
-                per_day: None,
-                rate_share: Some(2.0),
-            })
-            .is_err()
-        );
-        assert!(
-            pacing_payload(&CampaignPacingChoice {
-                mode: "boh".to_owned(),
-                per_day: None,
-                rate_share: None,
-            })
-            .is_err()
-        );
-    }
-
-    #[test]
     fn campaign_summary_reads_active_pacing() {
         let summary = campaign_summary(&json!({
             "id": "cmp_1",
@@ -6816,7 +6815,7 @@ mod tests {
         assert_eq!(summary.pause_reason.as_deref(), Some("Troppi rimbalzi"));
     }
 
-    fn seeded_db() -> Connection {
+    pub(super) fn seeded_db() -> Connection {
         let db = crate::test_support::migrated_db();
         let rows = [
             (
@@ -7078,6 +7077,7 @@ mod tests {
                 ),
                 ("non valida".to_owned(), "x".to_owned()),
             ],
+            "nightmail",
         )
         .unwrap();
         assert_eq!(added, 1);
@@ -7088,7 +7088,12 @@ mod tests {
                 .contains(&"nord@x.it".to_owned())
         );
         assert_eq!(
-            record_suppressions(&mut db, &[("nord@x.it".to_owned(), "x".to_owned())]).unwrap(),
+            record_suppressions(
+                &mut db,
+                &[("nord@x.it".to_owned(), "x".to_owned())],
+                "nightmail"
+            )
+            .unwrap(),
             0
         );
         let blocked =

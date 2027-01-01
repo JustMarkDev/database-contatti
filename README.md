@@ -108,6 +108,11 @@ Il database resta sul computer, ma alcune funzioni inviano dati all'esterno:
 - **Cerca** invia a context.dev ricerche e indirizzi dei siti, mai il database. Il
   testo dei siti può arrivare a SubQ Snap e al modello OpenCode scelto.
 - **Email** usa l'IA per preparare il messaggio e Nightmail per inviarlo.
+- **Verifica caselle**: mentre l'app è aperta chiede ai server di posta se ogni
+  casella esiste, senza inviare nulla. Chi risulta inesistente in due controlli
+  a distanza di ore va in blacklist. Serve la porta 25 in uscita.
+- **Invio guidato**: le campagne partono a lotti, con pochi indirizzi dubbi per
+  lotto, e si fermano prima della soglia rimbalzi di Nightmail. Riprendono da sole.
 - La verifica dei domini fa richieste DNS.
 - Il controllo degli aggiornamenti contatta GitHub, senza dati dei contatti.
 

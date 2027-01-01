@@ -11,6 +11,7 @@ import type {
   ClientPreview,
   DraftReview,
   DraftState,
+  EmailCheckStatus,
   EmailContent,
   EmailDocument,
   EmailImage,
@@ -110,3 +111,6 @@ export const listCampaignRecipients = (
   invoke<CampaignRecipientPage>("list_email_campaign_recipients", { campaignId, status, cursor });
 export const syncEmailSuppressions = () =>
   invoke<{ checked: number; added: number; pushed: number }>("sync_email_suppressions");
+export const getEmailCheckStatus = () => invoke<EmailCheckStatus>("get_email_check_status");
+export const setEmailChecksPaused = (paused: boolean) =>
+  invoke<EmailCheckStatus>("set_email_checks_paused", { paused });

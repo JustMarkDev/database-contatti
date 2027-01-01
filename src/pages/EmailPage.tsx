@@ -31,6 +31,8 @@ import {
   warmEmailAi,
   setEmailCampaignPacing,
   syncEmailSuppressions,
+  getEmailCheckStatus,
+  setEmailChecksPaused,
   uploadEmailImage,
 } from "../api/email";
 import {
@@ -76,6 +78,7 @@ import type {
   CampaignPlan,
   CampaignSummary,
   DraftReview,
+  EmailCheckStatus,
   EmailContent,
   EmailDocument,
   EmailImage,
@@ -126,20 +129,6 @@ async function pickRecipients(base: RecipientList | null): Promise<RecipientList
 }
 
 const number = (value: number) => value.toLocaleString("it-IT");
-
-function durationLabel(hours: number | null) {
-  if (hours === null || !Number.isFinite(hours) || hours <= 0) return null;
-  if (hours < 1) {
-    const minutes = Math.max(1, Math.round(hours * 60));
-    return `≈ ${minutes} min`;
-  }
-  if (hours < 24) {
-    const value = Math.max(1, Math.ceil(hours));
-    return `≈ ${value} ${value === 1 ? "ora" : "ore"}`;
-  }
-  const days = Math.max(1, Math.ceil(hours / 24));
-  return `≈ ${days} ${days === 1 ? "giorno" : "giorni"}`;
-}
 
 function daysLabel(days: number | null) {
   if (days === null || !Number.isFinite(days) || days <= 0) return null;
@@ -324,6 +313,66 @@ function SenderStrip({ status }: { status: SenderStatus }) {
           </ul>
         </details>
       )}
+    </div>
+  );
+}
+
+const CHECK_STATES = {
+  running: "In corso",
+  paused: "In pausa",
+  blocked: "Rete bloccata",
+} as const;
+
+function MailboxChecks({ active }: { active: boolean }) {
+  const [status, setStatus] = useState<EmailCheckStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!active) return;
+    const refresh = () => {
+      getEmailCheckStatus().then(setStatus, () => undefined);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 15_000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  if (!status?.total) return null;
+  const finished = status.checked >= status.total;
+  const toggle = () => {
+    setBusy(true);
+    setEmailChecksPaused(status.state !== "paused")
+      .then(setStatus, (error) => toast.error(errorText(error)))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <div className="island-section email-strip-row">
+      <section
+        className="email-sender-strip"
+        aria-label="Verifica caselle"
+        data-tone={status.state === "running" ? "good" : "warn"}
+      >
+        <span className="email-sender-text">
+          <strong>Verifica caselle</strong>
+          <span>
+            {[
+              finished ? "Completata" : CHECK_STATES[status.state],
+              `${number(status.checked)}/${number(status.total)}`,
+              `${number(status.valid)} valide`,
+              `${number(status.missing)} inesistenti`,
+              `${number(status.uncertain)} dubbie`,
+            ].join(" · ")}
+          </span>
+        </span>
+        {!finished && (
+          <span className="email-sender-progress" aria-hidden>
+            <span style={{ width: `${(status.checked / status.total) * 100}%` }} />
+          </span>
+        )}
+        {!finished && (
+          <Button variant="ghost" size="sm" disabled={busy} onClick={toggle}>
+            {status.state === "paused" ? "Riprendi" : "Pausa"}
+          </Button>
+        )}
+      </section>
     </div>
   );
 }
@@ -1002,6 +1051,7 @@ type ResumeRequest = { id: string; nonce: number; copy: boolean };
 function Composer({
   setup,
   senderStatus,
+  campaignsKey,
   active,
   resume,
   onCampaignsChanged,
@@ -1011,6 +1061,7 @@ function Composer({
 }: {
   setup: EmailSetup;
   senderStatus: SenderStatus | null;
+  campaignsKey: string;
   active: boolean;
   resume: ResumeRequest | null;
   onResumed: () => void;
@@ -1084,7 +1135,7 @@ function Composer({
       );
     }, 150);
     return () => window.clearTimeout(timer);
-  }, [audience, active]);
+  }, [audience, active, campaignsKey]);
 
   const drafting = content !== null;
   useEffect(() => {
@@ -1444,7 +1495,6 @@ function Composer({
       try {
         target = await attachEmailAudience(nightmail.draftId, plan.audience);
         setReady(target);
-        if (target.verdict === "ramp_required") setPacingMode("recommended");
         onCampaignsChanged();
       } catch (error) {
         toast.error(errorText(error));
@@ -1457,52 +1507,35 @@ function Composer({
     const desiredShare = Number(speedShare);
     const rateShare = Number.isFinite(desiredShare) ? desiredShare : 0.5;
     const validPerDay = Number.isFinite(desiredPerDay) && desiredPerDay >= 100;
-    const rampRequired = target.verdict === "ramp_required" && pacingMode !== "recommended";
-    const effectiveMode = rampRequired ? "recommended" : pacingMode;
     const pacing: EmailPacing = {
-      mode: effectiveMode,
-      perDay: effectiveMode === "perDay" && validPerDay ? desiredPerDay : null,
+      mode: pacingMode,
+      perDay: pacingMode === "perDay" && validPerDay ? desiredPerDay : null,
       rateShare,
     };
     const pacingDays =
-      effectiveMode === "perDay" && validPerDay
+      pacingMode === "perDay" && validPerDay
         ? Math.max(1, Math.ceil((target.eligible ?? 0) / desiredPerDay))
         : null;
     const eligible = target.eligible ?? 0;
-    const hourly = senderStatus?.perHour ?? null;
-    const fullEstimate = durationLabel(
-      hourly && eligible > 0 ? eligible / (hourly * (rateShare / 0.5)) : null,
-    );
     const notes = [
-      target.skipped
-        ? `${number(target.skipped)} indirizzi saltati perché disiscritti o a rischio.`
+      "Prima verifica le caselle, poi invia a piccoli lotti e si ferma da solo se ci sono troppi rimbalzi.",
+      pacingMode === "perDay"
+        ? `Massimo ${number(pacing.perDay ?? 0)} al giorno (circa ${
+            pacingDays === 1 ? "1 giorno" : `${pacingDays} giorni`
+          }).`
         : "",
-      senderStatus?.warmingUp && eligible > senderStatus.needed - senderStatus.sent
-        ? "Mittente in rodaggio: dopo il voto l'invio prosegue da solo."
-        : "",
-      effectiveMode === "recommended"
-        ? target.planDays
-          ? `Spedizione graduale consigliata in ${target.planDays} giorni.`
-          : "Spedizione graduale consigliata: Nightmail divide l'invio in lotti giornalieri."
-        : effectiveMode === "perDay"
-          ? `Massimo ${number(pacing.perDay ?? 0)} messaggi al giorno (circa ${
-              pacingDays === 1 ? "1 giorno" : `${pacingDays} giorni`
-            }).`
-          : `Nessun limite giornaliero: ${fullEstimate ?? "più veloce possibile"}.`,
-      rateShare < 0.5 ? "Velocità ridotta per non fare raffiche." : "",
+      "Tieni aperta l'app.",
     ].filter(Boolean);
     const ok = await confirmDialog({
       title: `Inviare a ${number(eligible)} contatti?`,
-      description: notes.join(" ") || "Puoi mettere in pausa quando vuoi.",
+      description: notes.join(" "),
       actionLabel: "Invia",
     });
     if (!ok) return;
     setBusy("launch");
     try {
       await launchEmailCampaign(target.id, pacing);
-      toast.success(
-        rampRequired ? "Invio avviato con il ritmo graduale consigliato" : "Invio avviato",
-      );
+      toast.success("Invio avviato");
       nightmail.adopt(null);
       clear();
       onCampaignsChanged();
@@ -1588,20 +1621,11 @@ function Composer({
   const speedFactor = effectiveShare / 0.5;
   const hourlyRate = senderStatus?.perHour ?? null;
   const hourlyThroughput = hourlyRate ? hourlyRate * speedFactor : null;
-  const fullEstimate =
-    total > 0 && hourlyThroughput ? durationLabel(total / hourlyThroughput) : null;
   const gradualLimit = senderStatus?.dailyLimit ?? null;
   const gradualDays =
-    ready?.planDays ??
-    (gradualLimit && total > 0 ? Math.max(1, Math.ceil(total / gradualLimit)) : null);
+    gradualLimit && total > 0 ? Math.max(1, Math.ceil(total / gradualLimit)) : null;
   const gradualEstimate = daysLabel(gradualDays);
-  const rampRequired = ready?.verdict === "ramp_required";
-  const pacingBlock =
-    rampRequired && pacingMode !== "recommended"
-      ? "Richiesto il ritmo graduale."
-      : pacingMode === "perDay" && !validPerDay
-        ? "Minimo 100 al giorno."
-        : null;
+  const pacingBlock = pacingMode === "perDay" && !validPerDay ? "Minimo 100 al giorno." : null;
   const sendBlock = !setup.ready
     ? (setup.problem ?? "Scegli il mittente.")
     : completing
@@ -2024,13 +2048,13 @@ function Composer({
                   onClick={() => setPacingMode("recommended")}
                 >
                   <span className="email-pacing-option-head">
-                    <strong>Graduale</strong>
+                    <strong>Automatico</strong>
                     <span className="email-pacing-tag" data-tone="recommended">
                       Consigliato
                     </span>
                   </span>
                   <span className="email-pacing-option-detail">
-                    {gradualLimit ? `${number(gradualLimit)} email al giorno` : "Lotti giornalieri"}
+                    {gradualLimit ? `${number(gradualLimit)} email al giorno` : "Piccoli lotti"}
                   </span>
                   {gradualEstimate && (
                     <span className="email-pacing-option-detail text-faint">{gradualEstimate}</span>
@@ -2041,33 +2065,13 @@ function Composer({
                   role="radio"
                   aria-checked={pacingMode === "perDay"}
                   className="email-pacing-option"
-                  disabled={rampRequired || working || locked}
+                  disabled={working || locked}
                   onClick={() => setPacingMode("perDay")}
                 >
                   <span className="email-pacing-option-head">
                     <strong>Personalizzato</strong>
                   </span>
                   <span className="email-pacing-option-detail">Scegli tu quanti al giorno</span>
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={pacingMode === "full"}
-                  className="email-pacing-option"
-                  data-tone="danger"
-                  disabled={rampRequired || working || locked}
-                  onClick={() => setPacingMode("full")}
-                >
-                  <span className="email-pacing-option-head">
-                    <strong>Senza limiti</strong>
-                    <span className="email-pacing-tag" data-tone="danger">
-                      Sconsigliato
-                    </span>
-                  </span>
-                  <span className="email-pacing-option-detail">Nessun tetto giornaliero</span>
-                  {fullEstimate && (
-                    <span className="email-pacing-option-detail text-faint">{fullEstimate}</span>
-                  )}
                 </button>
               </div>
               {pacingMode === "perDay" && (
@@ -2112,7 +2116,6 @@ function Composer({
                   </span>
                 )}
               </div>
-              {rampRequired && <p className="settings-note">Richiesto da Nightmail.</p>}
             </section>
           </div>
         )}
@@ -2594,6 +2597,7 @@ export function EmailPage({
           <SenderStrip status={senderStatus} />
         </div>
       )}
+      <MailboxChecks active={active} />
       {setup && !hasSender && (
         <Card className="island-section">
           <CardContent className="email-setup">
@@ -2608,6 +2612,7 @@ export function EmailPage({
         <Composer
           setup={setup}
           senderStatus={senderStatus}
+          campaignsKey={campaigns.map(({ id, state }) => `${id}:${state}`).join()}
           active={active}
           resume={resume}
           onCampaignsChanged={refreshCampaigns}

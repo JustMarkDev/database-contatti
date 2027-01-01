@@ -632,8 +632,17 @@ export type CampaignPacingInfo = {
   planDays: number | null;
 };
 
+export type EmailCheckStatus = {
+  total: number;
+  checked: number;
+  valid: number;
+  missing: number;
+  uncertain: number;
+  state: "running" | "paused" | "blocked";
+};
+
 export type EmailPacing = {
-  mode: "recommended" | "perDay" | "full";
+  mode: "recommended" | "perDay";
   perDay: number | null;
   rateShare: number;
 };

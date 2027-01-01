@@ -1147,7 +1147,7 @@ mod tests {
             .iter()
             .map(|email| ((*email).to_owned(), "Disiscritto".to_owned()))
             .collect::<Vec<_>>();
-        crate::email_campaigns::record_suppressions(db, &emails).expect("sync")
+        crate::email_campaigns::record_suppressions(db, &emails, "nightmail").expect("sync")
     }
 
     fn sync_without_skip(db: &Connection) {

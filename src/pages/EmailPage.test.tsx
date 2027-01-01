@@ -624,12 +624,12 @@ describe("EmailPage", () => {
     );
   });
 
-  it("shows gradual, custom and unlimited pacing with estimates", async () => {
+  it("shows automatic and custom pacing with estimates", async () => {
     backend();
     render(<EmailPage active onContactsChanged={() => undefined} />);
     await prepare();
     await userEvent.click(await screen.findByRole("tab", { name: /Invia/ }));
-    const gradual = screen.getByRole("radio", { name: /Graduale/ });
+    const gradual = screen.getByRole("radio", { name: /Automatico/ });
     expect(gradual).toHaveAttribute("aria-checked", "true");
     expect(screen.getByText("100 email al giorno")).toBeVisible();
     expect(await screen.findByText("≈ 2 giorni")).toBeVisible();
@@ -643,12 +643,9 @@ describe("EmailPage", () => {
     await userEvent.clear(cap);
     await userEvent.type(cap, "500");
     expect(await screen.findByText("≈ 1 giorno")).toBeVisible();
-    const unlimited = screen.getByRole("radio", { name: /Senza limiti/ });
-    expect(unlimited).toHaveTextContent("Sconsigliato");
-    expect(screen.getByText("≈ 2 ore")).toBeVisible();
+    expect(screen.queryByRole("radio", { name: /Senza limiti/ })).not.toBeInTheDocument();
     await userEvent.click(within(speed).getByRole("radio", { name: "Molto lenta" }));
-    expect(await screen.findByText("≈ 6 ore")).toBeVisible();
-    expect(screen.getByText("≈ 20 email all'ora")).toBeVisible();
+    expect(await screen.findByText("≈ 20 email all'ora")).toBeVisible();
   });
 
   it("puts Prova next to Invia and keeps Indietro on its own", async () => {
@@ -801,6 +798,23 @@ describe("EmailPage", () => {
     expect(screen.getByText(/Rimandate 1/)).toBeVisible();
     expect(screen.getByText(/Rifiutate 1/)).toBeVisible();
     expect(screen.getByText(/Bloccate 1/)).toBeVisible();
+  });
+
+  it("shows the mailbox checks and pauses them", async () => {
+    backend();
+    const original = invoke.getMockImplementation();
+    const status = { total: 20000, checked: 12000, valid: 9000, missing: 1000, uncertain: 2000 };
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "get_email_check_status") return { ...status, state: "running" };
+      if (command === "set_email_checks_paused") return { ...status, state: "paused" };
+      return original?.(command, args);
+    });
+    render(<EmailPage active onContactsChanged={() => undefined} />);
+    const strip = await screen.findByRole("region", { name: "Verifica caselle" });
+    expect(strip).toHaveTextContent("In corso · 12.000/20.000 · 9000 valide · 1000 inesistenti");
+    await userEvent.click(within(strip).getByRole("button", { name: "Pausa" }));
+    expect(invoke).toHaveBeenCalledWith("set_email_checks_paused", { paused: true });
+    expect(await within(strip).findByRole("button", { name: "Riprendi" })).toBeVisible();
   });
 
   it("opens a past campaign and duplicates it with its recipients", async () => {

@@ -776,6 +776,7 @@ mod email_campaigns;
 mod email_documents;
 mod email_photos;
 mod email_recipients;
+mod email_verify;
 pub mod gazetteer;
 pub mod imports;
 mod lead_ai;
@@ -842,6 +843,10 @@ pub fn run() {
             updater::start(app.handle().clone());
             agent_tasks::start(app.handle().clone());
             tauri::async_runtime::spawn(email_campaigns::watch_campaigns(app.handle().clone()));
+            tauri::async_runtime::spawn(email_campaigns::delivery::watch_deliveries(
+                app.handle().clone(),
+            ));
+            tauri::async_runtime::spawn(email_verify::watch_mailboxes(app.handle().clone()));
             let handle = app.handle().clone();
             std::thread::spawn(move || match open_db(&handle) {
                 Ok(db) => {
@@ -941,6 +946,8 @@ pub fn run() {
             email_campaigns::get_email_campaign_details,
             email_campaigns::list_email_campaign_recipients,
             email_campaigns::sync_email_suppressions,
+            email_verify::get_email_check_status,
+            email_verify::set_email_checks_paused,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
