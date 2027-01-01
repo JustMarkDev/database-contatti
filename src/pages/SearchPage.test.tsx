@@ -119,6 +119,7 @@ function defaultInvoke(command: string): Promise<unknown> {
         category: "Associazioni",
         subcategory: "CAI",
         regione: "Lombardia",
+        source_ids: ["dir-web", "dir-archive"],
         web_query: "CAI Lombardia",
       });
     case "discover_by_search":
@@ -354,9 +355,16 @@ describe("SearchPage", () => {
     expect(screen.getByText(/4 erano già in libreria o negli esclusi/)).toBeInTheDocument();
   });
 
-  it("looks for new sites on the web and leaves the imported lists alone", async () => {
+  it("reads the web sources, skips the open-data archives, then looks for new sites", async () => {
+    const source = { ...catalog[0], data_url: undefined };
     invoke.mockImplementation((command: string) => {
-      if (command === "explore_seeds") {
+      if (command === "list_lead_directories") {
+        return Promise.resolve([
+          { ...source, id: "dir-web" },
+          { ...source, id: "dir-archive", data_url: "https://dati.test/lista.csv" },
+        ]);
+      }
+      if (command === "explore_seeds" || command === "explore_directory") {
         return Promise.resolve({ ...run, lead_count: 5, new_count: 0 });
       }
       return defaultInvoke(command);
@@ -367,7 +375,9 @@ describe("SearchPage", () => {
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("discover_by_search", expect.anything()),
     );
-    expect(invoke).not.toHaveBeenCalledWith("explore_directory", expect.anything());
+    const read = invoke.mock.calls.filter(([command]) => command === "explore_directory");
+    expect(read).toHaveLength(1);
+    expect(read[0][1]).toEqual({ request: expect.objectContaining({ sourceId: "dir-web" }) });
   });
 
   it("pauses the search when credits are out", async () => {
@@ -400,6 +410,7 @@ describe("SearchPage", () => {
       category: "Associazioni",
       subcategory: "CAI",
       regione: "Lombardia",
+      source_ids: [],
       web_query: "CAI Lombardia",
       note: null,
     };
@@ -460,6 +471,7 @@ describe("SearchPage", () => {
               ? ["Istituto comprensivo", "Secondaria di secondo grado"]
               : ["Istituto comprensivo", "Secondaria di secondo grado", "Infanzia", "Primaria"],
           regione: "Lombardia",
+          source_ids: [],
           web_query: "istituti comprensivi Lombardia",
           note: null,
         });
@@ -488,6 +500,7 @@ describe("SearchPage", () => {
           category: "Associazioni",
           subcategory: "CAI",
           regione: "Lombardia",
+          source_ids: [],
           web_query: "CAI Lombardia",
         });
       }

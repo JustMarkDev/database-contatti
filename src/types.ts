@@ -301,6 +301,7 @@ export type LeadPlan = {
   subcategory: string | null;
   subcategories?: string[];
   regione: string | null;
+  source_ids: string[];
   web_query: string;
   note: string | null;
 };

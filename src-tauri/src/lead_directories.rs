@@ -905,12 +905,19 @@ pub(crate) const DIRECTORIES: &[LeadDirectory] = &[
     ),
 ];
 
-pub(crate) fn is_listed_host(host: &str) -> bool {
+pub(crate) fn web_sources() -> impl Iterator<Item = &'static LeadDirectory> {
+    DIRECTORIES.iter().filter(|entry| entry.data_url.is_none())
+}
+
+pub(crate) fn is_archive_host(host: &str) -> bool {
     let bare = |host: &str| host.trim_start_matches("www.").to_owned();
-    DIRECTORIES.iter().any(|entry| {
-        crate::discovery::url_host(entry.landing_url)
-            .is_some_and(|listed| bare(&listed) == bare(host))
-    })
+    DIRECTORIES
+        .iter()
+        .filter(|entry| entry.data_url.is_some())
+        .any(|entry| {
+            crate::discovery::url_host(entry.landing_url)
+                .is_some_and(|listed| bare(&listed) == bare(host))
+        })
 }
 
 #[tauri::command]
@@ -923,10 +930,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lists_the_user_imports_are_not_offered_as_new_sites() {
-        assert!(is_listed_host("www.cai.it"));
-        assert!(is_listed_host("cai.it"));
-        assert!(!is_listed_host("www.caitorino.it"));
+    fn the_assistant_reads_web_sources_but_not_open_data_archives() {
+        let web: Vec<_> = web_sources().map(|entry| entry.id).collect();
+        assert!(web.contains(&"dir-cai"));
+        assert!(!web.contains(&"dir-avis-sedi-nazionali"));
+        let avis = DIRECTORIES
+            .iter()
+            .find(|entry| entry.id == "dir-avis-sedi-nazionali")
+            .unwrap();
+        assert!(is_archive_host(
+            &crate::discovery::url_host(avis.landing_url).unwrap()
+        ));
+        assert!(!is_archive_host("www.caitorino.it"));
     }
 
     #[test]

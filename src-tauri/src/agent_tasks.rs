@@ -378,6 +378,34 @@ pub(crate) async fn run_contact_search(
         }
         totals = add_pair(totals, read_all_sites(app, scope).await?);
     }
+    if totals.0 == 0 && !plan.source_ids.is_empty() {
+        for source_id in &plan.source_ids {
+            if crate::lead_crawl::cancelled() {
+                break;
+            }
+            let request = crate::lead_crawl::DirectoryRequest {
+                source_id: Some(source_id.clone()),
+                ai_model: prefs.ai_model.clone(),
+                ai_effort: prefs.ai_effort.clone(),
+                ..crate::lead_crawl::DirectoryRequest::default()
+            };
+            match crate::lead_crawl::explore_directory(app.clone(), request).await {
+                Ok(summary) => {
+                    if let Some(stop) = ai_stop(&summary) {
+                        return Err(stop);
+                    }
+                    totals = add(totals, &summary);
+                }
+                Err(error) => notes.push(format!("{source_id}: {error}")),
+            }
+        }
+        for scope in &scopes {
+            if crate::lead_crawl::cancelled() {
+                break;
+            }
+            totals = add_pair(totals, read_all_sites(app, scope).await?);
+        }
+    }
     if totals.0 == 0 && !crate::lead_crawl::cancelled() {
         for scope in &scopes {
             if crate::lead_crawl::cancelled() {

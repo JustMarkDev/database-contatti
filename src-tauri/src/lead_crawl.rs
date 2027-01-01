@@ -2187,7 +2187,10 @@ pub(crate) async fn plan_lead_request(
         ai_effort.as_deref(),
     )
     .map_err(|error| format!("IA non disponibile: {error}"))?;
-    ai.plan_request(&request, &context.unwrap_or_default())
+    let sources: Vec<_> = crate::lead_directories::web_sources()
+        .map(|entry| (entry.id, entry.name, entry.note))
+        .collect();
+    ai.plan_request(&request, &sources, &context.unwrap_or_default())
         .await
 }
 

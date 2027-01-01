@@ -105,8 +105,8 @@ Il database resta sul computer, ma alcune funzioni inviano dati all'esterno:
 
 - **Completa i dati** invia i contatti a SubQ Snap e, quando serve una nuova
   etichetta, a OpenCode.
-- **Cerca** legge i siti già noti e, se non trova indirizzi nuovi, ne cerca altri sul
-  web. Gli elenchi di **Fonti** li importi solo tu.
+- **Cerca** legge i siti già noti e le fonti web, poi cerca siti nuovi se non trova
+  indirizzi. Gli archivi open data di **Fonti** li importi solo tu.
 - **Siti in coda**: le liste restano in coda finché non sono finite. Il primo giro usa
   anche i crediti, poi solo le letture gratuite. Finite quelle, riprende il giorno dopo.
 - **Monitoraggio**: spento di default. Ogni elenco attivo consuma crediti context.dev.

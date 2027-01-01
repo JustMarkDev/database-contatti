@@ -9,6 +9,7 @@ use std::time::Duration;
 const MODEL_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_LINKS_OFFERED: usize = 150;
 const MAX_LINKS_CHOSEN: usize = 8;
+const MAX_PLAN_SOURCES: usize = 8;
 const MAX_HITS: usize = 60;
 const MAX_CONTEXT_CHARS: usize = 280;
 const MAX_PAGE_CHARS: usize = 14_000;
@@ -176,6 +177,7 @@ impl LeadAi {
     pub(crate) async fn plan_request(
         &self,
         request: &str,
+        sources: &[(&str, &str, &str)],
         context: &PlanContext,
     ) -> Result<LeadPlan, String> {
         let taxonomy: String = self
@@ -186,6 +188,11 @@ impl LeadAi {
             })
             .collect();
         let regions = crate::parsing::REGIONS.join(", ");
+        let catalog: String = sources
+            .iter()
+            .map(|(id, name, note)| format!("- {id}: {name}. {note}\n"))
+            .collect();
+        let ids: Vec<&str> = sources.iter().map(|(id, _, _)| *id).collect();
         let answer = self
             .ask(format!(
                 "{conversation}Richiesta dell'utente: {request}\n\nL'utente cerca indirizzi email di enti. \
@@ -203,19 +210,21 @@ impl LeadAi {
                  si scelgono dopo. Se manca una sottocategoria utile (per esempio infanzia e primaria \
                  per gli istituti comprensivi), proponila e chiedi se aggiungerla. \
                  La web_query deve trovare i siti degli enti (per esempio «istituti comprensivi Lombardia»), \
-                 non pagine su una persona. Gli elenchi ufficiali e gli open data li importa già \
-                 l'utente: non proporli.\n\nRispondi {{\"category\": categoria o null, \
+                 non pagine su una persona. Gli archivi open data li importa già \
+                 l'utente: non proporli.\n\n\
+                 Fonti disponibili:\n{catalog}\nRispondi {{\"category\": categoria o null, \
                  \"subcategory\": sottocategoria principale o null, \
                  \"subcategories\": [sottocategorie scelte, anche una sola], \
                  \"regione\": regione o null, \
-                 \"web_query\": \"breve ricerca web in italiano per trovare i siti \
+                 \"sources\": [id delle fonti che contengono questi enti, al massimo {MAX_PLAN_SOURCES}, anche \
+                 nessuna], \"web_query\": \"breve ricerca web in italiano per trovare i siti \
                  di questi enti\", \"note\": \"risposta naturale in italiano, 1-3 frasi: cosa puoi \
                  fare, cosa non puoi fare e una domanda o proposta concreta per il passo successivo\"}}. \
                  Usa null quando la richiesta non lo dice.",
                 conversation = context.preamble(),
             ))
             .await?;
-        Ok(parse_plan(&answer, &self.taxonomy, request))
+        Ok(parse_plan(&answer, &self.taxonomy, &ids, request))
     }
 
     pub(crate) async fn choose_links(
@@ -405,6 +414,7 @@ pub(crate) struct LeadPlan {
     pub(crate) subcategory: Option<String>,
     pub(crate) subcategories: Vec<String>,
     pub(crate) regione: Option<String>,
+    pub(crate) source_ids: Vec<String>,
     pub(crate) web_query: String,
     pub(crate) note: Option<String>,
 }
@@ -463,7 +473,12 @@ impl PlanContext {
     }
 }
 
-pub(crate) fn parse_plan(answer: &Value, taxonomy: &Taxonomy, fallback_query: &str) -> LeadPlan {
+pub(crate) fn parse_plan(
+    answer: &Value,
+    taxonomy: &Taxonomy,
+    source_ids: &[&str],
+    fallback_query: &str,
+) -> LeadPlan {
     let category = text_field(answer, "category").and_then(|wanted| {
         taxonomy
             .iter()
@@ -507,11 +522,23 @@ pub(crate) fn parse_plan(answer: &Value, taxonomy: &Taxonomy, fallback_query: &s
             .find(|name| name.eq_ignore_ascii_case(&wanted))
             .map(|name| (*name).to_owned())
     });
+    let mut chosen: Vec<String> = Vec::new();
+    for id in answer["sources"].as_array().into_iter().flatten() {
+        if let Some(id) = id
+            .as_str()
+            .and_then(|id| source_ids.iter().find(|known| **known == id))
+            && !chosen.iter().any(|known| known == id)
+            && chosen.len() < MAX_PLAN_SOURCES
+        {
+            chosen.push((*id).to_owned());
+        }
+    }
     LeadPlan {
         category: category.map(|(name, _)| name.clone()),
         subcategory,
         subcategories,
         regione,
+        source_ids: chosen,
         web_query: text_field(answer, "web_query").unwrap_or_else(|| fallback_query.to_owned()),
         note: text_field(answer, "note"),
     }
@@ -644,7 +671,7 @@ mod tests {
             "web_query": "parrocchie e oratori Lombardia",
             "note": "Posso cercare parrocchie e oratori; vuoi aggiungere altro?"
         });
-        let plan = parse_plan(&answer, &taxonomy(), "fallback");
+        let plan = parse_plan(&answer, &taxonomy(), &[], "fallback");
         assert_eq!(
             plan.subcategories,
             ["Parrocchia", "Oratorio / centro giovanile"]
@@ -749,9 +776,15 @@ mod tests {
     fn lead_ai_plan_keeps_only_values_the_app_knows() {
         let answer = serde_json::json!({
             "category": "enti religiosi", "subcategory": "Parrocchia", "regione": "lombardia",
+            "sources": ["osm-religiosi", "inventata", "osm-religiosi", "dir-cai"],
             "web_query": "parrocchie Lombardia email"
         });
-        let plan = parse_plan(&answer, &taxonomy(), "richiesta");
+        let plan = parse_plan(
+            &answer,
+            &taxonomy(),
+            &["osm-religiosi", "dir-cai"],
+            "richiesta",
+        );
         assert_eq!(
             (
                 plan.category.as_deref(),
@@ -764,9 +797,19 @@ mod tests {
                 Some("Lombardia")
             )
         );
+        assert_eq!(plan.source_ids, ["osm-religiosi", "dir-cai"]);
         assert_eq!(plan.web_query, "parrocchie Lombardia email");
+        let many: Vec<String> = (0..12).map(|index| format!("fonte-{index}")).collect();
+        let known: Vec<&str> = many.iter().map(String::as_str).collect();
+        let plan = parse_plan(
+            &serde_json::json!({ "sources": many }),
+            &taxonomy(),
+            &known,
+            "x",
+        );
+        assert_eq!(plan.source_ids.len(), MAX_PLAN_SOURCES);
         let wrong = serde_json::json!({"category": "Inventata", "subcategory": "Parrocchia", "regione": "Atlantide"});
-        let plan = parse_plan(&wrong, &taxonomy(), "tutte le parrocchie");
+        let plan = parse_plan(&wrong, &taxonomy(), &[], "tutte le parrocchie");
         assert_eq!(
             plan,
             LeadPlan {
@@ -794,13 +837,20 @@ mod tests {
             }),
             history: vec!["parrocchie in Lombardia".to_owned()],
         };
-        let plan = ai.plan_request("anche in Veneto", &context).await.unwrap();
+        let plan = ai
+            .plan_request(
+                "anche in Veneto",
+                &[("dir-x", "Elenco X", "Nota")],
+                &context,
+            )
+            .await
+            .unwrap();
         assert_eq!(plan.regione.as_deref(), Some("Veneto"));
         assert_eq!(plan.note.as_deref(), Some("Anche il Veneto."));
         let prompt = provider.last_user_prompt().unwrap();
         assert!(prompt.contains("parrocchie in Lombardia"));
         assert!(prompt.contains("Piano attuale"));
-        assert!(!prompt.contains("Fonti disponibili"));
+        assert!(prompt.contains("- dir-x: Elenco X. Nota"));
         assert!(prompt.contains("\"regione\":\"Lombardia\""));
         assert!(prompt.contains("Richiesta dell'utente: anche in Veneto"));
 

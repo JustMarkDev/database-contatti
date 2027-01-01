@@ -210,7 +210,7 @@ pub(crate) async fn accept_candidates(
             continue;
         };
         if known.contains(&host)
-            || crate::lead_directories::is_listed_host(&host)
+            || crate::lead_directories::is_archive_host(&host)
             || !hosts.insert(host.trim_start_matches("www.").to_owned())
         {
             report.known += 1;
