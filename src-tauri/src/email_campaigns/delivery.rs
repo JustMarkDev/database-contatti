@@ -35,11 +35,12 @@ impl Store {
 
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const TICK: Duration = Duration::from_secs(60);
-const RELIABLE_SCORE: i64 = 75;
+const RELIABLE_SCORE: i64 = 65;
 const SMALL_LOT: usize = 100;
 const FULL_LOT: usize = 500;
 const DAILY_BOUNCES: i64 = 9;
 const BOUNCE_RESERVE: i64 = 2;
+const GOOD_ONES_RESERVE: usize = 3;
 const SETTLE_MINUTES: i64 = 30;
 const DAY_SECONDS: i64 = 24 * 60 * 60;
 
@@ -156,6 +157,7 @@ pub(super) fn enqueue(
         for (email, kind) in recipients {
             let score = match kind {
                 Kind::Person => 100,
+                _ if crate::address_flaws::address_flaws(email).any() => 0,
                 _ => scores.get(email).copied().unwrap_or(RELIABLE_SCORE),
             };
             statement
@@ -344,12 +346,22 @@ fn next_step(ready: usize, doubtful: usize, waiting: usize, limits: Limits) -> S
             doubtful: doubtful.min(spare).min(size),
         };
     }
-    let doubtful = doubtful.min(spare).min((ready.min(size) / 25).max(1));
+    let share = (size * doubtful).div_ceil(ready + doubtful);
+    let doubtful = share
+        .min(spare.saturating_sub(GOOD_ONES_RESERVE))
+        .min((ready.min(size) / 25).max(1));
     let ready = ready.min(size.saturating_sub(doubtful).max(1));
     Step::Send {
         ready,
         doubtful: doubtful.min(size - ready),
     }
+}
+
+fn spread(rows: &[(String, String)], wanted: usize) -> Vec<String> {
+    let wanted = wanted.min(rows.len());
+    (0..wanted)
+        .map(|index| rows[index * rows.len() / wanted].0.clone())
+        .collect()
 }
 
 fn reserve_lot(
@@ -720,13 +732,8 @@ async fn advance(
         Step::Wait(reason) => return Ok(Outcome::Waiting(reason.to_owned())),
         Step::Send { ready, doubtful } => (ready, doubtful),
     };
-    let emails: Vec<String> = pending
-        .ready
-        .into_iter()
-        .take(ready)
-        .chain(pending.doubtful.into_iter().take(doubtful))
-        .map(|(email, _)| email)
-        .collect();
+    let mut emails = spread(&pending.ready, ready);
+    emails.extend(spread(&pending.doubtful, doubtful));
     let parent = nightmail
         .get(&format!("/v1/campaigns/{}", delivery.id))
         .await?;

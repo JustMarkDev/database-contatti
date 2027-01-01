@@ -1019,3 +1019,13 @@ pub(crate) fn migrate_import_contact_tasks(db: &Connection) -> Result<(), String
     )
     .map_err(|error| error.to_string())
 }
+
+pub(crate) fn migrate_contact_score_by_deliverability(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "DROP TRIGGER IF EXISTS contacts_score_ai;
+         DROP TRIGGER IF EXISTS contacts_score_au;",
+    )
+    .map_err(|error| error.to_string())?;
+    crate::address_flaws::flag_contacts(db, "")?;
+    migrate_contact_score_without_confidence(db)
+}

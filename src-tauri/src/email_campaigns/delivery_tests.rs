@@ -16,7 +16,9 @@ fn send(ready: usize, doubtful: usize) -> Step {
 #[test]
 fn lots_mix_few_doubtful_addresses_and_stop_before_the_limit() {
     assert_eq!(next_step(7_000, 500, 0, limits(0, 0)), send(96, 4));
-    assert_eq!(next_step(7_000, 500, 0, limits(300, 6)), send(99, 1));
+    assert_eq!(next_step(7_000, 50, 0, limits(0, 0)), send(99, 1));
+    assert_eq!(next_step(7_000, 500, 0, limits(300, 3)), send(99, 1));
+    assert_eq!(next_step(7_000, 500, 0, limits(300, 6)), send(100, 0));
     assert_eq!(
         next_step(7_000, 500, 0, limits(300, 7)),
         Step::Wait(COOLING)
@@ -58,6 +60,24 @@ fn no_lot_can_reach_ten_bounces_even_if_every_doubtful_one_fails() {
     }
 }
 
+#[test]
+fn every_lot_takes_high_and_low_scores_together() {
+    let rows: Vec<(String, String)> = (0..1_000)
+        .map(|rank| (rank.to_string(), "institution".to_owned()))
+        .collect();
+    let picked: Vec<usize> = spread(&rows, 100)
+        .iter()
+        .map(|rank| rank.parse().unwrap())
+        .collect();
+    assert_eq!(picked.len(), 100);
+    for band in 0..10 {
+        let inside = picked.iter().filter(|rank| **rank / 100 == band).count();
+        assert_eq!(inside, 10);
+    }
+    assert_eq!(spread(&rows[..3], 10), ["0", "1", "2"]);
+    assert!(spread(&[], 4).is_empty());
+}
+
 fn queue_db() -> Connection {
     let mut db = crate::test_support::migrated_db();
     let recipients: Vec<(String, Kind)> = ["a", "b", "c", "d"]
@@ -66,6 +86,8 @@ fn queue_db() -> Connection {
         .chain([("amico@example.it".to_owned(), Kind::Person)])
         .collect();
     enqueue(&mut db, "m1", &recipients).unwrap();
+    db.execute("UPDATE email_delivery_queue SET score=75 WHERE score=0", [])
+        .unwrap();
     db
 }
 

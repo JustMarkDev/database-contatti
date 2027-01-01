@@ -286,6 +286,11 @@ fn settle_known_domains(db: &Connection) -> Result<(), String> {
 fn enqueue_contacts(db: &mut Connection) -> Result<(), String> {
     ensure_checks(db)?;
     let tx = db.transaction().map_err(|error| error.to_string())?;
+    crate::address_flaws::flag_contacts(
+        &tx,
+        "WHERE is_pec=0 AND is_exportable=1 AND instr(email,'@')>1
+           AND NOT EXISTS (SELECT 1 FROM email_checks WHERE email_checks.email=lower(contacts.email))",
+    )?;
     tx.execute(
         "INSERT OR IGNORE INTO email_checks(email,domain)
          SELECT lower(email), lower(substr(email,instr(email,'@')+1)) FROM contacts

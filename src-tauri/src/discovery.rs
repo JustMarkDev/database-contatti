@@ -706,7 +706,7 @@ const PLACEHOLDER_LOCALS: &[&str] = &[
     "xxxxx",
 ];
 
-fn is_placeholder_email(email: &str) -> bool {
+pub(crate) fn is_placeholder_email(email: &str) -> bool {
     let Some((local, domain)) = email.rsplit_once('@') else {
         return true;
     };

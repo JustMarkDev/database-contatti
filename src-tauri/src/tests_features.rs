@@ -2141,16 +2141,41 @@ fn contact_score_is_stored_on_insert_and_follows_the_record() {
 
     db.execute("UPDATE contacts SET is_pec=1 WHERE id='strong'", [])
         .unwrap();
-    assert_eq!(stored_score(&db, "strong"), Some(85));
+    assert_eq!(stored_score(&db, "strong"), Some(60));
     db.execute(
         "UPDATE contacts SET is_pec=0, is_typo_suspected=1 WHERE id='strong'",
         [],
     )
     .unwrap();
-    let typo = stored_score(&db, "strong").unwrap();
+    assert_eq!(stored_score(&db, "strong"), Some(60));
+}
+
+#[test]
+fn contact_score_follows_the_chance_that_the_email_arrives() {
+    let db = migrated_db();
+    let score = |email: &str, update: &str| {
+        db.execute("DELETE FROM contacts", []).unwrap();
+        seed_lead_contact(&db, "a", email);
+        db.execute(&format!("UPDATE contacts SET {update}"), [])
+            .unwrap();
+        stored_score(&db, "a").unwrap()
+    };
+    let same = "category='Istruzione'";
+    let aging = score("scuola@libero.it", same);
+    let unknown = score("scuola@istituto.it", same);
+    let own_site = score("scuola@istituto.it", "website='https://www.istituto.it'");
+    let ministry = score("spic81600t@istruzione.it", same);
+    assert!(aging < unknown && unknown < own_site && unknown < ministry);
+    let checked = score(
+        "scuola@libero.it",
+        "category='Istruzione', mailbox_status='valid'",
+    );
+    assert!(checked >= aging + 30);
     assert!(
-        typo > 85 && typo < 100,
-        "typo penalty is milder than PEC: {typo}"
+        score(
+            "scuola@libero.it",
+            "category='Istruzione', mailbox_status='missing'",
+        ) < aging
     );
 }
 

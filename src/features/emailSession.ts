@@ -53,14 +53,26 @@ export function withRecipientList(
   audience: CampaignAudience,
   list: RecipientList | null,
 ): CampaignAudience {
-  const pec = audience.includePec ? { includePec: true } : {};
-  if (!list) return { groups: audience.groups, ...pec };
+  const choices = {
+    ...(audience.includePec && { includePec: true }),
+    ...(audience.includeRecent && { includeRecent: true }),
+  };
+  if (!list) return { groups: audience.groups, ...choices };
   if (audience.list?.id === list.id) return { ...audience, list };
   return {
     groups: usesDatabase(audience) ? audience.groups : [emptyGroup()],
     list,
     combine: true,
-    ...pec,
+    ...choices,
+  };
+}
+
+export function skippingRecent(audience: CampaignAudience, skipRecent: boolean): CampaignAudience {
+  const { includeRecent: _, list, ...rest } = audience;
+  return {
+    ...rest,
+    ...(list && { list: { ...list, skipRecent } }),
+    ...(!skipRecent && { includeRecent: true }),
   };
 }
 
@@ -158,6 +170,7 @@ export function parseAudience(value: unknown): CampaignAudience | null {
     const audience: CampaignAudience = {
       groups: groups.length > 0 ? groups : [emptyGroup()],
       ...(value.includePec === true && { includePec: true }),
+      ...(value.includeRecent === true && { includeRecent: true }),
     };
     if (value.list === undefined || value.list === null) return audience;
     if (!isRecipientList(value.list)) return null;

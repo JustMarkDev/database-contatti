@@ -512,6 +512,7 @@ export type CampaignAudience = {
   list?: RecipientList;
   combine?: boolean;
   includePec?: boolean;
+  includeRecent?: boolean;
 };
 
 export type AudienceChange = { audience: CampaignAudience; summary: string };

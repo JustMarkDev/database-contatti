@@ -99,6 +99,8 @@ pub(crate) struct CampaignAudience {
     pub(crate) combine: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) include_pec: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) include_recent: bool,
 }
 
 impl CampaignAudience {
@@ -167,6 +169,9 @@ pub(crate) fn ensure_send_log(db: &Connection) -> Result<(), String> {
 
 pub(crate) fn audience_where(audience: &CampaignAudience) -> (String, Vec<String>) {
     let (mut sql, values) = audience_where_all(audience);
+    if audience.include_recent {
+        return (sql, values);
+    }
     sql.push_str(&format!(
         " AND lower(contacts.email) NOT IN (SELECT email FROM email_campaign_sends \
          WHERE launched_at IS NOT NULL AND launched_at >= datetime('now','-{RECENT_DAYS} days'))"
@@ -272,6 +277,20 @@ pub(crate) struct AudiencePreview {
     list: Option<RecipientCounts>,
 }
 
+fn database_recent(db: &Connection, audience: &CampaignAudience) -> Result<usize, String> {
+    if !audience.uses_database() {
+        return Ok(0);
+    }
+    let with = |include_recent| {
+        let audience = CampaignAudience {
+            include_recent,
+            ..audience.clone()
+        };
+        count_audience(db, &audience, "")
+    };
+    Ok(with(true)?.saturating_sub(with(false)?))
+}
+
 fn database_pec(db: &Connection, audience: &CampaignAudience) -> Result<usize, String> {
     if !audience.uses_database() {
         return Ok(0);
@@ -315,7 +334,7 @@ pub(crate) fn preview_audience(
             total: emails.len(),
             by_area: Vec::new(),
             sample: emails.into_iter().take(SAMPLE_SIZE).collect(),
-            recently_mailed: counts.recent,
+            recently_mailed: counts.recent + database_recent(db, audience)?,
             personal,
             pec: counts.pec + database_pec(db, audience)?,
             list: Some(counts),
@@ -323,16 +342,7 @@ pub(crate) fn preview_audience(
     }
     let total = count_audience(db, audience, "")?;
     let personal = count_audience(db, audience, " AND contacts.contact_kind='personale'")?;
-    let (all_sql, all_values) = audience_where_all(audience);
-    let recently_mailed = db
-        .query_row(
-            &format!("SELECT COUNT(DISTINCT lower(contacts.email)) FROM contacts {all_sql}"),
-            rusqlite::params_from_iter(all_values.iter()),
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|error| error.to_string())?
-        .max(0) as usize;
-    let recently_mailed = recently_mailed.saturating_sub(total);
+    let recently_mailed = database_recent(db, audience)?;
     let (where_sql, values) = audience_where(audience);
     let mut statement = db
         .prepare(&format!(
@@ -386,7 +396,13 @@ fn audience_sources(
     audience: &CampaignAudience,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let uploaded = match &audience.list {
-        Some(list) => crate::email_recipients::recipient_emails(db, list, audience.include_pec)?,
+        Some(list) => {
+            let list = RecipientList {
+                skip_recent: list.skip_recent && !audience.include_recent,
+                ..list.clone()
+            };
+            crate::email_recipients::recipient_emails(db, &list, audience.include_pec)?
+        }
         None => Vec::new(),
     };
     if !audience.uses_database() {
@@ -1770,6 +1786,7 @@ pub(crate) fn parse_audience_change(
         list: current.list.clone(),
         combine: current.list.is_some(),
         include_pec: current.include_pec,
+        include_recent: current.include_recent,
     }
 }
 
@@ -5202,6 +5219,7 @@ mod live_tests {
             list: list.clone(),
             combine: true,
             include_pec: false,
+            include_recent: false,
         };
         let mut filtered = empty.clone();
         filtered.groups[0].subcategory.include = vec!["Parrocchie".to_owned()];
@@ -5545,8 +5563,22 @@ mod tests {
             })
             .unwrap();
         assert_eq!(rows, 1);
-        let (sql, _) = audience_where(&CampaignAudience::default());
-        assert!(sql.contains("email_campaign_sends"));
+        db.execute(
+            "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,
+                validation_notes,source_file,category)
+             VALUES('x','X@example.it','x','example','.it','valid','[]','f.csv','Istruzione')",
+            [],
+        )
+        .unwrap();
+        let skipping = preview_audience(&db, &CampaignAudience::default()).unwrap();
+        assert_eq!((skipping.total, skipping.recently_mailed), (0, 1));
+        let everyone = CampaignAudience {
+            include_recent: true,
+            ..CampaignAudience::default()
+        };
+        let all = preview_audience(&db, &everyone).unwrap();
+        assert_eq!((all.total, all.recently_mailed), (1, 1));
+        assert_eq!(audience_emails(&db, &everyone).unwrap(), ["x@example.it"]);
     }
 
     #[test]
@@ -5912,6 +5944,7 @@ mod tests {
             list: Some(list),
             combine: true,
             include_pec: false,
+            include_recent: false,
         };
         let request = "aggiungi anche quelli con tipo di contatto personale";
         let prompt = audience_change_prompt(&taxonomy(), &current, "", request).unwrap();
@@ -5937,6 +5970,7 @@ mod tests {
             let current = CampaignAudience {
                 combine,
                 include_pec: false,
+                include_recent: false,
                 ..current.clone()
             };
             let next = parse_audience_change(&json!({ "groups": [{}] }), &taxonomy(), &current);
@@ -6063,6 +6097,7 @@ mod tests {
             }),
             combine: true,
             include_pec: false,
+            include_recent: false,
         };
         let chosen = PlanInput {
             request: "",
@@ -6118,6 +6153,7 @@ mod tests {
                 list: None,
                 combine: false,
                 include_pec: false,
+                include_recent: false,
                 groups: vec![AudienceGroup::default()]
             }
         );
@@ -6129,6 +6165,7 @@ mod tests {
             list: None,
             combine: false,
             include_pec: false,
+            include_recent: false,
             groups: vec![AudienceGroup {
                 subcategory: Selection {
                     include: vec!["Salesiani".to_owned()],
@@ -6934,6 +6971,7 @@ mod tests {
             list: None,
             combine: false,
             include_pec: false,
+            include_recent: false,
             groups: vec![AudienceGroup {
                 subcategory: Selection {
                     include: vec!["Pro Loco".to_owned()],
@@ -6999,6 +7037,7 @@ mod tests {
         let both = CampaignAudience {
             combine: true,
             include_pec: false,
+            include_recent: false,
             ..only_list.clone()
         };
         let joined = audience_emails(&db, &both).unwrap();
@@ -7019,6 +7058,7 @@ mod tests {
             list: None,
             combine: false,
             include_pec: false,
+            include_recent: false,
             groups: vec![
                 AudienceGroup {
                     subcategory: Selection {

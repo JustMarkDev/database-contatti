@@ -1290,7 +1290,9 @@ pub(crate) fn derive_imported_contacts(
                    AND NOT EXISTS (SELECT 1 FROM verification_events ve WHERE ve.candidate_id=ec.id AND ve.method='suppression');",
             crate::schema::pec_predicate_sql("contacts")
     ))
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    crate::address_flaws::flag_contacts(tx, "WHERE id IN (SELECT contact_id FROM touched_contacts)")
+        .map(|_| ())
 }
 
 pub(crate) fn spreadsheet_safe(value: String) -> String {

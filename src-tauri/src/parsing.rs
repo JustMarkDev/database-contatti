@@ -1782,33 +1782,17 @@ pub(crate) fn address_risk_notes(email: &str) -> Vec<String> {
     if role_prefixes.contains(&local_part) {
         notes.push("Casella di ruolo/generica (segnalazione informativa)".to_owned());
     }
-    let disposable_domains = [
-        "10minutemail.com",
-        "guerrillamail.com",
-        "maildrop.cc",
-        "mailinator.com",
-        "sharklasers.com",
-        "temp-mail.org",
-        "tempmail.com",
-        "yopmail.com",
-    ];
-    if disposable_domains.contains(&domain) {
+    let flaws = crate::address_flaws::address_flaws(email);
+    if flaws.disposable {
         notes.push("Dominio noto di email temporanee/disposable".to_owned());
     }
-    let placeholder_domains = ["example.com", "example.net", "example.org", "test.com"];
-    if placeholder_domains.contains(&domain) {
+    if flaws.placeholder {
         notes.push("Dominio di esempio/placeholder".to_owned());
     }
-    let likely_typos = [
-        ("gmai.com", "gmail.com"),
-        ("gmail.co", "gmail.com"),
-        ("gmial.com", "gmail.com"),
-        ("hotnail.com", "hotmail.com"),
-        ("outlok.com", "outlook.com"),
-        ("yaho.com", "yahoo.com"),
-    ];
-    if let Some((_, suggestion)) = likely_typos.iter().find(|(typo, _)| domain == *typo) {
+    if let Some(suggestion) = crate::address_flaws::intended_domain(domain) {
         notes.push(format!("Possibile refuso nel dominio; forse {suggestion}"));
+    } else if flaws.typo {
+        notes.push("Indirizzo probabilmente copiato male".to_owned());
     }
     notes
 }
@@ -2180,12 +2164,12 @@ pub(crate) fn email_comparison_key(email: &str) -> String {
 }
 
 pub(crate) fn clean_email(value: &str) -> String {
-    value
+    let trimmed = value
         .trim_matches(|c: char| {
             c.is_ascii_punctuation() && c != '.' && c != '-' && c != '_' && c != '@'
         })
-        .trim_end_matches('.')
-        .to_owned()
+        .trim_end_matches('.');
+    crate::address_flaws::without_glued_label(trimmed).to_owned()
 }
 
 pub(crate) fn email_parts(email: &str) -> (String, String, String) {

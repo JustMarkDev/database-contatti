@@ -425,6 +425,30 @@ describe("EmailPage", () => {
     expect(await screen.findByText(/confermi di poter scrivere/)).toBeVisible();
   });
 
+  it("lets a new proposal reach people mailed in the last month", async () => {
+    backend();
+    const original = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) =>
+      command === "preview_campaign_audience"
+        ? { total: 70, byArea: [], sample: [], recentlyMailed: 204 }
+        : original?.(command, args),
+    );
+    render(<EmailPage active onContactsChanged={vi.fn()} />);
+    await prepare();
+    await userEvent.click(await screen.findByRole("tab", { name: /Invia/ }));
+    const skip = await screen.findByRole("checkbox", { name: /Salta 204 già contattati/ });
+    expect(skip).toBeChecked();
+    await userEvent.click(skip);
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("preview_campaign_audience", {
+        audience: expect.objectContaining({ includeRecent: true }),
+      }),
+    );
+    expect(
+      await screen.findByRole("checkbox", { name: /Salta 204 già contattati/ }),
+    ).not.toBeChecked();
+  });
+
   it("explains the score when hovering the badge", async () => {
     backend({ findings: [finding] });
     render(<EmailPage active onContactsChanged={() => undefined} />);

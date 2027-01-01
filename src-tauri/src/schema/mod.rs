@@ -105,6 +105,7 @@ const MIGRATION_NAMES: [&str; LATEST_SCHEMA_VERSION as usize] = [
     "merge-north-macroarea",
     "search-seed-queue-quality",
     "benchmark-result-escalation",
+    "contact-score-by-deliverability",
 ];
 
 pub(crate) fn run_ordered_migrations(db: &Connection, fail_at: Option<i64>) -> Result<(), String> {
@@ -287,6 +288,7 @@ fn apply_migration(db: &Connection, version: i64) -> Result<(), String> {
         86 => migrate_merge_north_macroarea(db),
         87 => crate::lead_crawl::migrate_search_seed_origins(db),
         88 => migrate_benchmark_result_escalation(db),
+        89 => migrate_contact_score_by_deliverability(db),
         _ => Err(format!("unknown migration {version}")),
     }
 }
@@ -363,7 +365,7 @@ pub(crate) fn setup_schema(db: &Connection) -> Result<(), String> {
     run_ordered_migrations(db, None)
 }
 
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 88;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 89;
 
 pub(crate) const ACTIVE_TAXONOMY_VERSION: &str = "taxonomy-v1";
 

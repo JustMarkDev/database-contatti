@@ -113,6 +113,10 @@ Il database resta sul computer, ma alcune funzioni inviano dati all'esterno:
   a distanza di ore va in blacklist. Serve la porta 25 in uscita.
 - **Invio guidato**: le campagne partono a lotti, con pochi indirizzi dubbi per
   lotto, e si fermano prima della soglia rimbalzi di Nightmail. Riprendono da sole.
+  Ogni lotto mescola punteggi alti e bassi. Chi è stato contattato negli ultimi 30
+  giorni viene saltato, salvo togliere la spunta.
+- **Punteggio**: 40 punti su 100 dipendono da quanto è probabile che l'email arrivi.
+  Gli indirizzi copiati male o con refusi nel dominio non ricevono campagne.
 - La verifica dei domini fa richieste DNS.
 - Il controllo degli aggiornamenti contatta GitHub, senza dati dei contatti.
 

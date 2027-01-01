@@ -1302,22 +1302,59 @@ pub(crate) fn contact_score_sql(row: &str) -> String {
         "(CASE WHEN {routing} IN ('','unknown','not_checked','routing_ok','ok','valid','routable') THEN 1.0 \
          WHEN {routing}='no_routing' THEN 0.2 ELSE 0.7 END)"
     );
-    let mailbox_factor = format!(
-        "(CASE WHEN {mailbox} IN ('','unknown','accepted','valid','ok') THEN 1.0 \
-         WHEN {mailbox}='catch_all' THEN 0.7 ELSE 0.3 END)"
+    let domain = format!("lower(substr({row}.email,instr({row}.email,'@')+1))");
+    let aging_domains = AGING_MAIL_DOMAINS
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let (has_code, has_website) = (filled("official_code"), filled("website"));
+    let arrives = format!(
+        "min(1.0,(CASE WHEN {domain} IN ({aging_domains}) THEN 0.2 \
+         WHEN {domain}='istruzione.it' AND length({row}.email)=24 THEN 1.0 \
+         WHEN {has_website} AND instr(lower({row}.website),{domain})>0 THEN 0.9 \
+         ELSE 0.6 END) \
+         + (CASE WHEN {has_code} THEN 0.3 WHEN {has_website} THEN 0.15 ELSE 0.0 END))"
     );
     let deliverability = format!(
-        "(CASE WHEN {row}.is_pec=1 OR {row}.is_placeholder=1 OR {row}.is_disposable=1 THEN 0.0 \
-         ELSE {routing_factor}*{mailbox_factor}*(CASE WHEN {row}.is_typo_suspected=1 THEN 0.5 ELSE 1.0 END) END)"
+        "(CASE WHEN {row}.is_pec=1 OR {row}.is_placeholder=1 OR {row}.is_disposable=1 \
+         OR {row}.is_typo_suspected=1 THEN 0.0 \
+         WHEN {mailbox} IN ('accepted','valid','ok') THEN {routing_factor} \
+         WHEN {mailbox} IN ('','unknown','catch_all') THEN {routing_factor}*({arrives}) \
+         ELSE 0.0 END)"
     );
 
     format!(
         "CAST(min(100.0,max(0.0,round(coalesce(\
-         30.0*({specificity}) + 25.0*({richness}) + 15.0*({classification}) \
-         + 15.0*({freshness}) + 15.0*({deliverability}),\
+         20.0*({specificity}) + 20.0*({richness}) + 10.0*({classification}) \
+         + 10.0*({freshness}) + 40.0*({deliverability}),\
          0.0)))) AS INTEGER)"
     )
 }
+
+const AGING_MAIL_DOMAINS: [&str; 21] = [
+    "libero.it",
+    "tin.it",
+    "tiscali.it",
+    "tiscalinet.it",
+    "virgilio.it",
+    "alice.it",
+    "aliceposta.it",
+    "inwind.it",
+    "iol.it",
+    "interfree.it",
+    "fastwebnet.it",
+    "email.it",
+    "jumpy.it",
+    "supereva.it",
+    "katamail.com",
+    "hotmail.it",
+    "hotmail.com",
+    "live.it",
+    "msn.com",
+    "yahoo.it",
+    "yahoo.com",
+];
 
 pub(crate) const CONTACT_SCORE_INPUTS: &str = "email, email_local_part, person_name, role, department, \
     contact_kind, is_role_mailbox, organization_name, denomination, comune, website, address, \

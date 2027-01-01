@@ -45,6 +45,7 @@ import {
   planRequest,
   recallAudience,
   rememberAudience,
+  skippingRecent,
   saveSession,
   usesDatabase,
   withRecipientList,
@@ -1233,7 +1234,9 @@ function Composer({
         clear();
         nightmail.adopt(resumeCopy ? null : resumeId);
         setPlan({
-          audience: remembered?.audience ?? emptyAudience(),
+          audience: resumeCopy
+            ? skippingRecent(remembered?.audience ?? emptyAudience(), true)
+            : (remembered?.audience ?? emptyAudience()),
           summary: remembered?.summary ?? "",
           name: loaded.name,
           subject: loaded.subject,
@@ -1610,6 +1613,14 @@ function Composer({
   const locked = busy === "attach" || busy === "launch";
   const filtered = hasAnyFilter(plan.audience);
   const recipientList = plan.audience.list;
+  const skipsRecent = !plan.audience.includeRecent && recipientList?.skipRecent !== false;
+  const setSkipRecent = (skipRecent: boolean) => {
+    setReady(null);
+    setPreview(null);
+    setPlan((current) =>
+      current ? { ...current, audience: skippingRecent(current.audience, skipRecent) } : current,
+    );
+  };
   const fromDatabase = usesDatabase(plan.audience);
   const databaseFiltered = fromDatabase && hasAnyFilter({ groups: plan.audience.groups });
   const total = ready?.eligible ?? preview?.total ?? 0;
@@ -1940,20 +1951,18 @@ function Composer({
                             .join(" · ")}
                         </p>
                       )}
-                      {preview?.list && preview.list.recent > 0 && (
-                        <label className="email-list-recent">
-                          <input
-                            type="checkbox"
-                            checked={recipientList.skipRecent}
-                            disabled={busy !== null}
-                            onChange={(event) =>
-                              setRecipients({ ...recipientList, skipRecent: event.target.checked })
-                            }
-                          />
-                          Salta {number(preview.list.recent)} già contattati negli ultimi 30 giorni
-                        </label>
-                      )}
                     </>
+                  )}
+                  {Boolean(preview?.recentlyMailed) && (
+                    <label className="email-list-recent">
+                      <input
+                        type="checkbox"
+                        checked={skipsRecent}
+                        disabled={busy !== null || locked}
+                        onChange={(event) => setSkipRecent(event.target.checked)}
+                      />
+                      {`Salta ${number(preview?.recentlyMailed ?? 0)} già contattati (30 giorni)`}
+                    </label>
                   )}
                   {Boolean(preview?.pec) && (
                     <label className="email-list-recent">

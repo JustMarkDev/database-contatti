@@ -748,6 +748,7 @@ struct AiFieldChangeList {
     total: usize,
 }
 
+mod address_flaws;
 mod agent_tasks;
 pub mod ai_batch;
 pub mod ai_cascade;
