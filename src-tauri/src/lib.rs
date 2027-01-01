@@ -938,6 +938,8 @@ pub fn run() {
             email_campaigns::set_email_campaign_pacing,
             email_campaigns::control_email_campaign,
             email_campaigns::list_email_campaigns,
+            email_campaigns::get_email_campaign_details,
+            email_campaigns::list_email_campaign_recipients,
             email_campaigns::sync_email_suppressions,
         ])
         .build(tauri::generate_context!())

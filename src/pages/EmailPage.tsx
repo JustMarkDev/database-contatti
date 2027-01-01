@@ -56,6 +56,7 @@ import {
   needsRichMessage,
   plainTextToHtml,
 } from "../features/pasteHtml";
+import { CampaignSheet } from "../components/CampaignSheet";
 import { EmailPreview, gradeTone } from "../components/EmailPreview";
 import { EmailHtmlEditor } from "../components/EmailHtmlEditor";
 import { EmailVisualEditor } from "../components/EmailVisualEditor";
@@ -996,6 +997,8 @@ function RailButton({
   );
 }
 
+type ResumeRequest = { id: string; nonce: number; copy: boolean };
+
 function Composer({
   setup,
   senderStatus,
@@ -1009,7 +1012,7 @@ function Composer({
   setup: EmailSetup;
   senderStatus: SenderStatus | null;
   active: boolean;
-  resume: { id: string; nonce: number } | null;
+  resume: ResumeRequest | null;
   onResumed: () => void;
   onCampaignsChanged: () => void;
   onSetupChange: (setup: EmailSetup) => void;
@@ -1167,6 +1170,7 @@ function Composer({
 
   const resumeId = resume?.id;
   const resumeNonce = resume?.nonce;
+  const resumeCopy = resume?.copy ?? false;
   useEffect(() => {
     if (!resumeId || resumeNonce === undefined) return;
     let current = true;
@@ -1176,7 +1180,7 @@ function Composer({
         if (!current) return;
         const remembered = recallAudience(resumeId);
         clear();
-        nightmail.adopt(resumeId);
+        nightmail.adopt(resumeCopy ? null : resumeId);
         setPlan({
           audience: remembered?.audience ?? emptyAudience(),
           summary: remembered?.summary ?? "",
@@ -1202,7 +1206,7 @@ function Composer({
     return () => {
       current = false;
     };
-  }, [resumeId, resumeNonce, clear, nightmail.adopt, onResumed]);
+  }, [resumeId, resumeNonce, resumeCopy, clear, nightmail.adopt, onResumed]);
 
   function open(next: CampaignPlan, pasted: EmailImage[]) {
     stopCompleting();
@@ -1473,8 +1477,8 @@ function Composer({
       target.skipped
         ? `${number(target.skipped)} indirizzi saltati perché disiscritti o a rischio.`
         : "",
-      target.heldBack
-        ? `Mittente in rodaggio: ora partono i contatti più affidabili, gli altri ${number(target.heldBack)} dopo.`
+      senderStatus?.warmingUp && eligible > senderStatus.needed - senderStatus.sent
+        ? "Mittente in rodaggio: dopo il voto l'invio prosegue da solo."
         : "",
       effectiveMode === "recommended"
         ? target.planDays
@@ -1499,7 +1503,6 @@ function Composer({
       toast.success(
         rampRequired ? "Invio avviato con il ritmo graduale consigliato" : "Invio avviato",
       );
-      forgetAudience(target.id);
       nightmail.adopt(null);
       clear();
       onCampaignsChanged();
@@ -2240,18 +2243,22 @@ function CampaignList({
   openDraft,
   onChanged,
   onResume,
+  onDuplicate,
 }: {
   campaigns: CampaignSummary[];
   loading: boolean;
   openDraft: string | null;
   onChanged: () => void;
   onResume: (id: string) => void;
+  onDuplicate: (id: string) => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [pacingFor, setPacingFor] = useState<string | null>(null);
   const [pacingCap, setPacingCap] = useState("250");
   const [pacingSaving, setPacingSaving] = useState(false);
+  const [detailsId, setDetailsId] = useState<string | null>(null);
   const shown = campaigns.filter((campaign) => campaign.id !== openDraft);
+  const detailed = campaigns.find((campaign) => campaign.id === detailsId) ?? null;
 
   async function slow(campaign: CampaignSummary) {
     const perDay = Number(pacingCap);
@@ -2396,6 +2403,11 @@ function CampaignList({
                     </Button>
                   </>
                 )}
+                {!draft && (
+                  <Button variant="outline" size="sm" onClick={() => setDetailsId(campaign.id)}>
+                    Dettagli
+                  </Button>
+                )}
                 {["sending", "preparing", "scheduled"].includes(campaign.state) && (
                   <Button
                     variant="outline"
@@ -2431,7 +2443,9 @@ function CampaignList({
                     Riprendi
                   </Button>
                 )}
-                {["sending", "paused", "scheduled", "preparing"].includes(campaign.state) && (
+                {["sending", "paused", "scheduled", "preparing", "failed"].includes(
+                  campaign.state,
+                ) && (
                   <Button
                     variant="ghost"
                     size="sm"
@@ -2478,6 +2492,17 @@ function CampaignList({
           );
         })}
       </CardContent>
+      <CampaignSheet
+        campaign={detailed}
+        stateLabel={detailed ? (STATE_LABELS[detailed.state] ?? detailed.state) : ""}
+        onClose={() => setDetailsId(null)}
+        onDuplicate={(id) => {
+          setDetailsId(null);
+          onDuplicate(id);
+        }}
+      >
+        {detailed && <CampaignMetrics campaign={detailed} />}
+      </CampaignSheet>
     </Card>
   );
 }
@@ -2496,7 +2521,7 @@ export function EmailPage({
   const [loadingCampaigns, setLoadingCampaigns] = useState(false);
   const [senderStatus, setSenderStatus] = useState<SenderStatus | null>(null);
   const [openDraft, setOpenDraft] = useState<string | null>(null);
-  const [resume, setResume] = useState<{ id: string; nonce: number } | null>(null);
+  const [resume, setResume] = useState<ResumeRequest | null>(null);
 
   useEffect(() => {
     if (!active) return;
@@ -2537,7 +2562,11 @@ export function EmailPage({
 
   const resumeHandled = useCallback(() => setResume(null), []);
   const resumeDraft = useCallback((id: string) => {
-    setResume({ id, nonce: Date.now() });
+    setResume({ id, nonce: Date.now(), copy: false });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }, []);
+  const duplicate = useCallback((id: string) => {
+    setResume({ id, nonce: Date.now(), copy: true });
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
 
@@ -2594,6 +2623,7 @@ export function EmailPage({
           openDraft={openDraft}
           onChanged={refreshCampaigns}
           onResume={resumeDraft}
+          onDuplicate={duplicate}
         />
       )}
     </section>

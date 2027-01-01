@@ -22,7 +22,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ATTEMPTS: u32 = 4;
 const IMPORT_CHUNK_ROWS: usize = 20_000;
 const SAMPLE_SIZE: usize = 5;
-const SYNC_PAGE_LIMIT: usize = 200;
+const SYNC_PAGE_LIMIT: usize = 100;
 const CONSENT_EVIDENCE: &str = "Indirizzi email istituzionali pubblicati dagli enti stessi su fonti pubbliche (siti ufficiali e registri della pubblica amministrazione), usati per comunicazioni professionali pertinenti alla loro attività.";
 const UPLOAD_EVIDENCE: &str = "Elenco di destinatari caricato dal mittente, che ha confermato di poter scrivere a questi indirizzi.";
 const PERSONAL_EVIDENCE: &str = "Contatti personali presenti nella rubrica del mittente, che li ha scelti come destinatari e ha confermato di poter scrivere loro.";
@@ -2688,7 +2688,6 @@ pub(crate) struct CampaignSummary {
     plan_days: Option<usize>,
     pacing: Option<CampaignPacingInfo>,
     stats: Option<CampaignStats>,
-    held_back: Option<i64>,
     guard: Option<String>,
 }
 
@@ -2752,6 +2751,19 @@ fn reason_text(value: &Value) -> Option<String> {
     }
 }
 
+fn waiting_label(reason: &str) -> &str {
+    match reason {
+        "pacing_window" => "Lotto di oggi completato",
+        "ses_daily_quota" | "hosted_daily_quota" => "Limite giornaliero raggiunto",
+        "list_probe" => "Verifica dei primi invii",
+        "balance" => "Credito Nightmail esaurito",
+        "feedback_lag" => "In attesa degli esiti",
+        "ramp" => "Aumento graduale",
+        "link_record" => "Link in attivazione",
+        other => other,
+    }
+}
+
 pub(crate) fn campaign_summary(campaign: &Value) -> CampaignSummary {
     let delivery = &campaign["delivery"];
     let counts = campaign["counts"]["byStatus"]
@@ -2793,7 +2805,8 @@ pub(crate) fn campaign_summary(campaign: &Value) -> CampaignSummary {
             .as_str()
             .map(str::to_owned),
         waiting: reason_text(&delivery["waiting"]["reason"])
-            .or_else(|| reason_text(&delivery["waiting"])),
+            .or_else(|| reason_text(&delivery["waiting"]))
+            .map(|reason| waiting_label(&reason).to_owned()),
         pause_reason: reason_text(&delivery["pauseReason"]),
         error: reason_text(&delivery["error"]),
         pacing,
@@ -4071,13 +4084,12 @@ pub(crate) async fn attach_email_audience(
     .await?;
     let uploaded = emails.len();
     emails.extend(database);
-    let (emails, held_back) = warmup_share(emails, &sender);
     let (from_list, from_database) = emails.split_at(uploaded.min(emails.len()));
     let (from_people, from_database): (Vec<String>, Vec<String>) = from_database
         .iter()
         .cloned()
         .partition(|email| personal.contains(email));
-    let mut summary = attach_audience(
+    let summary = attach_audience(
         &nightmail,
         &campaign_id,
         &[
@@ -4087,7 +4099,6 @@ pub(crate) async fn attach_email_audience(
         ],
     )
     .await?;
-    summary.held_back = (held_back > 0).then_some(held_back as i64);
     let handle = app.clone();
     let id = campaign_id.clone();
     crate::database::blocking(move || record_attached(&*open_db(&handle)?, &id, &emails)).await?;
@@ -4103,18 +4114,6 @@ pub(crate) fn sending_blocked(sender: &SenderStatus) -> Option<String> {
         ),
         _ => None,
     }
-}
-
-pub(crate) fn warmup_share(emails: Vec<String>, sender: &SenderStatus) -> (Vec<String>, usize) {
-    if !sender.warming_up || sender.needed <= 0 {
-        return (emails, 0);
-    }
-    let room = (sender.needed - sender.sent).max(0) as usize;
-    if room == 0 || emails.len() <= room {
-        return (emails, 0);
-    }
-    let held_back = emails.len() - room;
-    (emails.into_iter().take(room).collect(), held_back)
 }
 
 pub(crate) fn record_attached(
@@ -4160,6 +4159,108 @@ pub(crate) fn forget_attached(db: &Connection, campaign_id: &str) -> Result<(), 
     )
     .map(|_| ())
     .map_err(|error| error.to_string())
+}
+
+const UNSENT_STATUSES: [&str; 5] = [
+    "queued",
+    "canceled",
+    "suppressed",
+    "rejected",
+    "rendering_failed",
+];
+
+fn reached_count(counts: &BTreeMap<String, i64>) -> usize {
+    counts
+        .iter()
+        .filter(|(status, _)| !UNSENT_STATUSES.contains(&status.as_str()))
+        .map(|(_, count)| (*count).max(0) as usize)
+        .sum()
+}
+
+fn launched_count(db: &Connection, campaign_id: &str) -> Result<usize, String> {
+    ensure_send_log(db)?;
+    db.query_row(
+        "SELECT COUNT(*) FROM email_campaign_sends WHERE campaign_id=?1 AND launched_at IS NOT NULL",
+        params![campaign_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count.max(0) as usize)
+    .map_err(|error| error.to_string())
+}
+
+fn release_unsent(
+    db: &mut Connection,
+    campaign_id: &str,
+    reached: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let tx = db.transaction().map_err(|error| error.to_string())?;
+    let logged = {
+        let mut statement = tx
+            .prepare(
+                "SELECT email FROM email_campaign_sends WHERE campaign_id=?1 AND launched_at IS NOT NULL",
+            )
+            .map_err(|error| error.to_string())?;
+        statement
+            .query_map(params![campaign_id], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?
+    };
+    for email in logged.iter().filter(|email| !reached.contains(*email)) {
+        tx.execute(
+            "UPDATE email_campaign_sends SET launched_at=NULL WHERE campaign_id=?1 AND email=?2",
+            params![campaign_id, email],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    tx.commit().map_err(|error| error.to_string())
+}
+
+async fn reached_recipients(
+    nightmail: &Nightmail,
+    campaign_id: &str,
+) -> Result<std::collections::HashSet<String>, String> {
+    let mut reached = std::collections::HashSet::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = recipient_page(nightmail, campaign_id, None, cursor.as_deref()).await?;
+        reached.extend(
+            page.recipients
+                .into_iter()
+                .filter(|recipient| !UNSENT_STATUSES.contains(&recipient.status.as_str()))
+                .map(|recipient| recipient.email),
+        );
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(reached);
+        }
+    }
+}
+
+async fn release_canceled(
+    app: &tauri::AppHandle,
+    nightmail: &Nightmail,
+    campaign: &CampaignSummary,
+) -> Result<(), String> {
+    let expected = reached_count(&campaign.counts);
+    let handle = app.clone();
+    let id = campaign.id.clone();
+    let logged =
+        crate::database::blocking(move || launched_count(&*open_db(&handle)?, &id)).await?;
+    if logged <= expected {
+        return Ok(());
+    }
+    let reached = reached_recipients(nightmail, &campaign.id).await?;
+    if reached.len() < expected {
+        return Ok(());
+    }
+    let handle = app.clone();
+    let id = campaign.id.clone();
+    crate::database::blocking(move || {
+        let mut db = open_db(&handle)?;
+        release_unsent(&mut db, &id, &reached)
+    })
+    .await
 }
 
 pub(crate) async fn attach_audience(
@@ -4522,6 +4623,9 @@ pub(crate) async fn list_email_campaigns(
             summary.stats = Some(campaign_stats(&value));
         }
     }
+    for summary in summaries.iter().filter(|s| s.state == "canceled") {
+        let _ = release_canceled(&app, &nightmail, summary).await;
+    }
     let handle = app.clone();
     let mut guarded =
         crate::database::blocking(move || guarded_campaigns(&*open_db(&handle)?)).await?;
@@ -4552,6 +4656,164 @@ pub(crate) async fn list_email_campaigns(
             .await?;
     }
     Ok(summaries)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CampaignDetails {
+    subject: String,
+    html: String,
+    categories: Vec<AreaCount>,
+    areas: Vec<AreaCount>,
+}
+
+fn sorted_counts(counts: BTreeMap<String, i64>) -> Vec<AreaCount> {
+    let mut groups: Vec<AreaCount> = counts
+        .into_iter()
+        .map(|(name, count)| AreaCount {
+            name,
+            count: count.max(0) as usize,
+        })
+        .collect();
+    groups.sort_by_key(|group| std::cmp::Reverse(group.count));
+    groups
+}
+
+fn campaign_breakdown(
+    db: &Connection,
+    campaign_id: &str,
+) -> Result<(Vec<AreaCount>, Vec<AreaCount>), String> {
+    ensure_send_log(db)?;
+    let mut statement = db
+        .prepare(
+            "SELECT max(coalesce(category,'')), max(coalesce(subcategory,'')), \
+             max(coalesce(nullif(regione,''),macroarea,'')) FROM contacts \
+             WHERE lower(email) IN (SELECT email FROM email_campaign_sends WHERE campaign_id=?1) \
+             GROUP BY lower(email)",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(params![campaign_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut categories = BTreeMap::new();
+    let mut areas = BTreeMap::new();
+    for row in rows {
+        let (category, subcategory, area) = row.map_err(|error| error.to_string())?;
+        let category = match (category.is_empty(), subcategory.is_empty()) {
+            (true, _) => "Senza categoria".to_owned(),
+            (false, true) => category,
+            (false, false) => format!("{category} › {subcategory}"),
+        };
+        let area = if area.is_empty() {
+            "Zona sconosciuta".to_owned()
+        } else {
+            area
+        };
+        *categories.entry(category).or_insert(0) += 1;
+        *areas.entry(area).or_insert(0) += 1;
+    }
+    Ok((sorted_counts(categories), sorted_counts(areas)))
+}
+
+#[tauri::command]
+pub(crate) async fn get_email_campaign_details(
+    app: tauri::AppHandle,
+    campaign_id: String,
+) -> Result<CampaignDetails, String> {
+    let (nightmail, _) = client(&app).await?;
+    let campaign_path = format!("/v1/campaigns/{campaign_id}");
+    let preview_path = format!("{campaign_path}/preview");
+    let (campaign, preview) =
+        tokio::join!(nightmail.get(&campaign_path), nightmail.get(&preview_path));
+    let message = loaded_draft(&campaign?);
+    let html = match preview {
+        Ok(preview) => {
+            let images = inline_images(&nightmail, &message.attachments).await;
+            resolve_cid_images(preview["html"].as_str().unwrap_or_default(), &images)
+        }
+        Err(_) => String::new(),
+    };
+    let (categories, areas) =
+        crate::database::blocking(move || campaign_breakdown(&*open_db(&app)?, &campaign_id))
+            .await?;
+    Ok(CampaignDetails {
+        subject: message.subject,
+        html,
+        categories,
+        areas,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CampaignRecipient {
+    id: String,
+    email: String,
+    status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CampaignRecipientPage {
+    recipients: Vec<CampaignRecipient>,
+    next_cursor: Option<String>,
+}
+
+async fn recipient_page(
+    nightmail: &Nightmail,
+    campaign_id: &str,
+    status: Option<&str>,
+    cursor: Option<&str>,
+) -> Result<CampaignRecipientPage, String> {
+    let mut path = format!(
+        "/v1/emails?limit={SYNC_PAGE_LIMIT}&campaignId={}",
+        urlencode(campaign_id)
+    );
+    for (key, value) in [("status", status), ("cursor", cursor)] {
+        if let Some(value) = value {
+            path.push_str(&format!("&{key}={}", urlencode(value)));
+        }
+    }
+    let page = nightmail.get(&path).await?;
+    let recipients = page["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|email| {
+            Some(CampaignRecipient {
+                id: email["id"].as_str()?.to_owned(),
+                email: email["to"][0].as_str()?.to_lowercase(),
+                status: email["status"].as_str()?.to_owned(),
+            })
+        })
+        .collect();
+    Ok(CampaignRecipientPage {
+        recipients,
+        next_cursor: page["nextCursor"].as_str().map(str::to_owned),
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn list_email_campaign_recipients(
+    app: tauri::AppHandle,
+    campaign_id: String,
+    status: Option<String>,
+    cursor: Option<String>,
+) -> Result<CampaignRecipientPage, String> {
+    let (nightmail, _) = client(&app).await?;
+    recipient_page(
+        &nightmail,
+        &campaign_id,
+        status.as_deref(),
+        cursor.as_deref(),
+    )
+    .await
 }
 
 pub(crate) const GUARD_MIN_ACCEPTED: i64 = 50;
@@ -5178,24 +5440,6 @@ mod tests {
     }
 
     #[test]
-    fn warmup_sends_only_the_evaluation_share() {
-        let emails: Vec<String> = (0..10).map(|i| format!("a{i}@example.it")).collect();
-        let warming = SenderStatus {
-            warming_up: true,
-            sent: 4,
-            needed: 10,
-            ..SenderStatus::default()
-        };
-        let (kept, held) = warmup_share(emails.clone(), &warming);
-        assert_eq!(
-            (kept.len(), held, kept[0].as_str()),
-            (6, 4, "a0@example.it")
-        );
-        let graded = SenderStatus::default();
-        assert_eq!(warmup_share(emails, &graded).1, 0);
-    }
-
-    #[test]
     fn sending_stops_when_nightmail_restricts_the_account() {
         let mut sender = SenderStatus::default();
         assert!(sending_blocked(&sender).is_none());
@@ -5396,6 +5640,136 @@ mod tests {
         let shown = content_problem(error);
         assert!(shown.contains("Invalid style value on <p>."), "{shown}");
         assert!(!shown.contains("getContentGuide"), "{shown}");
+    }
+
+    async fn paged_server(
+        answers: [&'static str; 2],
+    ) -> (Nightmail, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut targets: Vec<String> = Vec::new();
+            for answer in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut chunk = [0_u8; 4096];
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let text = String::from_utf8(request).unwrap();
+                targets.push(text.split_whitespace().nth(1).unwrap().to_owned());
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            targets
+        });
+        (Nightmail::new(base, "chiave".to_owned()).unwrap(), server)
+    }
+
+    #[tokio::test]
+    async fn contact_sync_follows_pages_within_the_nightmail_limit() {
+        let (nightmail, server) = paged_server([
+            r#"{"data":[{"email":"a@example.it"}],"nextCursor":"p/2"}"#,
+            r#"{"data":[{"email":"b@example.it"}],"nextCursor":null}"#,
+        ])
+        .await;
+        let mut found = Vec::new();
+        collect_contacts(&nightmail, "suppressed=true", "suppressed", &mut found)
+            .await
+            .unwrap();
+        let emails: Vec<&str> = found.iter().map(|(email, _)| email.as_str()).collect();
+        assert_eq!(emails, ["a@example.it", "b@example.it"]);
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "/v1/contacts?limit=100&suppressed=true",
+                "/v1/contacts?limit=100&suppressed=true&cursor=p%2F2",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn canceled_campaign_frees_only_who_received_nothing() {
+        let (nightmail, server) = paged_server([
+            r#"{"data":[{"id":"1","to":["A@example.it"],"status":"delivered"},{"id":"2","to":["b@example.it"],"status":"canceled"}],"nextCursor":"p2"}"#,
+            r#"{"data":[{"id":"3","to":["c@example.it"],"status":"bounced"}],"nextCursor":null}"#,
+        ])
+        .await;
+        let reached = reached_recipients(&nightmail, "c1").await.unwrap();
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "/v1/emails?limit=100&campaignId=c1",
+                "/v1/emails?limit=100&campaignId=c1&cursor=p2",
+            ]
+        );
+        let mut db = crate::test_support::migrated_db();
+        let all = ["a", "b", "c", "d"].map(|name| format!("{name}@example.it"));
+        for campaign in ["c1", "c2"] {
+            record_attached(&db, campaign, &all).unwrap();
+            mark_launched(&db, campaign).unwrap();
+        }
+        release_unsent(&mut db, "c1", &reached).unwrap();
+        assert_eq!(launched_count(&db, "c1").unwrap(), 2);
+        assert_eq!(launched_count(&db, "c2").unwrap(), 4);
+        let counts = BTreeMap::from([
+            ("delivered".to_owned(), 1),
+            ("bounced".to_owned(), 1),
+            ("canceled".to_owned(), 1),
+        ]);
+        assert_eq!(reached_count(&counts), 2);
+    }
+
+    #[test]
+    fn campaign_breakdown_groups_recipients_even_after_cancellation() {
+        let mut db = crate::test_support::migrated_db();
+        for (email, region) in [
+            ("a@example.it", "Lazio"),
+            ("b@example.it", "Lazio"),
+            ("c@example.it", ""),
+        ] {
+            db.execute(
+                "INSERT INTO contacts(id,email,email_local_part,email_domain,email_tld,status,validation_notes,source_file,category,regione) \
+                 VALUES(?1,?1,'x','example','.it','valid','[]','f.txt','Cultura',?2)",
+                params![email, region],
+            )
+            .unwrap();
+        }
+        let sent = ["a", "b", "c"].map(|name| format!("{name}@example.it"));
+        record_attached(&db, "c1", &sent).unwrap();
+        mark_launched(&db, "c1").unwrap();
+        release_unsent(&mut db, "c1", &std::collections::HashSet::new()).unwrap();
+        let (categories, areas) = campaign_breakdown(&db, "c1").unwrap();
+        let flat = |groups: Vec<AreaCount>| -> Vec<(String, usize)> {
+            groups.into_iter().map(|g| (g.name, g.count)).collect()
+        };
+        assert_eq!(flat(categories), [("Cultura".to_owned(), 3)]);
+        assert_eq!(
+            flat(areas),
+            [("Lazio".to_owned(), 2), ("Zona sconosciuta".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn waiting_campaigns_explain_themselves() {
+        let summary = campaign_summary(&json!({
+            "delivery": { "waiting": { "reason": "hosted_daily_quota", "until": "x" } }
+        }));
+        assert_eq!(
+            summary.waiting.as_deref(),
+            Some("Limite giornaliero raggiunto")
+        );
     }
 
     #[tokio::test]

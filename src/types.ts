@@ -589,8 +589,39 @@ export type CampaignSummary = {
   planDays: number | null;
   pacing: CampaignPacingInfo | null;
   stats: CampaignStats | null;
-  heldBack: number | null;
   guard: string | null;
+};
+
+export type GroupCount = { name: string; count: number };
+
+export type CampaignDetails = {
+  subject: string;
+  html: string;
+  categories: GroupCount[];
+  areas: GroupCount[];
+};
+
+export type RecipientStatus =
+  | "queued"
+  | "attempting"
+  | "accepted"
+  | "sent"
+  | "delivered"
+  | "bounced"
+  | "complained"
+  | "rejected"
+  | "rendering_failed"
+  | "delayed"
+  | "suppressed"
+  | "canceled"
+  | "acceptance_unknown"
+  | "simulated";
+
+export type CampaignRecipient = { id: string; email: string; status: string };
+
+export type CampaignRecipientPage = {
+  recipients: CampaignRecipient[];
+  nextCursor: string | null;
 };
 
 export type CampaignPacingInfo = {

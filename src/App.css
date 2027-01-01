@@ -3027,6 +3027,27 @@
 .email-campaign-note {
   color: var(--warning);
 }
+.campaign-message {
+  width: 100%;
+  height: 420px;
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  background: #fff;
+}
+.campaign-recipients {
+  margin: 10px 0;
+}
+.campaign-recipients li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+}
+.campaign-recipients li > span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .email-metrics-wrap {
   display: flex;
   max-width: 560px;

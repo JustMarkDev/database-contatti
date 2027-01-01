@@ -4,7 +4,9 @@ import type {
   AudienceChange,
   AudiencePreview,
   CampaignAudience,
+  CampaignDetails,
   CampaignPlan,
+  CampaignRecipientPage,
   CampaignSummary,
   ClientPreview,
   DraftReview,
@@ -98,5 +100,13 @@ export const setEmailCampaignPacing = (
 export const controlEmailCampaign = (campaignId: string, action: "pause" | "resume" | "cancel") =>
   invoke<CampaignSummary>("control_email_campaign", { campaignId, action });
 export const listEmailCampaigns = () => invoke<CampaignSummary[]>("list_email_campaigns");
+export const getCampaignDetails = (campaignId: string) =>
+  invoke<CampaignDetails>("get_email_campaign_details", { campaignId });
+export const listCampaignRecipients = (
+  campaignId: string,
+  status: string | null,
+  cursor: string | null,
+) =>
+  invoke<CampaignRecipientPage>("list_email_campaign_recipients", { campaignId, status, cursor });
 export const syncEmailSuppressions = () =>
   invoke<{ checked: number; added: number; pushed: number }>("sync_email_suppressions");

@@ -788,7 +788,6 @@ describe("EmailPage", () => {
               openRate: 0,
               clickRate: 0,
             },
-            heldBack: null,
             guard: null,
           },
         ];
@@ -802,6 +801,82 @@ describe("EmailPage", () => {
     expect(screen.getByText(/Rimandate 1/)).toBeVisible();
     expect(screen.getByText(/Rifiutate 1/)).toBeVisible();
     expect(screen.getByText(/Bloccate 1/)).toBeVisible();
+  });
+
+  it("opens a past campaign and duplicates it with its recipients", async () => {
+    backend();
+    const original = invoke.getMockImplementation();
+    window.localStorage.setItem(
+      "email.audiences.v1",
+      JSON.stringify({ old: { audience: plan.audience, summary: "Parrocchie" } }),
+    );
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "list_email_campaigns") {
+        return [
+          {
+            id: "old",
+            name: "Concerto di maggio",
+            state: "paused",
+            recipients: 480,
+            counts: { delivered: 100 },
+            createdAt: "2026-12-30T10:00:00Z",
+            pacing: null,
+            stats: null,
+          },
+        ];
+      }
+      if (command === "get_email_campaign_details") {
+        return {
+          subject: "Vi aspettiamo",
+          html: "<p>Ciao</p>",
+          categories: [{ name: "Enti religiosi › Parrocchie", count: 480 }],
+          areas: [{ name: "Lombardia", count: 300 }],
+        };
+      }
+      if (command === "list_email_campaign_recipients") {
+        return args?.cursor
+          ? {
+              recipients: [{ id: "e2", email: "b@example.it", status: "bounced" }],
+              nextCursor: null,
+            }
+          : {
+              recipients: [{ id: "e1", email: "a@example.it", status: "delivered" }],
+              nextCursor: "n",
+            };
+      }
+      if (command === "load_email_draft") {
+        return {
+          revision: 3,
+          name: "Concerto di maggio",
+          subject: "Vi aspettiamo",
+          previewText: "",
+          html: "<p>Ciao</p>",
+          attachments: [],
+        };
+      }
+      return original?.(command, args);
+    });
+    render(<EmailPage active onContactsChanged={() => undefined} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Dettagli" }));
+    const sheet = within(await screen.findByRole("dialog"));
+    expect(await sheet.findByText("Enti religiosi › Parrocchie")).toBeVisible();
+    expect(sheet.getByText("Vi aspettiamo")).toBeVisible();
+    expect(sheet.getByText("380")).toBeVisible();
+    expect(
+      within(sheet.getByRole("region", { name: "Filtri" })).getByText("Parrocchie"),
+    ).toBeVisible();
+    await userEvent.click(await sheet.findByRole("button", { name: "Altri" }));
+    expect(await sheet.findByText("b@example.it")).toBeVisible();
+    expect(sheet.getByText("a@example.it")).toBeVisible();
+    await userEvent.click(sheet.getByRole("button", { name: "Duplica" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("save_email_draft", {
+        draft: expect.objectContaining({ id: null, subject: "Vi aspettiamo" }),
+      }),
+    );
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("preview_campaign_audience", { audience: plan.audience }),
+    );
   });
 
   it("opens the HTML in the preview instead of a hidden panel", async () => {
