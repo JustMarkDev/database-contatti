@@ -59,6 +59,25 @@ pub(crate) fn pause(
     message: &str,
     now: i64,
 ) -> Result<Option<PausedSearch>, String> {
+    let Some((reason, resume_at)) = resume_after(db, message, now)? else {
+        return Ok(None);
+    };
+    let paused = PausedSearch {
+        query: query.trim().to_owned(),
+        plan,
+        reason,
+        resume_at,
+        paused_at: now,
+    };
+    crate::ai_registry::save_json_setting(db, KEY, &paused)?;
+    Ok(Some(paused))
+}
+
+pub(crate) fn resume_after(
+    db: &Connection,
+    message: &str,
+    now: i64,
+) -> Result<Option<(PauseReason, i64)>, String> {
     let Some(reason) = classify(message) else {
         return Ok(None);
     };
@@ -69,15 +88,7 @@ pub(crate) fn pause(
         }
         other => other,
     };
-    let paused = PausedSearch {
-        query: query.trim().to_owned(),
-        plan,
-        reason,
-        resume_at: resume_time(waits_for, quota_reset, now),
-        paused_at: now,
-    };
-    crate::ai_registry::save_json_setting(db, KEY, &paused)?;
-    Ok(Some(paused))
+    Ok(Some((reason, resume_time(waits_for, quota_reset, now))))
 }
 
 pub(crate) fn load(db: &Connection) -> Result<Option<PausedSearch>, String> {

@@ -201,6 +201,22 @@ export type SeedListView = {
   category: string | null;
   subcategory: string | null;
 };
+export type SiteTask = {
+  id: number;
+  kind: "find" | "read";
+  list_name: string | null;
+  running: boolean;
+  resume_at: number;
+  note: string | null;
+};
+export type ContextDevMonitor = {
+  directory_id: string;
+  name: string;
+  enabled: boolean;
+  pending_pages: number;
+  monthly_credits: number;
+  last_error: string | null;
+};
 export type SubcategoryCoverage = {
   category: string;
   subcategory: string;
@@ -285,7 +301,6 @@ export type LeadPlan = {
   subcategory: string | null;
   subcategories?: string[];
   regione: string | null;
-  source_ids: string[];
   web_query: string;
   note: string | null;
 };

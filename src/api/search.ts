@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { aiChoice } from "../features/opencodePrefs";
 import type {
+  ContextDevMonitor,
   ContextDevSettings,
   ContextDevUsage,
   ContextDevUsageHistory,
@@ -15,6 +16,7 @@ import type {
   SearchLeadList,
   SearchRunSummary,
   SeedListView,
+  SiteTask,
   SourceStatus,
   SourceTotals,
   SubcategoryCoverage,
@@ -103,8 +105,19 @@ export const getContextdevUsageHistory = () =>
 export const setContextdevSettings = (settings: ContextDevSettings) =>
   invoke<ContextDevSettings>("set_contextdev_settings", { settings });
 
-export const findSeedSites = (listName: string | null, limit: number) =>
-  invoke<number>("find_seed_sites", { listName, limit });
+export const listSiteTasks = () => invoke<SiteTask[]>("list_site_tasks");
+
+export const queueSiteTask = (kind: SiteTask["kind"], listName: string | null) =>
+  invoke<SiteTask[]>("queue_site_task", { kind, listName });
+
+export const removeSiteTask = (id: number) => invoke<SiteTask[]>("remove_site_task", { id });
+
+export const getContextdevMonitors = () => invoke<ContextDevMonitor[]>("get_contextdev_monitors");
+
+export const readMonitorUpdates = () => invoke<ContextDevMonitor[]>("read_monitor_updates");
+
+export const setContextdevMonitor = (directoryId: string, enabled: boolean) =>
+  invoke<ContextDevMonitor[]>("set_contextdev_monitor", { directoryId, enabled });
 
 export const addContactSeeds = (
   category: string | null,

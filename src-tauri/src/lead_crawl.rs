@@ -11,7 +11,7 @@ use futures::StreamExt;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use tauri::Emitter;
 
 const MAX_EXPLORE_SITES: usize = 500;
@@ -23,6 +23,10 @@ const MAX_AI_DIRECTORY_PAGES: usize = 15;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
+static LAST_END: AtomicI64 = AtomicI64::new(0);
+const YIELD_STEPS: usize = 240;
+const YIELD_STEP: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub(crate) const AI_LIMIT_STOP: &str = "Ricerca fermata per limite OpenCode";
 
@@ -38,11 +42,25 @@ pub(crate) fn cancelled() -> bool {
     CANCEL.load(Ordering::Relaxed)
 }
 
-pub(crate) fn start_job() -> Result<RunningGuard, String> {
+pub(crate) fn quiet_for(seconds: i64) -> bool {
+    !crawl_running() && chrono::Utc::now().timestamp() - LAST_END.load(Ordering::SeqCst) >= seconds
+}
+
+pub(crate) async fn start_job(background: bool) -> Result<RunningGuard, String> {
+    if !background && crawl_running() && BACKGROUND.load(Ordering::SeqCst) {
+        cancel_lead_crawl();
+        for _ in 0..YIELD_STEPS {
+            if !crawl_running() {
+                break;
+            }
+            tokio::time::sleep(YIELD_STEP).await;
+        }
+    }
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err("Un'esplorazione è già in corso: fermala o attendi la fine.".to_owned());
     }
     CANCEL.store(false, Ordering::SeqCst);
+    BACKGROUND.store(background, Ordering::SeqCst);
     Ok(RunningGuard)
 }
 
@@ -50,6 +68,7 @@ pub(crate) async fn open_context(
     app: &tauri::AppHandle,
     request_cap: u64,
     tags: &[&str],
+    free_only: bool,
 ) -> Result<ContextDev, String> {
     let (auth, settings, quota) = crate::database::blocking({
         let app = app.clone();
@@ -66,7 +85,7 @@ pub(crate) async fn open_context(
     let keyless = settings.keyless_first.then_some(quota);
     let mut all_tags = vec!["database-contatti"];
     all_tags.extend_from_slice(tags);
-    let Some(auth) = auth else {
+    let Some(auth) = auth.filter(|_| !free_only || keyless.is_none()) else {
         let Some(quota) = keyless else {
             return Err(
                 "Aggiungi la chiave API context.dev nelle Impostazioni, oppure attiva le letture gratuite."
@@ -1453,6 +1472,8 @@ pub(crate) struct CrawlJob {
     pub(crate) max_credits: u64,
     pub(crate) ai_model: String,
     pub(crate) ai_effort: Option<String>,
+    pub(crate) background: bool,
+    pub(crate) free_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1472,6 +1493,7 @@ pub(crate) struct RunningGuard;
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
+        LAST_END.store(chrono::Utc::now().timestamp(), Ordering::SeqCst);
         RUNNING.store(false, Ordering::SeqCst);
     }
 }
@@ -1800,7 +1822,7 @@ pub(crate) async fn crawl_urls(
     job: CrawlJob,
     seeds: Vec<SeedRow>,
 ) -> Result<SearchRunSummary, String> {
-    let _guard = start_job()?;
+    let _guard = start_job(job.background).await?;
 
     let mut hosts: BTreeMap<String, (Vec<String>, SeedRow)> = BTreeMap::new();
     for seed in seeds {
@@ -1826,7 +1848,7 @@ pub(crate) async fn crawl_urls(
     let label = job.label.clone();
     let (kind, source_id) = (job.kind, job.source_id.clone());
     let (ai_model, ai_effort) = (job.ai_model.clone(), job.ai_effort.clone());
-    let context = open_context(&app, job.max_credits, &["crawl", kind]).await?;
+    let context = open_context(&app, job.max_credits, &["crawl", kind], job.free_only).await?;
     let concurrency = context.concurrency();
     let cursor_source = job.source_id.clone();
     let cursors = if job.directory.is_some() {
@@ -2096,9 +2118,15 @@ pub(crate) async fn crawl_urls(
     };
     let run_credits = context.credits_used();
     close_context(&app, &context, Some(&run_id)).await?;
+    let finished_source = cursor_source
+        .clone()
+        .filter(|_| halted.is_none() && !cancelled);
     crate::database::blocking(move || {
         let db = open_db(&finish_app)?;
         finish_run(&db, &finish_run_id, status, page_count, pdf_found, &errors)?;
+        if let Some(source_id) = finished_source.as_deref() {
+            crate::contextdev_monitors::clear_pending(&db, source_id)?;
+        }
         db.execute(
             "UPDATE search_runs SET credits_used=?2 WHERE id=?1",
             params![finish_run_id, run_credits as i64],
@@ -2159,11 +2187,7 @@ pub(crate) async fn plan_lead_request(
         ai_effort.as_deref(),
     )
     .map_err(|error| format!("IA non disponibile: {error}"))?;
-    let sources: Vec<_> = DIRECTORIES
-        .iter()
-        .map(|entry| (entry.id, entry.name, entry.note))
-        .collect();
-    ai.plan_request(&request, &sources, &context.unwrap_or_default())
+    ai.plan_request(&request, &context.unwrap_or_default())
         .await
 }
 
@@ -2255,6 +2279,10 @@ pub(crate) struct ExploreRequest {
     pub(crate) max_credits: u64,
     pub(crate) ai_model: Option<String>,
     pub(crate) ai_effort: Option<String>,
+    #[serde(skip)]
+    pub(crate) background: bool,
+    #[serde(skip)]
+    pub(crate) free_only: bool,
 }
 
 impl Default for ExploreRequest {
@@ -2270,6 +2298,8 @@ impl Default for ExploreRequest {
             max_credits: 0,
             ai_model: None,
             ai_effort: None,
+            background: false,
+            free_only: false,
         }
     }
 }
@@ -2314,7 +2344,7 @@ pub(crate) async fn explore_seeds(
     })
     .await?;
     if seeds.is_empty() {
-        return Err("Nessun sito da esplorare in questo elenco".to_owned());
+        return Err(NO_SITES_LEFT.to_owned());
     }
     crawl_urls(
         app,
@@ -2331,6 +2361,8 @@ pub(crate) async fn explore_seeds(
             max_credits: request.max_credits,
             ai_model: request.ai_model.unwrap_or_default(),
             ai_effort: request.ai_effort,
+            background: request.background,
+            free_only: request.free_only,
         },
         seeds,
     )
@@ -2411,6 +2443,8 @@ pub(crate) async fn explore_directory(
             max_credits: request.max_credits,
             ai_model: request.ai_model.unwrap_or_default(),
             ai_effort: request.ai_effort,
+            background: false,
+            free_only: false,
             directory: Some(DirectoryInfo {
                 list_name: format!("Elenco: {name}"),
                 category: category.clone(),
@@ -2436,7 +2470,7 @@ async fn import_directory_csv(
     source: &LeadDirectory,
     data_url: &str,
 ) -> Result<SearchRunSummary, String> {
-    let _guard = start_job()?;
+    let _guard = start_job(false).await?;
     let text = fetch_directory_csv(data_url).await?;
     let now = chrono::Utc::now().to_rfc3339();
     let geography = crate::database::blocking({
@@ -2467,7 +2501,7 @@ async fn import_directory_dataset(
     dataset: crate::public_datasets::Dataset,
     data_url: &str,
 ) -> Result<SearchRunSummary, String> {
-    let _guard = start_job()?;
+    let _guard = start_job(false).await?;
     let download_url = if dataset.file_prefix().is_some() {
         let listing = fetch_directory_bytes(data_url, MAX_DIRECTORY_CSV_BYTES, 300).await?;
         let (html, _) = crate::parsing::decode_text(&listing);
@@ -2527,6 +2561,7 @@ async fn record_directory_import(
         )?;
         let inserted = append_leads(&db, &run_id, leads)?;
         finish_run(&db, &run_id, "completed", 1, 0, &[])?;
+        crate::contextdev_monitors::clear_pending(&db, &source_id)?;
         Ok((run_id, inserted))
     })
     .await?;
@@ -2713,13 +2748,20 @@ fn directory_leads_from_csv(
     Ok(leads)
 }
 
-#[tauri::command]
+pub(crate) const NO_NAMES_LEFT: &str = "Nessun ente senza sito in questo elenco";
+pub(crate) const NO_SITES_LEFT: &str = "Nessun sito da esplorare in questo elenco";
+
+pub(crate) struct FoundSites {
+    pub(crate) checked: usize,
+    pub(crate) readable: usize,
+}
+
 pub(crate) async fn find_seed_sites(
     app: tauri::AppHandle,
     list_name: Option<String>,
     limit: usize,
-) -> Result<usize, String> {
-    let list_name = clean(list_name);
+    free_only: bool,
+) -> Result<FoundSites, String> {
     let read_app = app.clone();
     let read_list = list_name.clone();
     let pending = crate::database::blocking(move || {
@@ -2748,10 +2790,10 @@ pub(crate) async fn find_seed_sites(
     })
     .await?;
     if pending.is_empty() {
-        return Err("Nessun ente senza sito in questo elenco".to_owned());
+        return Err(NO_NAMES_LEFT.to_owned());
     }
-    let _job = start_job()?;
-    let context = open_context(&app, 0, &["find-sites"]).await?;
+    let _job = start_job(true).await?;
+    let context = open_context(&app, 0, &["find-sites"], free_only).await?;
     let (found, errors) = crate::lead_candidates::find_sites(&app, &context, &pending).await?;
     close_context(&app, &context, None).await?;
     let report = crate::lead_candidates::DiscoveryReport {
@@ -2761,6 +2803,7 @@ pub(crate) async fn find_seed_sites(
         ..Default::default()
     };
     let stop = context.stop_reason();
+    let checked = found.len();
     let (found, errors) = (std::sync::Arc::new(found), std::sync::Arc::new(errors));
     let readable = crate::database::blocking_patient(move || {
         let db = open_db(&app)?;
@@ -2782,7 +2825,7 @@ pub(crate) async fn find_seed_sites(
         Some(reason) if reason != ContextError::BudgetReached => {
             Err(format!("Ricerca dei siti fermata: {reason}"))
         }
-        _ => Ok(readable),
+        _ => Ok(FoundSites { checked, readable }),
     }
 }
 
@@ -3446,6 +3489,8 @@ mod tests {
             context: LeadContext::default(),
         };
         let job = CrawlJob {
+            background: false,
+            free_only: false,
             label: "test".to_owned(),
             kind: "crawl",
             source_id: None,
@@ -3513,6 +3558,8 @@ mod tests {
             },
         };
         let job = CrawlJob {
+            background: false,
+            free_only: false,
             label: "test".to_owned(),
             kind: "crawl",
             source_id: None,
@@ -3615,6 +3662,8 @@ mod tests {
             ),
         ];
         let job = CrawlJob {
+            background: false,
+            free_only: false,
             label: "test".to_owned(),
             kind: "crawl",
             source_id: None,
@@ -3669,6 +3718,8 @@ mod tests {
         };
         let seed = SeedRow::default();
         let job = CrawlJob {
+            background: false,
+            free_only: false,
             label: "test".to_owned(),
             kind: "crawl",
             source_id: None,
@@ -3724,6 +3775,8 @@ mod tests {
             },
         };
         let job = CrawlJob {
+            background: false,
+            free_only: false,
             label: "test".to_owned(),
             kind: "crawl",
             source_id: None,

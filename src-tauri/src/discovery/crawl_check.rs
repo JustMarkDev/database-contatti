@@ -138,6 +138,8 @@ fn job() -> CrawlJob {
         max_credits: 0,
         ai_model: String::new(),
         ai_effort: None,
+        background: false,
+        free_only: false,
     }
 }
 

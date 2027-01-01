@@ -105,6 +105,11 @@ Il database resta sul computer, ma alcune funzioni inviano dati all'esterno:
 
 - **Completa i dati** invia i contatti a SubQ Snap e, quando serve una nuova
   etichetta, a OpenCode.
+- **Cerca** legge i siti già noti e, se non trova indirizzi nuovi, ne cerca altri sul
+  web. Gli elenchi di **Fonti** li importi solo tu.
+- **Siti in coda**: le liste restano in coda finché non sono finite. Il primo giro usa
+  anche i crediti, poi solo le letture gratuite. Finite quelle, riprende il giorno dopo.
+- **Monitoraggio**: spento di default. Ogni elenco attivo consuma crediti context.dev.
 - **Cerca** invia a context.dev ricerche e indirizzi dei siti, mai il database. Il
   testo dei siti può arrivare a SubQ Snap e al modello OpenCode scelto.
 - **Email** usa l'IA per preparare il messaggio e Nightmail per inviarlo.
@@ -116,7 +121,9 @@ Il database resta sul computer, ma alcune funzioni inviano dati all'esterno:
   Ogni lotto mescola punteggi alti e bassi. Chi è stato contattato negli ultimi 30
   giorni viene saltato, salvo togliere la spunta.
 - **Punteggio**: 40 punti su 100 dipendono da quanto è probabile che l'email arrivi.
-  Gli indirizzi copiati male o con refusi nel dominio non ricevono campagne.
+  Gli indirizzi copiati male o con refusi nel dominio non ricevono campagne: l'app
+  corregge quelli evidenti e recupera i contatti finiti in blacklist solo perché la
+  casella era sbagliata. Disiscritti, spam e blacklist caricate non si toccano.
 - La verifica dei domini fa richieste DNS.
 - Il controllo degli aggiornamenti contatta GitHub, senza dati dei contatti.
 

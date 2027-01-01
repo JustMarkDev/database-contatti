@@ -148,8 +148,8 @@ fn tools() -> Value {
             "name": "start_contact_search",
             "description": "Ask the Database Contatti app to run a contact search now, the same as its \
                 Cerca contatti page: `request` is Italian natural language (e.g. \"pro loco in \
-                Lombardia\"). The app plans categories, reads known sites, directories and the web, \
-                and stores the addresses found as search results. Returns a task: poll get_task until \
+                Lombardia\"). The app plans categories, reads known sites, looks for new ones on the web \
+                (never the Fonti lists, which the user imports) and stores the addresses found as search results. Returns a task: poll get_task until \
                 status is done or failed (a search can take many minutes), then use list_search_runs \
                 and list_found_contacts. Tasks run one at a time and only while the app is open; a \
                 queued task waits for the app to be idle. The search stops if OpenCode hits its limit.",

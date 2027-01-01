@@ -4977,6 +4977,9 @@ pub(crate) fn record_suppressions(
                 params![key, now, reason, source],
             )
             .map_err(|error| error.to_string())?;
+        if crate::address_repair::mailbox_gone(source, reason) {
+            crate::address_repair::archive_contact(&tx, &key)?;
+        }
         crate::blacklist::suppress_blacklisted_email(&tx, &key, source, &now)?;
     }
     tx.commit().map_err(|error| error.to_string())?;

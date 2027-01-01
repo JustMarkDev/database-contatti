@@ -2,14 +2,18 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   addContactSeeds,
   exploreDirectory,
-  exploreSeeds,
-  findSeedSites,
-  getContextdevSettings,
+  getContextdevMonitors,
   getSourceStatuses,
   getSourceTotals,
   listLeadDirectories,
   listSeedLists,
+  listSiteTasks,
+  queueSiteTask,
+  readMonitorUpdates,
+  removeSiteTask,
+  setContextdevMonitor,
 } from "../api/search";
+import { syncAutomationPrefs } from "../api/agentTasks";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
@@ -18,44 +22,35 @@ import { Input } from "../components/ui/input";
 import { Progress } from "../components/ui/progress";
 import { toast } from "../components/ui/toast";
 import { Icon } from "../components/Icon";
-import { loadExplorePrefs } from "../features/explorePrefs";
 import { PageTabs } from "../components/PageTabs";
 import { platform } from "../platform";
 import type {
+  ContextDevMonitor,
   CrawlProgress,
   LeadDirectory,
   SeedListView,
+  SiteTask,
   SourceStatus,
   SourceTotals,
 } from "../types";
 
 const MANUAL_LIST = "Siti aggiunti";
-const MAX_SITES_TO_FIND = 200;
 const MAX_GAP_SEEDS = 500;
-
-function exploreQueued(
-  listName: string | null,
-  pagesPerSite: number,
-  pdfsPerSite: number,
-  maxCredits: number,
-) {
-  return exploreSeeds({
-    listName,
-    category: null,
-    subcategory: null,
-    regione: null,
-    limit: 50,
-    maxPages: pagesPerSite,
-    maxPdfs: pdfsPerSite,
-    maxCredits,
-  });
-}
 
 type Props = {
   active: boolean;
   embedded?: boolean;
   onChanged?: () => void;
 };
+
+function taskStatus(task: SiteTask) {
+  if (task.running) return "In corso";
+  const at = new Date(task.resume_at * 1000);
+  if (at.getTime() <= Date.now()) return "In coda";
+  const time = at.toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" });
+  const today = at.toDateString() === new Date().toDateString();
+  return `Riprende ${today ? "alle" : "domani alle"} ${time}`;
+}
 
 function coverageLabel(entry: LeadDirectory) {
   return entry.regions?.length ? entry.regions.join(", ") : "Nazionale";
@@ -117,14 +112,16 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
   const [seedLists, setSeedLists] = useState<SeedListView[]>([]);
   const [totals, setTotals] = useState<SourceTotals | null>(null);
   const [statuses, setStatuses] = useState<SourceStatus[]>([]);
-  const [maxCredits, setMaxCredits] = useState(0);
+  const [tasks, setTasks] = useState<SiteTask[]>([]);
+  const [monitors, setMonitors] = useState<ContextDevMonitor[]>([]);
+  const [monitorBusy, setMonitorBusy] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<CrawlProgress | null>(null);
   const [sourceQuery, setSourceQuery] = useState("");
   const [sourceCategory, setSourceCategory] = useState("");
   const [showUsed, setShowUsed] = useState(false);
   const [showAllQueued, setShowAllQueued] = useState(false);
-  const [tab, setTab] = useState<"lists" | "sites">("lists");
+  const [tab, setTab] = useState<"lists" | "monitors" | "sites">("lists");
   const [refreshKey, setRefreshKey] = useState(0);
 
   const refresh = useCallback(() => setRefreshKey((value) => value + 1), []);
@@ -137,16 +134,20 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
       listSeedLists(),
       getSourceTotals(),
       getSourceStatuses(),
-      getContextdevSettings(),
+      listSiteTasks(),
+      getContextdevMonitors(),
     ])
-      .then(([nextDirectories, nextSeedLists, nextTotals, nextStatuses, nextSettings]) => {
-        if (!mounted) return;
-        setDirectories(nextDirectories);
-        setSeedLists(nextSeedLists);
-        setTotals(nextTotals);
-        setStatuses(nextStatuses);
-        setMaxCredits(nextSettings.max_credits_per_run);
-      })
+      .then(
+        ([nextDirectories, nextSeedLists, nextTotals, nextStatuses, nextTasks, nextMonitors]) => {
+          if (!mounted) return;
+          setDirectories(nextDirectories);
+          setSeedLists(nextSeedLists);
+          setTotals(nextTotals);
+          setStatuses(nextStatuses);
+          setTasks(nextTasks);
+          setMonitors(nextMonitors);
+        },
+      )
       .catch((error) => {
         if (mounted) toast.error(String(error));
       });
@@ -157,21 +158,44 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
 
   useEffect(() => {
     if (!active) return;
-    let unlisten: (() => void) | undefined;
+    let mounted = true;
+    readMonitorUpdates()
+      .then((next) => {
+        if (mounted) setMonitors(next);
+      })
+      .catch((error) => {
+        if (mounted) toast.error(String(error));
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [active]);
+
+  useEffect(() => {
+    if (!active) return;
     let cancelled = false;
+    const cleanups: (() => void)[] = [];
+    const keep = (cleanup: () => void) => {
+      if (cancelled) cleanup();
+      else cleanups.push(cleanup);
+    };
     void platform
       .listen<CrawlProgress>("lead-crawl-progress", (event) => {
         setProgress(event.payload.finished ? null : event.payload);
       })
-      .then((cleanup) => {
-        if (cancelled) cleanup();
-        else unlisten = cleanup;
-      });
+      .then(keep);
+    void platform
+      .listen<string | null>("site-queue-changed", (event) => {
+        if (event.payload) toast.info(event.payload);
+        refresh();
+        onChanged?.();
+      })
+      .then(keep);
     return () => {
       cancelled = true;
-      unlisten?.();
+      cleanups.forEach((cleanup) => cleanup());
     };
-  }, [active]);
+  }, [active, onChanged, refresh]);
 
   const statusById = new Map(statuses.map((row) => [row.source_id, row]));
   const wasUsed = (entry: LeadDirectory) => {
@@ -235,33 +259,45 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
     });
   }
 
-  async function findSites(list: SeedListView) {
-    const confirmed = await confirmDialog({
-      title: `Cercare i siti di ${list.list_name}?`,
-      description: `${list.without_site.toLocaleString("it-IT")} enti sono noti solo per nome. Una ricerca web per ciascuno, poi il sito viene controllato prima di leggerlo.`,
-      actionLabel: "Cerca",
-    });
-    if (!confirmed) return;
-    void perform(`Cerco i siti di ${list.list_name}`, async () => {
-      const found = await findSeedSites(list.list_name, MAX_SITES_TO_FIND);
-      return `${list.list_name}: ${found.toLocaleString("it-IT")} siti trovati da leggere`;
-    });
+  async function updateQueue(action: () => Promise<SiteTask[]>) {
+    try {
+      await syncAutomationPrefs();
+      setTasks(await action());
+    } catch (error) {
+      toast.error(String(error));
+    }
   }
 
-  async function readNewSites() {
-    if (!pendingSites) return;
-    const { pagesPerSite, pdfsPerSite } = loadExplorePrefs();
-    const confirmed = await confirmDialog({
-      title: `Leggere ${pendingSites.toLocaleString("it-IT")} siti?`,
-      description:
-        "L'app legge i siti in coda e salva gli indirizzi trovati. Puoi fermarla in qualsiasi momento dalla barra di avanzamento.",
-      actionLabel: "Leggi",
-    });
-    if (!confirmed) return;
-    void perform("Leggo i siti in coda", async () => {
-      const summary = await exploreQueued(null, pagesPerSite, pdfsPerSite, maxCredits);
-      return `${summary.lead_count.toLocaleString("it-IT")} indirizzi, ${summary.page_count.toLocaleString("it-IT")} pagine lette`;
-    });
+  async function toggleMonitor(monitor: ContextDevMonitor) {
+    setMonitorBusy(monitor.directory_id);
+    try {
+      setMonitors(await setContextdevMonitor(monitor.directory_id, !monitor.enabled));
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setMonitorBusy(null);
+    }
+  }
+
+  function queueAction(kind: SiteTask["kind"], listName: string | null, start: ReactNode) {
+    const task = tasks.find((row) => row.kind === kind && row.list_name === listName);
+    if (!task) return start;
+    return (
+      <div className="flex items-center gap-1.5">
+        <Badge variant="outline" title={task.note ?? undefined}>
+          {taskStatus(task)}
+        </Badge>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-label={`Ferma ${listName ?? "tutti i siti"}`}
+          onClick={() => void updateQueue(() => removeSiteTask(task.id))}
+        >
+          Ferma
+        </Button>
+      </div>
+    );
   }
 
   async function addGapSeeds() {
@@ -278,21 +314,6 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
     });
   }
 
-  async function readSeedList(list: SeedListView) {
-    if (!list.pending) return;
-    const { pagesPerSite, pdfsPerSite } = loadExplorePrefs();
-    const confirmed = await confirmDialog({
-      title: `Leggere la lista ${list.list_name}?`,
-      description: `${list.pending.toLocaleString("it-IT")} siti di questa lista sono ancora da leggere. L'app ne legge una parte e salva gli indirizzi trovati.`,
-      actionLabel: "Leggi",
-    });
-    if (!confirmed) return;
-    void perform(`Leggo ${list.list_name}`, async () => {
-      const summary = await exploreQueued(list.list_name, pagesPerSite, pdfsPerSite, maxCredits);
-      return `${list.list_name}: ${summary.lead_count.toLocaleString("it-IT")} indirizzi, ${summary.page_count.toLocaleString("it-IT")} pagine lette`;
-    });
-  }
-
   if (!active) return null;
 
   const body = (
@@ -303,15 +324,20 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
         onChange={setTab}
         tabs={[
           { value: "lists", label: "Elenchi", count: availableLists.length },
+          {
+            value: "monitors",
+            label: "Monitoraggio",
+            count: monitors.filter((monitor) => monitor.enabled).length,
+          },
           { value: "sites", label: "Siti in coda", count: totalSites },
         ]}
       />
 
-      {busy && (
+      {(busy || progress) && (
         <div className="px-5 pt-3">
           <Card className="gap-2 p-3" role="status">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <strong className="text-[13px] font-semibold">{busy}</strong>
+              <strong className="text-[13px] font-semibold">{busy ?? progress?.label}</strong>
               <span className="text-xs text-muted-foreground">
                 {progress
                   ? `${progress.done} di ${progress.total} siti, ${progress.leads.toLocaleString("it-IT")} contatti${progress.host ? ` · ${progress.host}` : ""}`
@@ -377,23 +403,65 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
                   description={entry.note}
                   meta={[wasUsed(entry) ? "Già usato" : "", coverageLabel(entry)]}
                   action={
-                    entry.data_url ? (
-                      <Button
-                        type="button"
-                        size="sm"
-                        onClick={() => addContacts(entry)}
-                        disabled={busy !== null}
-                        aria-label={`Aggiungi contatti da ${entry.name}`}
-                      >
-                        Aggiungi contatti
-                      </Button>
-                    ) : (
-                      <Badge variant="outline">Fonte per l'assistente</Badge>
-                    )
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => addContacts(entry)}
+                      disabled={busy !== null}
+                      aria-label={`Aggiungi contatti da ${entry.name}`}
+                    >
+                      Aggiungi contatti
+                    </Button>
                   }
                 />
               ))
             )}
+          </SectionCard>
+        </div>
+      ) : tab === "monitors" ? (
+        <div className="flex flex-col gap-4 px-5 py-4">
+          <SectionCard title="Monitoraggio">
+            {monitors.map((monitor) => {
+              const entry = directories?.find((item) => item.id === monitor.directory_id);
+              return (
+                <SourceRow
+                  key={monitor.directory_id}
+                  title={monitor.name}
+                  description={monitor.last_error ?? undefined}
+                  meta={[
+                    monitor.pending_pages
+                      ? `${monitor.pending_pages.toLocaleString("it-IT")} novità`
+                      : "",
+                    `${monitor.monthly_credits.toLocaleString("it-IT")} crediti/mese`,
+                  ]}
+                  action={
+                    <div className="flex items-center gap-2">
+                      {monitor.pending_pages > 0 && entry && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={() => addContacts(entry)}
+                          disabled={busy !== null}
+                          aria-label={`Leggi le novità di ${monitor.name}`}
+                        >
+                          Leggi
+                        </Button>
+                      )}
+                      <label className="settings-check">
+                        <input
+                          type="checkbox"
+                          aria-label={`Monitora ${monitor.name}`}
+                          checked={monitor.enabled}
+                          disabled={monitorBusy !== null}
+                          onChange={() => void toggleMonitor(monitor)}
+                        />
+                        {monitor.enabled ? "Attivo" : "Spento"}
+                      </label>
+                    </div>
+                  }
+                />
+              );
+            })}
           </SectionCard>
         </div>
       ) : (
@@ -411,14 +479,18 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
                 >
                   Aggiungi dai contatti
                 </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => void readNewSites()}
-                  disabled={busy !== null || pendingSites === 0}
-                >
-                  Leggi i siti in coda
-                </Button>
+                {queueAction(
+                  "read",
+                  null,
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => void updateQueue(() => queueSiteTask("read", null))}
+                    disabled={pendingSites === 0}
+                  >
+                    Leggi i siti in coda
+                  </Button>,
+                )}
               </div>
             }
           >
@@ -439,21 +511,24 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
                         ? `${list.to_verify.toLocaleString("it-IT")} da verificare`
                         : "",
                     ]}
-                    action={
+                    action={queueAction(
+                      "read",
+                      list.list_name,
                       list.pending > 0 ? (
                         <Button
                           type="button"
                           variant="outline"
                           size="sm"
-                          onClick={() => void readSeedList(list)}
-                          disabled={busy !== null}
+                          onClick={() =>
+                            void updateQueue(() => queueSiteTask("read", list.list_name))
+                          }
                         >
                           Leggi
                         </Button>
                       ) : (
                         <Badge variant="outline">Letta</Badge>
-                      )
-                    }
+                      ),
+                    )}
                   />
                 ))}
                 {siteQueues.length > 8 && (
@@ -490,17 +565,20 @@ export function SourcesPage({ active, embedded = false, onChanged }: Props) {
                       list.category ?? "",
                       list.subcategory ?? "",
                     ]}
-                    action={
+                    action={queueAction(
+                      "find",
+                      list.list_name,
                       <Button
                         type="button"
                         variant="outline"
                         size="sm"
-                        onClick={() => void findSites(list)}
-                        disabled={busy !== null}
+                        onClick={() =>
+                          void updateQueue(() => queueSiteTask("find", list.list_name))
+                        }
                       >
                         Trova i siti
-                      </Button>
-                    }
+                      </Button>,
+                    )}
                   />
                 ))}
                 {nameQueues.length > 8 && (

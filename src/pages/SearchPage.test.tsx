@@ -119,7 +119,6 @@ function defaultInvoke(command: string): Promise<unknown> {
         category: "Associazioni",
         subcategory: "CAI",
         regione: "Lombardia",
-        source_ids: ["dir-cai"],
         web_query: "CAI Lombardia",
       });
     case "discover_by_search":
@@ -355,14 +354,27 @@ describe("SearchPage", () => {
     expect(screen.getByText(/4 erano già in libreria o negli esclusi/)).toBeInTheDocument();
   });
 
-  it("still imports the free open-data source when credits are out, then pauses", async () => {
+  it("looks for new sites on the web and leaves the imported lists alone", async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === "explore_seeds") {
+        return Promise.resolve({ ...run, lead_count: 5, new_count: 0 });
+      }
+      return defaultInvoke(command);
+    });
+    await renderPage();
+    await sendMessage("pro loco in Lombardia");
+    await userEvent.click(await screen.findByRole("button", { name: /Avvia ricerca/ }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("discover_by_search", expect.anything()),
+    );
+    expect(invoke).not.toHaveBeenCalledWith("explore_directory", expect.anything());
+  });
+
+  it("pauses the search when credits are out", async () => {
     const resumeAt = Math.floor(Date.now() / 1000) + 3600;
     invoke.mockImplementation((command: string, args?: Record<string, unknown>) => {
       if (command === "explore_seeds") {
         return Promise.reject("Ricerca fermata: crediti context.dev esauriti: ricarica");
-      }
-      if (command === "explore_directory") {
-        return Promise.resolve({ ...run, lead_count: 7, new_count: 7, page_count: 1 });
       }
       if (command === "pause_search") {
         return Promise.resolve({
@@ -378,7 +390,6 @@ describe("SearchPage", () => {
     await renderPage();
     await sendMessage("pro loco in Lombardia");
     await userEvent.click(await screen.findByRole("button", { name: /Avvia ricerca/ }));
-    expect(await screen.findByText(/7 indirizzi nuovi/)).toBeInTheDocument();
     expect(await screen.findByText(/crediti context.dev sono finiti/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Riprendi ora" })).toBeInTheDocument();
     expect(invoke).not.toHaveBeenCalledWith("discover_by_search", expect.anything());
@@ -389,7 +400,6 @@ describe("SearchPage", () => {
       category: "Associazioni",
       subcategory: "CAI",
       regione: "Lombardia",
-      source_ids: [],
       web_query: "CAI Lombardia",
       note: null,
     };
@@ -450,7 +460,6 @@ describe("SearchPage", () => {
               ? ["Istituto comprensivo", "Secondaria di secondo grado"]
               : ["Istituto comprensivo", "Secondaria di secondo grado", "Infanzia", "Primaria"],
           regione: "Lombardia",
-          source_ids: [],
           web_query: "istituti comprensivi Lombardia",
           note: null,
         });
@@ -479,7 +488,6 @@ describe("SearchPage", () => {
           category: "Associazioni",
           subcategory: "CAI",
           regione: "Lombardia",
-          source_ids: [],
           web_query: "CAI Lombardia",
         });
       }

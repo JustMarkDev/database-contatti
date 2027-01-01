@@ -4,12 +4,10 @@ import {
   clearPausedSearch,
   discoverByMaps,
   discoverBySearch,
-  exploreDirectory,
   exploreSeeds,
   exportSearchLeadsTxt,
   getContextdevSettings,
   getLeadFilterOptions,
-  listLeadDirectories,
   listSearchLeads,
   listSeedLists,
   listSubcategoryCoverage,
@@ -50,7 +48,6 @@ import type {
   FieldFilter,
   LeadFilterOptions,
   LeadFilters,
-  LeadDirectory,
   LeadPlan,
   PausedSearch,
   PlanContext,
@@ -209,7 +206,6 @@ function emptyPlan(): LeadPlan {
     subcategory: null,
     subcategories: [],
     regione: null,
-    source_ids: [],
     web_query: "",
     note: null,
   };
@@ -472,7 +468,6 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
   const [target, setTarget] = useState<Target | null>(null);
   const [regione, setRegione] = useState("");
 
-  const [directories, setDirectories] = useState<LeadDirectory[]>([]);
   const [seedLists, setSeedLists] = useState<SeedListView[]>([]);
   const [coverage, setCoverage] = useState<SubcategoryCoverage[]>([]);
   const [settings, setSettings] = useState<ContextDevSettings | null>(null);
@@ -536,15 +531,9 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
     const report = (error: unknown) => {
       if (mounted.current) toast.error(String(error));
     };
-    void Promise.all([
-      listLeadDirectories(),
-      listSeedLists(),
-      listSubcategoryCoverage(null),
-      getContextdevSettings(),
-    ])
-      .then(([nextDirectories, nextSeedLists, nextCoverage, nextSettings]) => {
+    void Promise.all([listSeedLists(), listSubcategoryCoverage(null), getContextdevSettings()])
+      .then(([nextSeedLists, nextCoverage, nextSettings]) => {
         if (!mounted.current) return;
-        setDirectories(nextDirectories);
         setSeedLists(nextSeedLists);
         setCoverage(nextCoverage);
         setSettings(nextSettings);
@@ -661,9 +650,7 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
           rows.find((row) => row.category === plan.category && row.subcategory === subcategory),
         )
         .filter((row): row is NonNullable<typeof row> => Boolean(row));
-      const listedSources =
-        plan.source_ids.some((id) => directories.some((entry) => entry.id === id)) ||
-        hasSeedLists(plan.category, targets);
+      const listedSources = hasSeedLists(plan.category, targets);
       const entry = push({
         kind: "plan",
         plan,
@@ -723,26 +710,6 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
     return totals;
   }
 
-  async function explorePlanSources(plan: LeadPlan) {
-    let leads = 0;
-    let fresh = 0;
-    let pages = 0;
-    for (const sourceId of plan.source_ids) {
-      if (stopped.current) break;
-      try {
-        const summary = await exploreDirectory({ sourceId });
-        throwIfAiStopped(summary);
-        leads += summary.lead_count;
-        fresh += summary.new_count;
-        pages += summary.page_count;
-      } catch (error) {
-        if (String(error).startsWith(RUN_STOPPED)) throw error;
-        push({ kind: "error", text: String(error) });
-      }
-    }
-    return { lead_count: leads, new_count: fresh, page_count: pages };
-  }
-
   async function discoverWeb(plan: LeadPlan, subcategory: string) {
     if (!plan.category) return;
     const scope = {
@@ -778,7 +745,6 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
     runRef.current += 1;
     const none: RunTotals = { lead_count: 0, new_count: 0, page_count: 0 };
     let totals = none;
-    let extra = none;
     const state: { pause: PausedSearch | null } = { pause: null };
     const guarded = async <T,>(work: () => Promise<T>, fallback: T): Promise<T> => {
       try {
@@ -804,13 +770,7 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
         }
       };
       await readTargets();
-      if (!stopped.current && totals.lead_count === 0 && plan.source_ids.length > 0) {
-        extra = await guarded(() => explorePlanSources(plan), none);
-        if (!stopped.current && !state.pause) {
-          await readTargets();
-        }
-      }
-      if (!stopped.current && !state.pause && totals.lead_count + extra.lead_count === 0) {
+      if (!stopped.current && !state.pause && totals.new_count === 0) {
         for (const subcategory of targets) {
           if (stopped.current || state.pause) break;
           await discoverWeb(plan, subcategory);
@@ -819,9 +779,9 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
           await readTargets();
         }
       }
-      const found = totals.new_count + extra.new_count;
-      const known = totals.lead_count + extra.lead_count - found;
-      const pages = totals.page_count + extra.page_count;
+      const found = totals.new_count;
+      const known = totals.lead_count - found;
+      const pages = totals.page_count;
       if (found > 0 || !state.pause) {
         push({
           kind: "result",
@@ -882,28 +842,18 @@ export function SearchPage({ active, onContactsChanged, initialPaused = null }: 
       return;
     }
     if (busy !== null) return;
-    const sourceIds = directories
-      .filter(
-        (entry) =>
-          entry.category === target.category &&
-          entry.subcategory === target.subcategory &&
-          (!regione || !entry.regions || entry.regions.includes(regione)),
-      )
-      .map((entry) => entry.id);
     const plan: LeadPlan = {
       ...emptyPlan(),
       category: target.category,
       subcategory: target.subcategory,
       subcategories: [target.subcategory],
       regione: regione || null,
-      source_ids: sourceIds,
     };
     const rows = await refreshCoverage(plan.regione);
     const current = rows.find(
       (row) => row.category === plan.category && row.subcategory === plan.subcategory,
     );
-    const listedSources =
-      sourceIds.length > 0 || hasSeedLists(target.category, [target.subcategory]);
+    const listedSources = hasSeedLists(target.category, [target.subcategory]);
     push({ kind: "user", text: `Cerco ${target.subcategory} in ${regione || "tutta Italia"}` });
     const entry = push({
       kind: "plan",

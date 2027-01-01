@@ -749,6 +749,7 @@ struct AiFieldChangeList {
 }
 
 mod address_flaws;
+mod address_repair;
 mod agent_tasks;
 pub mod ai_batch;
 pub mod ai_cascade;
@@ -767,6 +768,7 @@ pub mod blacklist;
 mod classification_core;
 pub mod contacts;
 mod contextdev;
+mod contextdev_monitors;
 pub mod database;
 pub mod database_backup;
 pub mod deterministic_rules;
@@ -792,6 +794,7 @@ mod photo_text;
 mod public_datasets;
 pub mod schema;
 mod search_pause;
+mod site_queue;
 pub mod taxonomy;
 
 pub(crate) use ai_enrichment::{
@@ -843,6 +846,10 @@ pub fn run() {
             #[cfg(windows)]
             updater::start(app.handle().clone());
             agent_tasks::start(app.handle().clone());
+            tauri::async_runtime::spawn(site_queue::watch_site_tasks(app.handle().clone()));
+            tauri::async_runtime::spawn(contextdev_monitors::switch_off_automatic(
+                app.handle().clone(),
+            ));
             tauri::async_runtime::spawn(email_campaigns::watch_campaigns(app.handle().clone()));
             tauri::async_runtime::spawn(email_campaigns::delivery::watch_deliveries(
                 app.handle().clone(),
@@ -879,7 +886,12 @@ pub fn run() {
             lead_crawl::add_contact_seeds,
             lead_crawl::explore_seeds,
             lead_crawl::explore_directory,
-            lead_crawl::find_seed_sites,
+            site_queue::queue_site_task,
+            site_queue::list_site_tasks,
+            site_queue::remove_site_task,
+            contextdev_monitors::get_contextdev_monitors,
+            contextdev_monitors::read_monitor_updates,
+            contextdev_monitors::set_contextdev_monitor,
             lead_crawl::plan_lead_request,
             lead_crawl::cancel_lead_crawl,
             search_pause::pause_search,

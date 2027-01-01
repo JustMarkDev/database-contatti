@@ -721,6 +721,10 @@ impl ContextDev {
             })
     }
 
+    pub(crate) fn can_spend(&self) -> bool {
+        self.refusal(1).is_none()
+    }
+
     pub(crate) fn stop_reason(&self) -> Option<ContextError> {
         match self.refusal(1)? {
             error @ ContextError::BadRequest(_) => Some(error),
@@ -1735,6 +1739,9 @@ mod tests {
             .with_account_limit(true);
         assert_eq!(empty.refusal(1), Some(ContextError::UsageExceeded));
         assert_eq!(empty.stop_reason(), Some(ContextError::UsageExceeded));
+        let free = empty.with_keyless(KeylessQuota::default());
+        assert!(!free.can_spend(), "paid-only reads are off");
+        assert_eq!(free.stop_reason(), None, "free reads go on");
     }
 
     #[test]

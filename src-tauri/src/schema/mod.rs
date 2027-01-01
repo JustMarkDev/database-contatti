@@ -106,6 +106,8 @@ const MIGRATION_NAMES: [&str; LATEST_SCHEMA_VERSION as usize] = [
     "search-seed-queue-quality",
     "benchmark-result-escalation",
     "contact-score-by-deliverability",
+    "repair-addresses",
+    "site-tasks",
 ];
 
 pub(crate) fn run_ordered_migrations(db: &Connection, fail_at: Option<i64>) -> Result<(), String> {
@@ -289,6 +291,8 @@ fn apply_migration(db: &Connection, version: i64) -> Result<(), String> {
         87 => crate::lead_crawl::migrate_search_seed_origins(db),
         88 => migrate_benchmark_result_escalation(db),
         89 => migrate_contact_score_by_deliverability(db),
+        90 => crate::address_repair::migrate_repair_addresses(db),
+        91 => crate::site_queue::migrate_site_tasks(db),
         _ => Err(format!("unknown migration {version}")),
     }
 }
@@ -365,7 +369,7 @@ pub(crate) fn setup_schema(db: &Connection) -> Result<(), String> {
     run_ordered_migrations(db, None)
 }
 
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 89;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 91;
 
 pub(crate) const ACTIVE_TAXONOMY_VERSION: &str = "taxonomy-v1";
 

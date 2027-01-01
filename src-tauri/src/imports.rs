@@ -1291,8 +1291,10 @@ pub(crate) fn derive_imported_contacts(
             crate::schema::pec_predicate_sql("contacts")
     ))
     .map_err(|error| error.to_string())?;
-    crate::address_flaws::flag_contacts(tx, "WHERE id IN (SELECT contact_id FROM touched_contacts)")
-        .map(|_| ())
+    crate::address_repair::tidy_contacts(
+        tx,
+        "WHERE id IN (SELECT contact_id FROM touched_contacts)",
+    )
 }
 
 pub(crate) fn spreadsheet_safe(value: String) -> String {

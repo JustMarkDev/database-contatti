@@ -932,6 +932,7 @@ pub(crate) fn remove_blacklist_email(db: &Connection, email: &str) -> Result<boo
         )
         .map_err(|err| err.to_string())?;
     lift_blacklist_suppression(&tx, &key, &chrono::Utc::now().to_rfc3339())?;
+    crate::address_repair::restore_removed(&tx, &key)?;
     tx.commit().map_err(|err| err.to_string())?;
     println!(
         "[delete][blacklist_entry] email=\"{}\" suppression_lifted=true duration_ms={:.2}",

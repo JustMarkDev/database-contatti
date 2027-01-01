@@ -220,14 +220,14 @@ fn blocking<T: Send + 'static>(
 }
 
 fn add(totals: (i64, i64), summary: &crate::SearchRunSummary) -> (i64, i64) {
-    (totals.0 + summary.lead_count, totals.1 + summary.page_count)
+    (totals.0 + summary.new_count, totals.1 + summary.page_count)
 }
 
 fn add_pair(totals: (i64, i64), part: (i64, i64)) -> (i64, i64) {
     (totals.0 + part.0, totals.1 + part.1)
 }
 
-fn ai_stop(summary: &crate::SearchRunSummary) -> Option<String> {
+pub(crate) fn ai_stop(summary: &crate::SearchRunSummary) -> Option<String> {
     summary
         .errors
         .iter()
@@ -278,6 +278,7 @@ async fn read_all_sites(app: &tauri::AppHandle, scope: &SearchScope) -> Result<(
             max_credits: scope.max_credits,
             ai_model: scope.prefs.ai_model.clone(),
             ai_effort: scope.prefs.ai_effort.clone(),
+            ..crate::lead_crawl::ExploreRequest::default()
         };
         match crate::lead_crawl::explore_seeds(app.clone(), request).await {
             Ok(summary) => {
@@ -376,34 +377,6 @@ pub(crate) async fn run_contact_search(
             break;
         }
         totals = add_pair(totals, read_all_sites(app, scope).await?);
-    }
-    if totals.0 == 0 && !plan.source_ids.is_empty() {
-        for source_id in &plan.source_ids {
-            if crate::lead_crawl::cancelled() {
-                break;
-            }
-            let request = crate::lead_crawl::DirectoryRequest {
-                source_id: Some(source_id.clone()),
-                ai_model: prefs.ai_model.clone(),
-                ai_effort: prefs.ai_effort.clone(),
-                ..crate::lead_crawl::DirectoryRequest::default()
-            };
-            match crate::lead_crawl::explore_directory(app.clone(), request).await {
-                Ok(summary) => {
-                    if let Some(stop) = ai_stop(&summary) {
-                        return Err(stop);
-                    }
-                    totals = add(totals, &summary);
-                }
-                Err(error) => notes.push(format!("{source_id}: {error}")),
-            }
-        }
-        for scope in &scopes {
-            if crate::lead_crawl::cancelled() {
-                break;
-            }
-            totals = add_pair(totals, read_all_sites(app, scope).await?);
-        }
     }
     if totals.0 == 0 && !crate::lead_crawl::cancelled() {
         for scope in &scopes {

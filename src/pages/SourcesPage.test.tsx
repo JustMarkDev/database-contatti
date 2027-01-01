@@ -1,31 +1,39 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import type { LeadDirectory } from "../types";
+import type { ContextDevMonitor, LeadDirectory, SiteTask } from "../types";
 import { SourcesPage } from "./SourcesPage";
 
 const {
   addContactSeeds,
   exploreDirectory,
-  exploreSeeds,
-  findSeedSites,
-  getContextdevSettings,
+  getContextdevMonitors,
   getSourceStatuses,
   getSourceTotals,
   listLeadDirectories,
   listSeedLists,
+  listSiteTasks,
+  queueSiteTask,
+  readMonitorUpdates,
+  removeSiteTask,
+  setContextdevMonitor,
+  listeners,
   confirmDialog,
   toastSuccess,
 } = vi.hoisted(() => ({
   addContactSeeds: vi.fn(),
   exploreDirectory: vi.fn(),
-  exploreSeeds: vi.fn(),
-  findSeedSites: vi.fn(),
-  getContextdevSettings: vi.fn(),
+  getContextdevMonitors: vi.fn(),
   getSourceStatuses: vi.fn(),
   getSourceTotals: vi.fn(),
   listLeadDirectories: vi.fn(),
   listSeedLists: vi.fn(),
+  listSiteTasks: vi.fn(),
+  queueSiteTask: vi.fn(),
+  readMonitorUpdates: vi.fn(),
+  removeSiteTask: vi.fn(),
+  setContextdevMonitor: vi.fn(),
+  listeners: new Map<string, (event: { payload: unknown }) => void>(),
   confirmDialog: vi.fn(),
   toastSuccess: vi.fn(),
 }));
@@ -33,21 +41,28 @@ const {
 vi.mock("../api/search", () => ({
   addContactSeeds,
   exploreDirectory,
-  exploreSeeds,
-  findSeedSites,
-  getContextdevSettings,
+  getContextdevMonitors,
   getSourceStatuses,
   getSourceTotals,
   listLeadDirectories,
   listSeedLists,
+  listSiteTasks,
+  queueSiteTask,
+  readMonitorUpdates,
+  removeSiteTask,
+  setContextdevMonitor,
 }));
+vi.mock("../api/agentTasks", () => ({ syncAutomationPrefs: () => Promise.resolve() }));
 vi.mock("../components/ui/confirm-dialog", () => ({ confirmDialog }));
 vi.mock("../components/ui/toast", () => ({
   toast: { success: toastSuccess, error: vi.fn(), warning: vi.fn(), info: vi.fn() },
 }));
 vi.mock("../platform", () => ({
   platform: {
-    listen: () => Promise.resolve(() => {}),
+    listen: (name: string, handler: (event: { payload: unknown }) => void) => {
+      listeners.set(name, handler);
+      return Promise.resolve(() => {});
+    },
   },
 }));
 
@@ -83,6 +98,26 @@ const directories: LeadDirectory[] = [
   },
 ];
 
+const monitor = (changes: Partial<ContextDevMonitor> = {}): ContextDevMonitor => ({
+  directory_id: "dir-caritas",
+  name: "Caritas diocesane",
+  enabled: false,
+  pending_pages: 0,
+  monthly_credits: 5,
+  last_error: null,
+  ...changes,
+});
+
+const task = (changes: Partial<SiteTask> = {}): SiteTask => ({
+  id: 7,
+  kind: "find",
+  list_name: "Base: Comune",
+  running: false,
+  resume_at: 0,
+  note: null,
+  ...changes,
+});
+
 beforeEach(() => {
   vi.clearAllMocks();
   listLeadDirectories.mockResolvedValue(directories);
@@ -116,13 +151,9 @@ beforeEach(() => {
   getSourceStatuses.mockResolvedValue([
     { source_id: "dir-cai", imported: 5, archive: 340, visited_pages: 0, completed_at: null },
   ]);
-  getContextdevSettings.mockResolvedValue({
-    concurrency: 2,
-    maps_enabled: true,
-    reserve: 100,
-    max_credits_per_run: 500,
-    keyless_first: true,
-  });
+  listSiteTasks.mockResolvedValue([]);
+  getContextdevMonitors.mockResolvedValue([monitor()]);
+  readMonitorUpdates.mockResolvedValue([monitor()]);
   exploreDirectory.mockResolvedValue({
     run_id: "run-1",
     lead_count: 12,
@@ -130,14 +161,6 @@ beforeEach(() => {
     pdf_found: 0,
     errors: [],
   });
-  exploreSeeds.mockResolvedValue({
-    run_id: "run-2",
-    lead_count: 6,
-    page_count: 3,
-    pdf_found: 0,
-    errors: [],
-  });
-  findSeedSites.mockResolvedValue(3);
   addContactSeeds.mockResolvedValue(4);
   confirmDialog.mockResolvedValue(true);
 });
@@ -198,19 +221,40 @@ describe("SourcesPage", () => {
     expect(onChanged).not.toHaveBeenCalled();
   });
 
-  it("offers direct contact import only for dataset lists", async () => {
+  it("offers contact import for every list", async () => {
     await renderPage();
-    expect(
-      screen.getByRole("button", { name: "Aggiungi contatti da AVIS: tutte le sedi in Italia" }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("button", { name: "Aggiungi contatti da Caritas diocesane" }),
-    ).not.toBeInTheDocument();
-    expect(screen.getByText("Fonte per l'assistente")).toBeVisible();
-    await userEvent.click(screen.getByLabelText("Mostra elenchi già usati"));
-    expect(
-      screen.queryByRole("button", { name: "Aggiungi contatti da CAI: sezioni e sottosezioni" }),
-    ).not.toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Aggiungi contatti da Caritas diocesane" }),
+    );
+    await waitFor(() => expect(exploreDirectory).toHaveBeenCalledWith({ sourceId: "dir-caritas" }));
+  });
+
+  it("switches a monitor on and off", async () => {
+    setContextdevMonitor
+      .mockResolvedValueOnce([monitor({ enabled: true })])
+      .mockResolvedValueOnce([monitor()]);
+    await renderPage();
+    await userEvent.click(screen.getByRole("tab", { name: /Monitoraggio/ }));
+    const toggle = screen.getByLabelText("Monitora Caritas diocesane");
+    expect(toggle).not.toBeChecked();
+    expect(screen.getByText("5 crediti/mese")).toBeInTheDocument();
+    await userEvent.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(setContextdevMonitor).toHaveBeenLastCalledWith("dir-caritas", true);
+    await userEvent.click(toggle);
+    await waitFor(() => expect(toggle).not.toBeChecked());
+    expect(setContextdevMonitor).toHaveBeenLastCalledWith("dir-caritas", false);
+  });
+
+  it("reads the news of a monitored list", async () => {
+    readMonitorUpdates.mockResolvedValue([monitor({ enabled: true, pending_pages: 2 })]);
+    getContextdevMonitors.mockResolvedValue([monitor({ enabled: true, pending_pages: 2 })]);
+    await renderPage();
+    await userEvent.click(screen.getByRole("tab", { name: /Monitoraggio/ }));
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Leggi le novità di Caritas diocesane" }),
+    );
+    await waitFor(() => expect(exploreDirectory).toHaveBeenCalledWith({ sourceId: "dir-caritas" }));
   });
 
   it("sorts dataset lists first and then alphabetically", async () => {
@@ -250,26 +294,46 @@ describe("SourcesPage", () => {
     expect(screen.queryByText("Caritas diocesane")).not.toBeInTheDocument();
   });
 
-  it("reads the queued sites and finds missing sites in separate sections", async () => {
+  it("queues the sites to read and the names to look up", async () => {
+    queueSiteTask.mockResolvedValue([]);
     await renderPage();
     await userEvent.click(screen.getByRole("tab", { name: /Siti in coda/ }));
     expect(screen.getAllByText("Base: Comune")).toHaveLength(2);
     expect(screen.getByText("Enti senza sito da cercare · 2")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Leggi i siti in coda" }));
-    await waitFor(() =>
-      expect(exploreSeeds).toHaveBeenCalledWith(expect.objectContaining({ listName: null })),
-    );
+    await waitFor(() => expect(queueSiteTask).toHaveBeenLastCalledWith("read", null));
     await userEvent.click(screen.getByRole("button", { name: "Leggi" }));
-    await waitFor(() =>
-      expect(exploreSeeds).toHaveBeenCalledWith(
-        expect.objectContaining({ listName: "Base: Comune", limit: 50 }),
-      ),
-    );
+    await waitFor(() => expect(queueSiteTask).toHaveBeenLastCalledWith("read", "Base: Comune"));
+    queueSiteTask.mockResolvedValue([task()]);
     await userEvent.click(screen.getByRole("button", { name: "Trova i siti" }));
-    await waitFor(() => expect(findSeedSites).toHaveBeenCalledWith("Base: Comune", 200));
+    expect(queueSiteTask).toHaveBeenLastCalledWith("find", "Base: Comune");
+    expect(await screen.findByText("In coda")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Trova i siti" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Aggiungi dai contatti" }));
     await waitFor(() => expect(addContactSeeds).toHaveBeenCalledWith(null, null, null, 500));
     expect(toastSuccess).toHaveBeenCalledWith("4 siti aggiunti alla coda");
+  });
+
+  it("shows when a paused list resumes and lets it be stopped", async () => {
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    tomorrow.setHours(1, 2, 0, 0);
+    listSiteTasks.mockResolvedValue([task({ resume_at: tomorrow.getTime() / 1000 })]);
+    removeSiteTask.mockResolvedValue([]);
+    await renderPage();
+    await userEvent.click(screen.getByRole("tab", { name: /Siti in coda/ }));
+    expect(screen.getByText("Riprende domani alle 01:02")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Ferma Base: Comune" }));
+    expect(removeSiteTask).toHaveBeenCalledWith(7);
+    expect(await screen.findByRole("button", { name: "Trova i siti" })).toBeInTheDocument();
+  });
+
+  it("follows the queue while it works in the background", async () => {
+    await renderPage();
+    await userEvent.click(screen.getByRole("tab", { name: /Siti in coda/ }));
+    listSiteTasks.mockResolvedValue([task({ running: true })]);
+    listeners.get("site-queue-changed")?.({ payload: null });
+    expect(await screen.findByText("In corso")).toBeInTheDocument();
   });
 
   it("has no coverage, manual site or discovery tool sections", async () => {

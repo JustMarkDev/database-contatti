@@ -905,6 +905,14 @@ pub(crate) const DIRECTORIES: &[LeadDirectory] = &[
     ),
 ];
 
+pub(crate) fn is_listed_host(host: &str) -> bool {
+    let bare = |host: &str| host.trim_start_matches("www.").to_owned();
+    DIRECTORIES.iter().any(|entry| {
+        crate::discovery::url_host(entry.landing_url)
+            .is_some_and(|listed| bare(&listed) == bare(host))
+    })
+}
+
 #[tauri::command]
 pub(crate) fn list_lead_directories() -> Vec<LeadDirectory> {
     DIRECTORIES.to_vec()
@@ -913,6 +921,13 @@ pub(crate) fn list_lead_directories() -> Vec<LeadDirectory> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_the_user_imports_are_not_offered_as_new_sites() {
+        assert!(is_listed_host("www.cai.it"));
+        assert!(is_listed_host("cai.it"));
+        assert!(!is_listed_host("www.caitorino.it"));
+    }
 
     #[test]
     fn lead_directories_ids_are_unique_and_point_at_public_pages() {

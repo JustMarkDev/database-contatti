@@ -209,7 +209,10 @@ pub(crate) async fn accept_candidates(
             report.rejected += 1;
             continue;
         };
-        if known.contains(&host) || !hosts.insert(host.trim_start_matches("www.").to_owned()) {
+        if known.contains(&host)
+            || crate::lead_directories::is_listed_host(&host)
+            || !hosts.insert(host.trim_start_matches("www.").to_owned())
+        {
             report.known += 1;
         } else if is_unwanted(&host) || crate::discovery::is_internal_host(&host) {
             report.rejected += 1;
@@ -359,8 +362,8 @@ async fn discover(
     if queries.is_empty() {
         return Err("Scrivi cosa cercare o scegli sottocategoria e regione.".to_owned());
     }
-    let _job = crate::lead_crawl::start_job()?;
-    let context = crate::lead_crawl::open_context(app, request.max_credits, origins).await?;
+    let _job = crate::lead_crawl::start_job(false).await?;
+    let context = crate::lead_crawl::open_context(app, request.max_credits, origins, false).await?;
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
     for query in &queries {
@@ -556,16 +559,20 @@ pub(crate) async fn find_sites(
             break;
         }
         let query = format!("{name} {comune}").trim().to_owned();
-        let result = if use_maps {
-            context
-                .scrape_maps(&query)
-                .await
-                .map(|places| choose_maps_site(name, comune, &places))
+        let on_maps = if use_maps && context.can_spend() {
+            match context.scrape_maps(&query).await {
+                Err(error) if error.is_spend_stop() => None,
+                places => Some(places.map(|places| choose_maps_site(name, comune, &places))),
+            }
         } else {
-            context
+            None
+        };
+        let result = match on_maps {
+            Some(result) => result,
+            None => context
                 .search(&query)
                 .await
-                .map(|hits| choose_site(name, comune, &hits))
+                .map(|hits| choose_site(name, comune, &hits)),
         };
         match result {
             Ok(site) => found.push((id.clone(), site)),
